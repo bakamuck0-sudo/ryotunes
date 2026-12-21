@@ -178,7 +178,7 @@ enum LocalScanner {
         ])
         raw.artist = await firstString(in: metadata, identifiers: [
             .commonIdentifierArtist,
-            .id3MetadataArtist,
+            .id3MetadataLeadPerformer,
             .iTunesMetadataArtist
         ])
         raw.album = await firstString(in: metadata, identifiers: [
@@ -191,7 +191,7 @@ enum LocalScanner {
         if let item = firstItem(in: metadata, identifiers: [.id3MetadataTrackNumber, .iTunesMetadataTrackNumber]) {
             raw.trackNumber = await firstNumber(from: item)
         }
-        if let item = firstItem(in: metadata, identifiers: [.id3MetadataPartOfSet, .iTunesMetadataDiscNumber]) {
+        if let item = firstItem(in: metadata, identifiers: [.id3MetadataPartOfASet, .iTunesMetadataDiscNumber]) {
             raw.discNumber = await firstNumber(from: item)
         }
 

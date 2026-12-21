@@ -539,7 +539,7 @@ final class PlaybackController {
             object: item,
             queue: .main
         ) { [weak self] note in
-            let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndErrorKey] as? NSError)?.localizedDescription
+            let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
             Task { @MainActor in
                 self?.handleItemDidFail(itemID: itemID, generation: gen, message: message)
             }
@@ -805,8 +805,6 @@ final class PlaybackController {
         center.likeCommand.isEnabled = false
         center.dislikeCommand.isEnabled = false
         center.bookmarkCommand.isEnabled = false
-        center.repeatCommand.isEnabled = false
-        center.shuffleCommand.isEnabled = false
 
         center.togglePlayPauseCommand.isEnabled = true
         center.nextTrackCommand.isEnabled = true
