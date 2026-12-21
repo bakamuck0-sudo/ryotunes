@@ -154,7 +154,7 @@ jobs:
           if-no-files-found: error
 
       - name: Boot simulator and capture screenshot (best effort)
-        if: always()
+        if: success()
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -168,16 +168,16 @@ jobs:
             echo "Simulator app was not built; skipping screenshot"
             exit 0
           fi
-          xcrun simctl boot "$UDID" 2>/dev/null || true
-          xcrun simctl bootstatus "$UDID" -b
-          xcrun simctl install "$UDID" "$APP"
-          xcrun simctl launch "$UDID" dev.ryoku.ryotunes.ios
+          timeout 45 xcrun simctl boot "$UDID" 2>/dev/null || true
+          timeout 150 xcrun simctl bootstatus "$UDID" -b || true
+          timeout 60 xcrun simctl install "$UDID" "$APP"
+          timeout 60 xcrun simctl launch "$UDID" dev.ryoku.ryotunes.ios
           sleep 4
-          xcrun simctl io "$UDID" screenshot ios/screenshot.png
+          timeout 60 xcrun simctl io "$UDID" screenshot ios/screenshot.png
           ls -l ios/screenshot.png
 
       - name: Upload screenshot (best effort)
-        if: always()
+        if: success()
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
