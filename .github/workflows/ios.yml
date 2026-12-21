@@ -1,0 +1,183 @@
+name: iOS
+
+on:
+  push:
+    branches: [ios]
+  pull_request:
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, test and package unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      XCODE_PROJECT: ios/Ryotunes.xcodeproj
+      XCODE_SCHEME: Ryotunes
+      SPM_CACHE_DIR: ios/SourcePackages
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: ios/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('ios/project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Resolve Swift packages
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -clonedSourcePackagesDirPath "$SPM_CACHE_DIR"
+
+      - name: Select iPhone simulator
+        id: simulator
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          def version_key(version):
+              return tuple(int(part) for part in version.split(".") if part.isdigit())
+          candidates = []
+          for runtime, devices in data.items():
+              if "SimRuntime.iOS-" not in runtime:
+                  continue
+              version = runtime.rsplit("iOS-", 1)[-1].replace("-", ".")
+              for device in devices:
+                  name = device.get("name", "")
+                  if device.get("isAvailable", False) and name.startswith("iPhone"):
+                      candidates.append((version_key(version), name, device["udid"]))
+          if not candidates:
+              sys.exit("no available iPhone simulator found")
+          candidates.sort(reverse=True)
+          print(candidates[0][2])
+          ')
+          echo "Selected simulator UDID: $UDID"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests on simulator
+        run: |
+          set -euo pipefail
+          UDID="${{ steps.simulator.outputs.udid }}"
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath ios/build \
+            -clonedSourcePackagesDirPath "$SPM_CACHE_DIR" \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
+      - name: Build unsigned device app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build-device \
+            -clonedSourcePackagesDirPath "$SPM_CACHE_DIR" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Verify Info.plist (background audio)
+        run: |
+          set -euo pipefail
+          PLIST="ios/build-device/Build/Products/Release-iphoneos/Ryotunes.app/Info.plist"
+          plutil -p "$PLIST"
+          if ! plutil -p "$PLIST" | grep -q '"audio"'; then
+            echo "::error::UIBackgroundModes does not contain audio"
+            exit 1
+          fi
+          python3 - "$PLIST" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as handle:
+              info = plistlib.load(handle)
+          modes = info.get("UIBackgroundModes", [])
+          if "audio" not in modes:
+              sys.exit(f"UIBackgroundModes missing audio: {modes!r}")
+          if info.get("CFBundleIdentifier") != "dev.ryoku.ryotunes.ios":
+              sys.exit(f"unexpected CFBundleIdentifier: {info.get('CFBundleIdentifier')!r}")
+          print("Info.plist verified:", info["CFBundleIdentifier"], modes)
+          PY
+
+      - name: Package unsigned IPA
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          rm -rf Payload Ryotunes-unsigned.ipa
+          mkdir Payload
+          cp -R build-device/Build/Products/Release-iphoneos/Ryotunes.app Payload/
+          zip -qry Ryotunes-unsigned.ipa Payload
+          unzip -l Ryotunes-unsigned.ipa | head -20
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryotunes-unsigned-ipa
+          path: ios/Ryotunes-unsigned.ipa
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Boot simulator and capture screenshot (best effort)
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          UDID="${{ steps.simulator.outputs.udid }}"
+          if [ -z "$UDID" ]; then
+            echo "No simulator UDID was selected; skipping screenshot"
+            exit 0
+          fi
+          APP="ios/build/Build/Products/Debug-iphonesimulator/Ryotunes.app"
+          if [ ! -d "$APP" ]; then
+            echo "Simulator app was not built; skipping screenshot"
+            exit 0
+          fi
+          xcrun simctl boot "$UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" dev.ryoku.ryotunes.ios
+          sleep 4
+          xcrun simctl io "$UDID" screenshot ios/screenshot.png
+          ls -l ios/screenshot.png
+
+      - name: Upload screenshot (best effort)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryotunes-screenshot
+          path: ios/screenshot.png
+          retention-days: 14
+          if-no-files-found: ignore

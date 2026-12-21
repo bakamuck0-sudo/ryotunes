@@ -25,3 +25,17 @@
 .env.*
 *.pem
 *.key
+
+.slim/deepwork/
+
+# iOS build / generated artifacts
+ios/*.xcodeproj
+ios/build/
+ios/build-device/
+ios/Payload/
+ios/*.ipa
+ios/screenshot*.png
+ios/.build/
+ios/SourcePackages/
+ios/DerivedData/
+ios/xcuserdata/
