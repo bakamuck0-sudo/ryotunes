@@ -172,10 +172,10 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(hiddenLeftovers.isEmpty, "unexpected hidden files: \(hiddenLeftovers)")
 
         // mtime and file size are recorded.
-        let storedMtime = try env.db.dbQueue.read { database in
+        let storedMtime = try await env.db.dbQueue.read { database in
             try Double.fetchOne(database, sql: "SELECT mtime FROM local_tracks WHERE id = ?", arguments: [track.id])
         }
-        let storedSize = try env.db.dbQueue.read { database in
+        let storedSize = try await env.db.dbQueue.read { database in
             try Int.fetchOne(database, sql: "SELECT file_size FROM local_tracks WHERE id = ?", arguments: [track.id])
         }
         let mtime = try XCTUnwrap(storedMtime)
@@ -306,7 +306,7 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(env.library.tracks.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: storedURL.path))
 
-        let remainingRows = try env.db.dbQueue.read { database in
+        let remainingRows = try await env.db.dbQueue.read { database in
             try Int.fetchOne(database, sql: "SELECT COUNT(*) FROM local_tracks") ?? -1
         }
         XCTAssertEqual(remainingRows, 0)
@@ -331,7 +331,7 @@ final class CoreTests: XCTestCase {
         let imported = try XCTUnwrap(env.library.tracks.first)
         let localPath = try XCTUnwrap(imported.localPath)
 
-        try env.db.dbQueue.write { database in
+        try await env.db.dbQueue.write { database in
             try database.execute(
                 sql: """
                     UPDATE local_tracks
@@ -375,7 +375,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(track.duration, imported.duration, accuracy: 0.0001)
 
         // Disliked also round-trips.
-        try env.db.dbQueue.write { database in
+        try await env.db.dbQueue.write { database in
             try database.execute(
                 sql: "UPDATE local_tracks SET rating = ? WHERE id = ?",
                 arguments: ["disliked", imported.id]
@@ -403,7 +403,7 @@ final class CoreTests: XCTestCase {
         try env.library.reload()
 
         XCTAssertTrue(env.library.tracks.isEmpty)
-        let remainingRows = try env.db.dbQueue.read { database in
+        let remainingRows = try await env.db.dbQueue.read { database in
             try Int.fetchOne(database, sql: "SELECT COUNT(*) FROM local_tracks") ?? -1
         }
         XCTAssertEqual(remainingRows, 0)
