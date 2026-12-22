@@ -44,6 +44,7 @@ struct HomeView: View {
     var body: some View {
         NavigationStack(path: $path) {
             homeScroll
+                .lithicPaperBackground()
                 .navigationDestination(for: BrowseRoute.self) { route in
                     destination(for: route)
                 }

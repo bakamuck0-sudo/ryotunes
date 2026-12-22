@@ -53,6 +53,7 @@ struct PlaylistDetailView: View {
             .padding(.top, 4)
             .padding(.bottom, LithicMetrics.pageInset)
         }
+        .lithicPaperBackground()
         .task(id: reloadToken) {
             await load()
         }

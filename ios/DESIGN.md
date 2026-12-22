@@ -215,6 +215,22 @@ Library, Settings, Search and Radio.
     an optional line "Try again" plaque (`.line` tier, small) when a retry is
     possible; used for provider failures on Home and for detail-page
     failures, and without a retry for an unavailable provider.
+- **Paper background** (`LithicPaper.swift`, pass 3 follow-up):
+  `LithicPaperBackground` + `View.lithicPaperBackground()`. iOS 17's
+  `NavigationStack` container paints an opaque system background over
+  RootView's `RegistrationSheet` (CI screenshots showed the Home content area
+  as plain white), so every page inside the stack (`homeScroll`,
+  `PlaylistDetailView`, `ArtistDetailView`) puts this behind its transparent
+  `ScrollView`. It draws `theme.colors.ground` and a `RegistrationSheet` whose
+  canvas is anchored to the window's top-leading corner (a `GeometryReader`
+  reads the page's frame in `.global` and offsets the canvas by its origin)
+  and clipped to the page, so dots, plus marks and register crosses continue
+  the sheet RootView shows behind the masthead instead of restarting at the
+  page's own top edge. Because the canvas is anchored to the window, the
+  paper stays put during the push slide while the content travels over it.
+  The background is non-interactive and hidden from VoiceOver. Pages without
+  a `NavigationStack` (Library, Search, Radio, Settings) keep relying on
+  RootView's sheet and do not need the modifier.
 
 ### Deliberate deviations from the desktop components
 
@@ -274,7 +290,11 @@ Library, Settings, Search and Radio.
   (`.toolbar(.hidden, for: .navigationBar)`); each detail page draws
   `LithicDetailBar` (back chevron, running line, provider mark) as its own
   Lithic chrome and calls `dismiss()` to pop. Search results are tracks only,
-  so Search keeps no stack of its own.
+  so Search keeps no stack of its own. Because the stack's container paints
+  an opaque system background over RootView's sheet, the root (`homeScroll`)
+  and both destinations carry `.lithicPaperBackground()` (see "Paper
+  background" above), so the ground and the window-aligned registration sheet
+  show behind the transparent `ScrollView` on every page in the stack.
 - **Mini player**: docked above the navigation whenever
   `env.playback.current != nil` (vein hairline, 2 pt blade, 44 pt cover cut 6,
   title/artists, gold play/pause, quiet next); tapping the cover or words opens
@@ -600,6 +620,7 @@ ios/Ryotunes/Design/
   LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists
   LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card + style, browse shelf (pass 3)
   LithicDetail.swift        detail bar, detail head, loading slab, error slab (pass 3)
+  LithicPaper.swift         LithicPaperBackground + lithicPaperBackground() for pages inside a NavigationStack (pass 3)
 ios/Ryotunes/UI/
   RootView.swift            LithicPlace, RootView, MastheadBar, LithicBottomBar
   HomeView.swift            HomeView (provider shelves, NavigationStack), HomeNowPlayingCard
@@ -689,14 +710,22 @@ third-party packages. Points to watch on the first macOS build:
 - **`NavigationStack` inside the place.** `HomeView` wraps its scroll in
   `NavigationStack(path: $path)` inside RootView's content column, with
   `.toolbar(.hidden, for: .navigationBar)` on the root and on both
-  destinations. Two things to confirm in the simulator: (1) the stack adds no
-  opaque background of its own, so the root page and the pushed pages still
-  sit on RootView's `RegistrationSheet` (the detail pages draw no background;
-  if the sheet disappears on push, give each detail page its own ground +
-  sheet layer); (2) the root's scroll offset and cached shelves survive a
-  push and pop. Hiding the system bar also disables the edge swipe-back
-  gesture in most iOS versions; the 44 pt `LithicDetailBar` chevron is the
-  way back.
+  destinations. **Confirmed in CI (pass 3 screenshots):** the stack's container
+  paints an opaque `systemBackground` (white in light mode) over RootView's
+  `RegistrationSheet` across the whole content area, so the root and every
+  destination now carry `.lithicPaperBackground()` (`Design/LithicPaper.swift`)
+  behind their transparent `ScrollView`. That background draws the ground plus
+  a registration sheet anchored to the window (its canvas origin is shifted by
+  the page's `.global` frame origin and clipped to the page), so the grid
+  continues seamlessly from the masthead sheet and stays fixed while the page
+  slides during a push. Still to confirm in the simulator: (1) the grid lines
+  up with RootView's sheet at the masthead boundary (if `.global` turned out
+  not to be window coordinates, the canvas would restart at the page's top
+  edge and show a phase jump); (2) the root's scroll offset and cached shelves
+  survive a push and pop; (3) the shelf's negative-inset bleed still reaches
+  the screen edges over the paper. Hiding the system bar also disables the
+  edge swipe-back gesture in most iOS versions; the 44 pt `LithicDetailBar`
+  chevron is the way back.
 - **Home loading lifecycle.** `.task` on the root starts an unstructured
   `Task { @MainActor in ... }` (`loadTask`) instead of awaiting the fetch
   directly, so pushing a detail page (which cancels `.task`) does not cancel
