@@ -52,43 +52,76 @@ final class SoundCloudWebAction: NSObject, WKNavigationDelegate {
     func fetch(method: String, url: URL, token: String) async -> Int? {
         guard await ensureLoaded() else { return nil }
         guard let webView else { return nil }
-        // `callAsyncJavaScript` wraps this body in an async function, so
-        // top-level `await` and `return` are valid. Arguments arrive as
-        // `url`, `method` and `token`.
-        let script = """
-        const r = await fetch(url, {
-            method: method,
-            headers: {
-                'Authorization': 'OAuth ' + token,
-                'Accept': 'application/json'
-            },
-            credentials: 'include'
-        });
-        return r.status;
+        // Run the request as a page-context fetch (carries the soundcloud.com
+        // cookies and the DataDome fingerprint) and stash the outcome on
+        // `window`. Plain `evaluateJavaScript` is used on purpose: the
+        // `callAsyncJavaScript` Swift overlay lives in `libswiftWebKit`, which
+        // is not present in every simulator runtime (the test host then fails
+        // to launch with "Library not loaded: libswiftWebKit.dylib").
+        let urlLiteral = Self.jsString(url.absoluteString)
+        let methodLiteral = Self.jsString(method)
+        let authLiteral = Self.jsString("OAuth " + token)
+        let start = """
+        (function () {
+            window.__ryotunesWebAction = { done: false, status: null };
+            try {
+                fetch(\(urlLiteral), {
+                    method: \(methodLiteral),
+                    headers: { 'Authorization': \(authLiteral), 'Accept': 'application/json' },
+                    credentials: 'include'
+                }).then(function (r) {
+                    window.__ryotunesWebAction = { done: true, status: r.status };
+                }).catch(function () {
+                    window.__ryotunesWebAction = { done: true, status: null };
+                });
+            } catch (e) {
+                window.__ryotunesWebAction = { done: true, status: null };
+            }
+            return true;
+        })();
         """
-        do {
-            let result = try await webView.callAsyncJavaScript(
-                script,
-                arguments: [
-                    "url": url.absoluteString,
-                    "method": method,
-                    "token": token
-                ],
-                in: nil,
-                contentWorld: .page
-            )
-            if let number = result as? NSNumber {
+        guard (try? await Self.evaluate(webView, start)) != nil else { return nil }
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard let raw = try? await Self.evaluate(
+                webView,
+                "window.__ryotunesWebAction ? JSON.stringify(window.__ryotunesWebAction) : null"
+            ) else { continue }
+            guard let text = raw as? String,
+                  let data = text.data(using: .utf8),
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let done = object["done"] as? Bool, done else { continue }
+            if let number = object["status"] as? NSNumber {
                 return number.intValue
             }
-            if let status = result as? Int {
-                return status
-            }
-            if let status = result as? Double {
-                return Int(status)
-            }
             return nil
-        } catch {
-            return nil
+        }
+        return nil
+    }
+
+    /// A JavaScript string literal for `value` (JSON-encoded, so quotes,
+    /// backslashes and newlines are escaped).
+    private static func jsString(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: []),
+              let array = String(data: data, encoding: .utf8),
+              array.count >= 2 else {
+            return "\"\""
+        }
+        return String(array.dropFirst().dropLast())
+    }
+
+    /// Evaluates JavaScript through the completion-handler API so no Swift
+    /// WebKit overlay (`libswiftWebKit`) is linked.
+    private static func evaluate(_ webView: WKWebView, _ script: String) async throws -> Any? {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Any?, Error>) in
+            webView.evaluateJavaScript(script) { result, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: result)
+                }
+            }
         }
     }
 
