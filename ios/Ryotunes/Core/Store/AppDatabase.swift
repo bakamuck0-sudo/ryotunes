@@ -146,6 +146,21 @@ final class AppDatabase: @unchecked Sendable {
                 """)
         }
 
+        migrator.registerMigration("v2") { db in
+            // Lyrics cache. `track_id` is `"m2:" + Track.id` (the matcher
+            // version prefix); `lyrics_json` is the encoded `Lyrics` document,
+            // or NULL for a negative (not found) lookup. Positive rows never
+            // expire; negative rows expire after 24 hours. Written by
+            // `LyricsService`.
+            try db.execute(sql: """
+                CREATE TABLE lyrics_cache (
+                    track_id TEXT PRIMARY KEY,
+                    lyrics_json TEXT,
+                    fetched_at INTEGER NOT NULL
+                )
+                """)
+        }
+
         return migrator
     }
 }

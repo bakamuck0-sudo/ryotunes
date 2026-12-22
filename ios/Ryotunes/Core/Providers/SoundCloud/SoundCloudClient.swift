@@ -268,9 +268,10 @@ actor SoundCloudClient {
             }
             let token = validAuth?.accessToken
             let requestClientID: String
-            if let validAuth, SoundCloudClientID.isValidClientID(validAuth.clientID) {
+            if !didRetryClientID, let validAuth, SoundCloudClientID.isValidClientID(validAuth.clientID) {
                 // Signed-in requests use the auth's own client id (Go sets
-                // p.clientID = auth.ClientID); no public scrape needed.
+                // p.clientID = auth.ClientID); no public scrape needed. After a
+                // public 401/403 retry we fall back to the rediscovered id.
                 requestClientID = validAuth.clientID
             } else {
                 if discoveredClientID == nil {
@@ -286,13 +287,19 @@ actor SoundCloudClient {
             case 200..<300:
                 return data
             case 401, 403:
-                if token != nil {
-                    // A request that carried a token was refused: the session
-                    // is no longer accepted (personal or public-with-auth).
-                    await onAuthRejected?()
-                    throw ProviderError.signInRequired
+                if personal {
+                    // A personal request that carried a token was refused: the
+                    // session is no longer accepted (mirrors Go's recoverRejected
+                    // → expireAuth).
+                    if token != nil {
+                        await onAuthRejected?()
+                        throw ProviderError.signInRequired
+                    }
+                    throw ProviderError.http(status)
                 }
-                // Guest requests: refresh the client id once, then give up.
+                // Public requests: a 401/403 says nothing definitive about the
+                // session (Go only expires auth on personal requests). Retry
+                // once with a rediscovered client id; never clear auth here.
                 if !didRetryClientID {
                     didRetryClientID = true
                     discoveredClientID = nil

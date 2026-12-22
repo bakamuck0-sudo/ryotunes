@@ -1666,18 +1666,72 @@ final class SoundCloudTests: XCTestCase {
             let _: SCUser = try await client.get("/me", personal: true)
         }
         XCTAssertEqual(rejected.count(), 1)
-        // No client_id rediscovery/retry for a refused token.
+        // No client_id rediscovery/retry for a refused personal token.
         let requests = log.requestSnapshot()
         XCTAssertEqual(requests.count, 1)
         XCTAssertEqual(requests.first?.url?.host, "api-v2.soundcloud.com")
         XCTAssertEqual(requests.first?.value(forHTTPHeaderField: "Authorization"), "OAuth rejected-token")
 
-        // A public request that attached the valid token is treated the same.
-        await expectProviderError(.signInRequired) {
+        // A public request that attached the valid token is NOT treated as a
+        // rejected session (Go only expires auth on personal requests): it
+        // retries once with a rediscovered client id and then throws .http(401)
+        // without calling onAuthRejected.
+        let publicBefore = log.requestSnapshot().count
+        await expectProviderError(.http(401)) {
             let _: SCUser = try await client.get("/users/7")
         }
-        XCTAssertEqual(rejected.count(), 2)
-        XCTAssertEqual(log.requestSnapshot().count, 2)
+        XCTAssertEqual(rejected.count(), 1)
+        let publicRequests = log.requestSnapshot().dropFirst(publicBefore)
+        let apiRequests = publicRequests.filter { $0.url?.host == "api-v2.soundcloud.com" }
+        XCTAssertEqual(apiRequests.count, 2)
+        XCTAssertEqual(apiRequests.first?.value(forHTTPHeaderField: "Authorization"), "OAuth rejected-token")
+    }
+
+    func testClientPublic403DoesNotClearAuth() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "soundcloud.com" {
+                return self.stub(
+                    body: #"<script src="https://a-v2.sndcdn.com/assets/app.js"></script>"#,
+                    contentType: "text/html"
+                )
+            }
+            if url.host == "a-v2.sndcdn.com" {
+                return self.stub(
+                    body: #"var x={client_id:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"};"#,
+                    contentType: "application/javascript"
+                )
+            }
+            if self.queryItems(of: url)["client_id"] == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+                return self.stub(status: 403, body: "{}")
+            }
+            return self.stub(body: #"{"id": 7, "username": "Neon Artist"}"#)
+        }
+        let session = makeStubbedSession()
+        let rejected = Counter()
+        let valid = makeAuth(token: "valid-token")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { valid },
+            onAuthRejected: { _ = rejected.next() }
+        )
+        // First attempt 403 → rediscover client id → retry succeeds; the stored
+        // session stays untouched.
+        let user: SCUser = try await client.get("/users/7")
+        XCTAssertEqual(user.id, 7)
+        XCTAssertEqual(rejected.count(), 0)
+        let apiRequests = log.requestSnapshot().filter { $0.url?.host == "api-v2.soundcloud.com" }
+        XCTAssertEqual(apiRequests.count, 2)
+        XCTAssertEqual(apiRequests[0].value(forHTTPHeaderField: "Authorization"), "OAuth valid-token")
+        XCTAssertEqual(apiRequests[1].value(forHTTPHeaderField: "Authorization"), "OAuth valid-token")
+        XCTAssertEqual(queryItems(of: apiRequests[0].url)["client_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(queryItems(of: apiRequests[1].url)["client_id"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     }
 
     func testClientPublic401WithExpiredAuthStillRediscoversClientID() async throws {

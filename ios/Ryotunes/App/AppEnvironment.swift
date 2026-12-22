@@ -1,15 +1,18 @@
 import Foundation
 import Observation
 
-/// Root dependency container for the app: database, settings, library, provider
-/// registry and playback. Created once at launch by `RyotunesApp` and injected
-/// into the SwiftUI tree.
+/// Root dependency container for the app: database, settings, library, local
+/// history and playlists, lyrics, provider registry and playback. Created once
+/// at launch by `RyotunesApp` and injected into the SwiftUI tree.
 @MainActor
 @Observable
 final class AppEnvironment {
     let db: AppDatabase
     let settings: SettingsStore
     let library: LibraryStore
+    let history: HistoryStore
+    let playlists: PlaylistStore
+    let lyrics: LyricsService
     let soundCloudAuth: SoundCloudAuthController
     let tidalAuth: TidalAuthController
     let youtubeAuth: YouTubeAuthController
@@ -30,6 +33,13 @@ final class AppEnvironment {
         self.settings = settings
         let library = LibraryStore(db: db, settings: settings, musicRoot: musicRoot)
         self.library = library
+
+        let history = HistoryStore(db: db)
+        self.history = history
+        let playlists = PlaylistStore(db: db)
+        self.playlists = playlists
+        let lyrics = LyricsService(db: db)
+        self.lyrics = lyrics
 
         let authController = SoundCloudAuthController(settings: settings)
         self.soundCloudAuth = authController
@@ -88,6 +98,9 @@ final class AppEnvironment {
         )
         let playback = PlaybackController(settings: settings, musicRoot: musicRoot, resolver: resolver)
         self.playback = playback
+        // Counted plays land in local history; HistoryStore is Sendable and
+        // skips radio/empty ids itself.
+        playback.onTrackPlayed = { [history] track in history.record(track) }
         try library.reload()
         playback.restore()
     }

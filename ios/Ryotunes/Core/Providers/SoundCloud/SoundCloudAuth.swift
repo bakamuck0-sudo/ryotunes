@@ -447,7 +447,7 @@ final class SoundCloudAuthController {
 /// delegate and the presentation controller's delegate are weak, so the sheet
 /// must stay alive for the duration of the presentation.
 @MainActor
-private final class SoundCloudSignInSheet: NSObject, WKNavigationDelegate, UIAdaptivePresentationControllerDelegate {
+private final class SoundCloudSignInSheet: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePresentationControllerDelegate {
 
     private(set) var isCancelled = false
     private(set) var isDismissed = false
@@ -462,8 +462,12 @@ private final class SoundCloudSignInSheet: NSObject, WKNavigationDelegate, UIAda
     func present(from presenter: UIViewController) {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = WKWebsiteDataStore.default()
+        // Social sign-in (Google, Apple, Facebook) opens a popup via
+        // window.open; allow it to reach the UI delegate below.
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.translatesAutoresizingMaskIntoConstraints = false
         self.webView = webView
 
@@ -591,6 +595,25 @@ private final class SoundCloudSignInSheet: NSObject, WKNavigationDelegate, UIAda
         } else {
             wakePending = true
         }
+    }
+
+    // MARK: WKUIDelegate
+
+    /// SoundCloud's "Continue with Google / Apple / Facebook" buttons call
+    /// `window.open` (a popup). WKWebView asks its UI delegate for the new web
+    /// view; loading the popup URL in the same web view lets the OAuth redirect
+    /// finish and write the session cookies into the shared cookie store,
+    /// instead of failing with "enable pop-up windows and try again".
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
     }
 
     // MARK: WKNavigationDelegate

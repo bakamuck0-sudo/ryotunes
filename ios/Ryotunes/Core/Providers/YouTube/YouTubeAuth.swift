@@ -624,7 +624,7 @@ final class YouTubeAuthController {
 /// delegate and the presentation controller's delegate are weak, so the sheet
 /// must stay alive for the duration of the presentation.
 @MainActor
-private final class YouTubeSignInSheet: NSObject, WKNavigationDelegate, UIAdaptivePresentationControllerDelegate {
+private final class YouTubeSignInSheet: NSObject, WKNavigationDelegate, WKUIDelegate, UIAdaptivePresentationControllerDelegate {
 
     private(set) var isCancelled = false
     private(set) var isDismissed = false
@@ -639,8 +639,12 @@ private final class YouTubeSignInSheet: NSObject, WKNavigationDelegate, UIAdapti
     func present(from presenter: UIViewController) {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = WKWebsiteDataStore.default()
+        // Google sign-in can open popup windows; allow them to reach the UI
+        // delegate below (loaded in the same web view).
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.translatesAutoresizingMaskIntoConstraints = false
         self.webView = webView
 
@@ -763,6 +767,23 @@ private final class YouTubeSignInSheet: NSObject, WKNavigationDelegate, UIAdapti
         } else {
             wakePending = true
         }
+    }
+
+    // MARK: WKUIDelegate
+
+    /// Google sign-in can call `window.open` (popup). Load the popup URL in the
+    /// same web view so the OAuth flow completes and sets cookies in the
+    /// shared cookie store.
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
     }
 
     // MARK: WKNavigationDelegate

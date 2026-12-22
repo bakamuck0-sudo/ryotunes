@@ -5,11 +5,13 @@ import Foundation
 /// now-playing bars for the current track), a 40 pt cover cut 6, the title
 /// over the artists, and the duration in mono. The current track wears the
 /// selection wash. Tapping plays the row's list from this position; a long
-/// press offers Play, Play next and Add to queue, and Delete when the caller
-/// hands in an `onDelete` (the Library does, Search results do not).
+/// press offers Play, Play next and Add to queue, plus Add to playlist… when
+/// the caller passes `onAddToPlaylist` (the Library's local rows), Remove from
+/// playlist when it passes `onRemoveFromPlaylist` (a device playlist page),
+/// and Delete when it passes `onDelete`.
 ///
-/// Shared by the Library slab and the Search results slab so both rows keep
-/// the same measurements, washes and VoiceOver wording.
+/// Shared by the Library slab, Search results, playlists and artists so both
+/// rows keep the same measurements, washes and VoiceOver wording.
 struct LithicTrackRow: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
@@ -19,19 +21,25 @@ struct LithicTrackRow: View {
     let tracks: [Track]
     let isLast: Bool
     let onDelete: (() -> Void)?
+    let onAddToPlaylist: (() -> Void)?
+    let onRemoveFromPlaylist: (() -> Void)?
 
     init(
         track: Track,
         index: Int,
         tracks: [Track],
         isLast: Bool = true,
-        onDelete: (() -> Void)? = nil
+        onDelete: (() -> Void)? = nil,
+        onAddToPlaylist: (() -> Void)? = nil,
+        onRemoveFromPlaylist: (() -> Void)? = nil
     ) {
         self.track = track
         self.index = index
         self.tracks = tracks
         self.isLast = isLast
         self.onDelete = onDelete
+        self.onAddToPlaylist = onAddToPlaylist
+        self.onRemoveFromPlaylist = onRemoveFromPlaylist
     }
 
     private var isCurrent: Bool {
@@ -62,6 +70,22 @@ struct LithicTrackRow: View {
                     env.playback.addToQueue(track)
                 } label: {
                     Label("Add to queue", systemImage: "text.line.last.and.arrowtriangle.forward")
+                }
+                if let onAddToPlaylist {
+                    Divider()
+                    Button {
+                        onAddToPlaylist()
+                    } label: {
+                        Label("Add to playlist…", systemImage: "text.badge.plus")
+                    }
+                }
+                if let onRemoveFromPlaylist {
+                    Divider()
+                    Button(role: .destructive) {
+                        onRemoveFromPlaylist()
+                    } label: {
+                        Label("Remove from playlist", systemImage: "minus.circle")
+                    }
                 }
                 if let onDelete {
                     Divider()

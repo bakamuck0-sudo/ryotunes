@@ -49,6 +49,11 @@ final class PlaybackController {
     private(set) var duration: Double = 0
     private(set) var lastError: String?
 
+    /// Called on the main actor once per loaded queue entry when playback
+    /// reaches `playedThreshold(duration:)` seconds. `AppEnvironment` wires
+    /// this to `HistoryStore.record`.
+    @ObservationIgnored var onTrackPlayed: ((Track) -> Void)?
+
     // MARK: - Transport state (not observed by SwiftUI)
 
     @ObservationIgnored private var player = AVPlayer()
@@ -82,6 +87,9 @@ final class PlaybackController {
     /// Zero for a normal load; the resume position for a mid-track retry, so
     /// seeking back to the failure point never counts as healthy progress.
     @ObservationIgnored private var retryProgressBaseline: Double = 0
+    /// Whether the current entry load has already reported its play through
+    /// `onTrackPlayed`. Reset whenever an entry is loaded.
+    @ObservationIgnored private var playedReported = false
 
     // MARK: - Public derived state
 
@@ -461,6 +469,7 @@ final class PlaybackController {
         isResolvingRemote = false
         // Retry counters are per entry: leaving an entry forgets its attempts.
         streamRetryCounts = streamRetryCounts.filter { $0.key == entry.entryID }
+        playedReported = false
         let metadataDuration = entry.track.duration > 0 ? entry.track.duration : 0
         // Clamp a restore/reset position against the known metadata duration
         // immediately so the UI never shows a bogus position while the real
@@ -1020,6 +1029,7 @@ final class PlaybackController {
         resumeAfterPendingSeek = false
         isSeeking = false
         isPlaying = false
+        playedReported = false
     }
 
     // MARK: - Periodic time observer
@@ -1054,6 +1064,14 @@ final class PlaybackController {
             // bare tick (or a seek back to the retry point) is not enough.
             streamRetryCounts[entryID] = nil
         }
+        if isPlaying, !playedReported, let entry = engine.current,
+           seconds.isFinite,
+           seconds >= Self.playedThreshold(duration: duration > 0 ? duration : entry.track.duration) {
+            // Report the play once per entry load: half the track or 30 s,
+            // whichever is shorter (30 s while the duration is unknown).
+            playedReported = true
+            onTrackPlayed?(entry.track)
+        }
         if isPlaying {
             persistPosition(force: false)
         }
@@ -1067,6 +1085,12 @@ final class PlaybackController {
         if seconds > 5 { return true }
         guard duration.isFinite, duration > 0 else { return false }
         return seconds >= min(30, duration * 0.5)
+    }
+
+    /// Seconds of playback needed to count a play: half the track, capped at
+    /// 30 s, or 30 s when the duration is unknown (Go `playedThreshold`).
+    nonisolated static func playedThreshold(duration: Double) -> Double {
+        duration > 0 ? min(duration / 2, 30) : 30
     }
 
     // MARK: - Audio session
@@ -1196,6 +1220,7 @@ final class PlaybackController {
         isSeeking = false
         isPlaying = false
         retryProgressBaseline = 0
+        playedReported = false
         lastPositionPersistDate = Date.distantPast
 
         guard hadTrack else {
@@ -1381,6 +1406,7 @@ final class PlaybackController {
         position = 0
         duration = 0
         retryProgressBaseline = 0
+        playedReported = false
         lastPositionPersistDate = Date.distantPast
     }
 

@@ -44,6 +44,22 @@ slabs, section heads, empty states, browse copy and overlays with a private
 slab is a private `SettingsYouTubeSection` in `SettingsView.swift`. Sections 4
 and 6 record the screens, their states and the risks.
 
+Pass 6 adds lyrics, play history and on-device playlists. Now Playing gains
+two small plaques under the title block, "Lyrics" (a full-screen lyrics cover
+with synced lines that follow playback and seek on tap) and "Add to playlist"
+(the shared picker, also opened from the Library's local rows). The Library
+gains a "Recently played" section (hidden while empty) and a "Playlists"
+section holding device playlists and the three history-backed smart playlists
+as cards, plus a "New playlist" prompt; device playlists and smart playlists
+open `LocalPlaylistDetailView` and `SmartPlaylistView` inside Library's own
+stack. The new shared pieces live in `Design/LithicPlaylists.swift`
+(`PlaylistCopy`, `LithicPromptModel` / `LithicPromptDialogView`, and
+`LithicAddToPlaylistPicker`); `LithicTrackRow` gains optional "Add to
+playlist…" and "Remove from playlist" context-menu actions; `BrowseRoute`
+gains `.localPlaylist` and `.smartPlaylist`. Section 4 ("Library", "Now
+Playing", "LocalPlaylistDetailView", "SmartPlaylistView" and the three pass 6
+subsections) and section 6 record the screens, copy and risks.
+
 ## 1. What was ported and from where
 
 ### Tokens (`Design/LithicTokens.swift`)
@@ -195,13 +211,17 @@ Library, Settings, Search and Radio.
   plaque, glyph crossfade on chisel), `TransportIconButton` (quiet when off,
   solid `sel` plane when on), `TransportStepButton`.
 - **Track row** (`LithicTrackRow.swift`): the slab row shared by Library,
-  Search, PlaylistDetailView and ArtistDetailView: ordinal in mono (or the
-  moving now-playing bars for the current track), 40 pt cover cut 6, title
-  over artists, duration in mono, the selection wash on the current track, and
-  a hairline between rows. Tapping plays the row's list from its position; the
-  context menu offers Play, Play next and Add to queue, plus Delete when the
+  Search, PlaylistDetailView, ArtistDetailView, LocalPlaylistDetailView and
+  SmartPlaylistView: ordinal in mono (or the moving now-playing bars for the
+  current track), 40 pt cover cut 6, title over artists, duration in mono, the
+  selection wash on the current track, and a hairline between rows. Tapping
+  plays the row's list from its position; the context menu offers Play, Play
+  next and Add to queue, plus Add to playlist… when the caller passes
+  `onAddToPlaylist` (the Library's local rows), Remove from playlist when it
+  passes `onRemoveFromPlaylist` (a device playlist page), and Delete when the
   caller passes `onDelete` (the Library does; Search results, playlists and
-  artists do not).
+  artists do not). The optional actions are grouped behind `Divider()`s and
+  the two removal actions are destructive.
 - **Browse parts** (`LithicBrowse.swift`, pass 3):
   - `BrowseCopy`: one place for the provider names ("SoundCloud",
     "YouTube Music", "TIDAL"), item kind titles ("Song", "Album", "Playlist",
@@ -248,13 +268,47 @@ Library, Settings, Search and Radio.
     an optional line "Try again" plaque (`.line` tier, small) when a retry is
     possible; used for provider failures on Home and for detail-page
     failures, and without a retry for an unavailable provider.
+- **Playlist parts** (`LithicPlaylists.swift`, pass 6):
+  - `PlaylistCopy.trackCount(_:)`: "No tracks yet", "1 track" or "5 tracks",
+    shared by the Library cards and the add-to-playlist picker.
+  - `LithicPromptModel` / `LithicPromptDialogView`: the Lithic dialog with one
+    text field, for playlist names (new playlist in the Library, new playlist
+    while adding a song, rename on a device playlist page). Same `stone4`
+    plane cut 8, vein hairline, scrim, title in `section`, message in `body`
+    `fg2` and action row as `LithicDialogView`; the field is the `field` plane
+    cut 8 with an `edge` hairline that turns `fg2` while focused (the search
+    field's recipe), 44 pt tall, `body` type, Done return key that confirms,
+    words capitalisation, no autocorrection. The confirm plaque takes the
+    model's kind (gold here) and is disabled while the field is only
+    whitespace; a scrim tap cancels; the field focuses after 250 ms so the
+    keyboard rises as the dialog lands. Callers draw it as an overlay with
+    `.id(model.id)` so a new prompt starts with fresh text.
+  - `LithicAddToPlaylistPicker`: the add-to-playlist cover shared by Now
+    Playing and the Library's local rows. Full-screen Lithic paper with its
+    own close bar ("Ryotunes / Add to playlist"), a slab carrying the song
+    (cover, title, artists), the section head "Your playlists" with a count
+    mark, one row per device playlist (ordinal in mono, playlist glyph, title
+    over `PlaylistCopy.trackCount`, a quiet plus at the far edge, 60 pt
+    minimum, hairline between rows), and a separate slab row "New playlist…"
+    with a `sel` plus. With no playlists yet the list is replaced by a note
+    ("No playlists yet. Create one and this song is added to it.") and only
+    "New playlist…" remains. Tapping a playlist calls
+    `env.playlists.add(_:to:)`, reports the stored title through `onAdded` and
+    dismisses; "New playlist…" raises `LithicPromptDialogView` ("New
+    playlist" / "Name the playlist. “Title” is added to it." / "Create and
+    add"), creates the playlist, adds the song and reports it. Failures raise
+    `LithicDialogView` inside the cover; a playlist that was created but
+    could not take the song says so. The caller shows the "Added to “Title”"
+    placard once the cover dismisses.
 - **Paper background** (`LithicPaper.swift`, pass 3 follow-up):
   `LithicPaperBackground` + `View.lithicPaperBackground()`. iOS 17's
   `NavigationStack` container paints an opaque system background over
   RootView's `RegistrationSheet` (CI screenshots showed the Home content area
   as plain white), so every page inside the stack (`homeScroll`,
-  `PlaylistDetailView`, `ArtistDetailView`) puts this behind its transparent
-  `ScrollView`. It draws `theme.colors.ground` and a `RegistrationSheet` whose
+  `PlaylistDetailView`, `ArtistDetailView`, and since pass 6
+  `LocalPlaylistDetailView` — including its reorder `List` — and
+  `SmartPlaylistView`) puts this behind its transparent `ScrollView`. It draws
+  `theme.colors.ground` and a `RegistrationSheet` whose
   canvas is anchored to the window's top-leading corner (a `GeometryReader`
   reads the page's frame in `.global` and offsets the canvas by its origin)
   and clipped to the page, so dots, plus marks and register crosses continue
@@ -313,16 +367,22 @@ Library, Settings, Search and Radio.
 - **Content**: a `switch` over the place inside a `Group` keyed by `.id(place)`
   with a fade + 14 pt slide-in on OutCubic (fade only under reduced motion).
   Pages are not kept alive across switches.
-- **Detail navigation (pass 3, extended to Library in pass 4).** Home and
+- **Detail navigation (pass 3, extended to Library in pass 4, playlists in
+  pass 6).** Home and
   Library each wrap their page in a `NavigationStack(path: $path)` whose
   `path` holds `BrowseRoute` values (`UI/BrowseRoute.swift`:
-  `.playlist(provider:id:title:thumbnailURL:isAlbum:)` and
-  `.artist(provider:id:title:thumbnailURL:)`). A card tap appends a route;
+  `.playlist(provider:id:title:thumbnailURL:isAlbum:)`,
+  `.artist(provider:id:title:thumbnailURL:)`, and since pass 6
+  `.localPlaylist(id:title:)` and `.smartPlaylist(id:title:)`). A card tap
+  appends a route;
   `ArtistDetailView` pushes albums and playlists further through the same
   path. Both stacks push the same pages through `BrowseDestinationView`
   (`UI/BrowseRoute.swift`), which switches on the route, builds
-  `PlaylistDetailView` or `ArtistDetailView` and hides the system navigation
-  bar on each, so Home and Library cannot drift apart. The stack lives inside
+  `PlaylistDetailView`, `ArtistDetailView`, `LocalPlaylistDetailView` or
+  `SmartPlaylistView` and hides the system navigation
+  bar on each, so Home and Library cannot drift apart. Only the Library
+  appends the two playlist routes; Home's shelves never produce them. The
+  stack lives inside
   the place's content area, so the masthead, tick ruler, mini player and
   bottom navigation stay in place while a detail page is open, and switching
   places resets the stack with the page. The system navigation bar is hidden
@@ -332,9 +392,12 @@ Library, Settings, Search and Radio.
   Lithic chrome and calls `dismiss()` to pop. Search results are tracks only,
   so Search keeps no stack of its own. Because the stack's container paints
   an opaque system background over RootView's sheet, the roots (`homeScroll`,
-  `libraryScroll`) and both destinations carry `.lithicPaperBackground()` (see
+  `libraryScroll`) and every destination carry `.lithicPaperBackground()` (see
   "Paper background" above), so the ground and the window-aligned registration
   sheet show behind the transparent `ScrollView` on every page in the stack.
+  The lyrics cover and the add-to-playlist cover are full-screen covers
+  presented on top of their presenter (Now Playing presents both; the Library
+  presents the picker), not stack pushes.
 - **Mini player**: docked above the navigation whenever
   `env.playback.current != nil` (vein hairline, 2 pt blade, 44 pt cover cut 6,
   title/artists, gold play/pause, quiet next); tapping the cover or words opens
@@ -407,13 +470,17 @@ Library, Settings, Search and Radio.
     load/error slabs and section heads carry the labels and hints described
     under "Browse parts" and "Detail parts".
 - **Library** (`LibraryView.swift`, provider sections and own stack in
-  pass 4, YouTube Music added in the pass 5 follow-up): the page lives in its
+  pass 4, YouTube Music added in the pass 5 follow-up, history and playlists
+  in pass 6): the page lives in its
   own `NavigationStack(path: $path)` like
   Home, with `.lithicPaperBackground()` on the scroll and
-  `BrowseDestinationView` as the destination, so playlist, album and artist
-  cards push `PlaylistDetailView` / `ArtistDetailView` inside the place. Page
-  head ("Library", "Your music on this iPhone, and your likes on SoundCloud,
-  TIDAL and YouTube Music.", spec strip `Songs` / `Time` counting local songs) with an
+  `BrowseDestinationView` as the destination, so playlist, album, artist,
+  device playlist and smart playlist cards push their pages inside the place.
+  Page
+  head ("Library", "Your music on this iPhone, your playlists and recent
+  plays, and your likes on SoundCloud, TIDAL and YouTube Music.", spec strip
+  `Songs` / `Time` counting local songs and `Playlists` counting device
+  playlists) with an
   Import plaque (quiet while the library is empty so the empty state's CTA is
   the one gold; gold once there are tracks). Import opens
   `.fileImporter(allowedContentTypes: LocalScanner.supportedContentTypes, allowsMultipleSelection: true)`
@@ -428,11 +495,17 @@ Library, Settings, Search and Radio.
     current track), 40 pt cover cut 6, title, artists, duration; the current
     row wears the selection wash. Tap plays
     `env.playback.play(tracks: tracks, startingAt: index)`. Context
-    menu: Play, Play next, Add to queue, Delete. Delete asks in a Lithic
+    menu: Play, Play next, Add to queue, Add to playlist…, Delete. Add to
+    playlist… sets `addTrack`, which presents `LithicAddToPlaylistPicker` as a
+    full-screen cover with the Library's `env` and theme injected; on add the
+    picker reports the title and RootView's overlay centre raises "Added to
+    “Title”", and the cover's `onDismiss` reloads the local sections so card
+    counts refresh. Delete asks in a Lithic
     confirm ("Delete “Title”?" / consequence / Cancel + danger Delete), then
     calls `env.library.delete(track)` and `env.playback.removeTracks(ids: [track.id])`
     so the song also leaves the queue, with a placard on success and an error
-    dialog on failure. When there are no local tracks and no provider is
+    dialog on failure; the local sections reload so a deleted song leaves
+    "Recently played" at once. When there are no local tracks and no provider is
     signed in, the section shows the `EmptyState` "No local music yet" /
     "Add the audio files you keep on this iPhone. They are copied into
     Ryotunes and stay here, ready to play." with a gold "Import music"
@@ -441,8 +514,42 @@ Library, Settings, Search and Radio.
     / "Files you import are copied into Ryotunes and stay on this iPhone,
     ready to play." with a line "Import music" plaque) so the provider's
     likes are not pushed below the fold.
+  - **Recently played (pass 6).** Loaded synchronously on `.task`, on every
+    change of `path` (so returning from a pushed page refreshes it), on
+    `.onChange(of: tracks.count)`, on pull to refresh and after a delete:
+    `env.history.recentUnique(since: now - 7 days, limit: 10)`, filtered to
+    drop local snapshots whose file is no longer in `env.library.tracks`. When
+    non-empty it is the numbered section "Recently played" holding a
+    `LithicSlab(inset: 0)` of `LithicTrackRow`s (tap plays the recent list
+    from that row; context menu Play / Play next / Add to queue, no Delete
+    and no Add to playlist). When empty the whole section, head included, is
+    hidden. Its number is `02 / NN` and everything after shifts by one.
+  - **Playlists (pass 6).** Always present as a numbered section after
+    Recently played (or after Local music when Recently played is hidden).
+    Device playlists from `env.playlists.playlists()` come first when there
+    are any, as `LibraryPlaylistCard`s in a `PlaylistCardShelf`; then a
+    "Smart playlists" kicker (monoSm `fg3` capitals and a `lineWash` hairline)
+    and the three smart cards from `SmartPlaylistCatalog.all` (On Repeat, "Top
+    plays"; Recently Played, "Last 7 days"; Rediscover, "1 to 2 weeks ago");
+    then a line "New playlist" plaque. The card is the browse card's 132 pt
+    measure (180 pt at accessibility sizes) and press style, with a `field`
+    tile carrying the quiet hatch and a glyph (`music.note.list`, `repeat`,
+    `clock.arrow.circlepath`, `sparkles`), the same small `ground` kind tag
+    on its lower corner ("Playlist" or "Smart"), the title in `row` over the
+    subtitle in `detail` (the track count from `PlaylistCopy.trackCount` or
+    the smart card line). Taps append `.localPlaylist(id:title:)` or
+    `.smartPlaylist(id:title:)` to `path`. "New playlist" raises
+    `LithicPromptDialogView` over the stack ("New playlist" / "Name the
+    playlist. You can add songs from your library or Now Playing." /
+    "Create"), drawn in an overlay ZStack with its own animation so the
+    stack's push is untouched; Create calls `env.playlists.create(title:)`,
+    reloads the local sections, raises "Created “Title”" and pushes the new
+    playlist's page. A failure raises "Could not create the playlist" with
+    the store's message. Both the playlists list and the recent list reload
+    whenever `path` changes, so returning from a playlist page shows the
+    current order and counts.
   - **Provider libraries (pass 4; YouTube Music added in the pass 5
-    follow-up).** After local music come the providers in
+    follow-up).** After playlists come the providers in
     `BrowseCopy.libraryProviders` order: SoundCloud, TIDAL then YouTube Music.
     Each group opens with a `LithicProviderMark` kicker and a `lineWash`
     hairline, like Home's provider blocks, and is one of:
@@ -478,10 +585,12 @@ Library, Settings, Search and Radio.
       to `path`; YouTube album ids (`MPRE…` / `OLAK…`) and `VL…` playlist ids
       go to `YouTubeProvider.playlist(id:)` unchanged, and artist ids (`UC…`)
       to `artist(id:)`.
-    - Numbering runs over the whole page like Home: local music is 1, then
+    - Numbering runs over the whole page like Home: local music is 1,
+      Recently played is 2 when it shows, Playlists follows (2 when
+      Recently played is hidden), then
       each loaded provider's liked section and non-empty shelves
       (`01 / NN` … `NN / NN`; with all three providers loaded a page can reach
-      `12 / 12`); signed-out, loading, failed and empty-provider
+      `14 / 14`); signed-out, loading, failed and empty-provider
       groups add no numbered sections. Provider groups are not part of the
       page's Reveal (they arrive with the load), matching Home.
     - Loading: `.task` on the scroll calls `startLoadIfNeeded()`, which bumps
@@ -510,6 +619,9 @@ Library, Settings, Search and Radio.
   351 pt artwork (capped at 440 in landscape) with plate registration ticks,
   title in `hero` with the like plaque beside it when the track's provider is
   signed in (see "Now Playing like toggle (pass 5)" below), artists, album,
+  a row of two small `line` plaques under the words ("Lyrics" with
+  `quote.bubble` and "Add to playlist" with `text.badge.plus`, see "Now
+  Playing lyrics (pass 6)" and "Add to playlist (pass 6)" below),
   `SeekBar` (elapsed + remaining), transport
   (shuffle, previous, gold play/pause 64, next, repeat cycling off → all →
   one), hairline, stop-after-current chip, volume slider bound with
@@ -518,7 +630,8 @@ Library, Settings, Search and Radio.
   on a later row removes it via `removeFromQueue(at:)`. Close chevron in the
   top bar; empty state ("Nothing playing" / "Choose a track to see it here.")
   when `env.playback.current == nil`. Its placards and dialogs are drawn inside
-  the cover (see the pass 5 subsection).
+  the cover (see the pass 5 subsection). The top bar is a private
+  `NowPlayingTopBar` reused by the lyrics cover with its own running line.
 - **PlaylistDetailView** (`PlaylistDetailView.swift`, new in pass 3): a
   playlist or album page pushed inside Home's stack. Inputs: `providerID`,
   `playlistID`, `fallbackTitle`, `fallbackThumbnail` and `isAlbum` (default
@@ -573,6 +686,98 @@ Library, Settings, Search and Radio.
     playlist opens `PlaylistDetailView(isAlbum: false)`). Colophon `artist`.
   - `.task(id: reloadToken)`, the same `Phase` pattern and quick-curve
     animation as `PlaylistDetailView`.
+- **LocalPlaylistDetailView** (`LocalPlaylistDetailView.swift`, new in pass 6):
+  a device playlist page pushed inside Library's stack from a
+  `.localPlaylist(id:title:)` route. Input: `playlistID`. The store is local
+  SQLite, so there is no loading state: `.task` calls `reload()` (the playlist
+  row from `env.playlists.playlists()` plus `env.playlists.tracks(in:)`) and
+  the page shows blank paper for the first instant (`hasLoaded`) instead of
+  flashing "not found". Layout:
+  - `LithicDetailBar` ("Ryotunes / Playlist", local provider mark, back
+    chevron calling `dismiss()`), `LithicDetailHead` (empty cover, kicker
+    "Playlist", the title in `hero`, facts `Tracks NN` and `Time` from the
+    loaded tracks).
+  - Action row: a gold "Play all" plaque (`env.playback.play(tracks:
+    tracks, startingAt: 0)`, hint "Plays every track in this playlist from
+    the start") and a line small "Edit" plaque (`arrow.up.arrow.down`, hint
+    "Lets you drag songs into a new order"), in a `ViewThatFits` that folds
+    to a column when both do not fit; below them a quiet small "Rename"
+    plaque (`pencil`) and a `dangerLine` small "Delete" plaque (`trash`).
+    With no tracks, Play all and Edit are hidden and Rename/Delete remain.
+  - Empty: `EmptyState` "This playlist is empty" / "Add songs from your
+    library or Now Playing." with a quiet "Back to library" plaque
+    (`chevron.left`, `dismiss()`).
+  - Loaded: `LithicSectionHead` "Tracks" (`01 / 01`), then a
+    `LithicSlab(inset: 0)` of `LithicTrackRow`s (tap plays the playlist from
+    that row; context menu Play / Play next / Add to queue / Remove from
+    playlist). Remove from playlist calls
+    `env.playlists.remove(trackID:from:)` at once, reloads and raises
+    "Removed “Title” from the playlist"; a failure reloads and raises "Could
+    not remove “Title”". Colophon `playlist`.
+  - Edit mode: "Edit" is refused with the placard "Add at least two songs to
+    change their order" when there are fewer than two tracks; otherwise
+    `editMode` becomes `.active` and the page swaps to a reorder layout:
+    `LithicDetailBar`, the kicker "Edit order" over the title in `section`,
+    an `on` small "Done" plaque (`checkmark`) at the trailing edge, the hint
+    "Drag a song by its handle to move it. Each move is saved straight away.",
+    and a `List` with `.listStyle(.plain)`, `.scrollContentBackground(.hidden)`
+    and `.environment(\.editMode, $editMode)` so the paper shows through and
+    the system draws its reorder grip. Rows are a private `ReorderTrackRow`
+    with `LithicTrackRow`'s measurements (ordinal or now-playing bars, 40 pt
+    cover, title over artists, duration, vein hairline) without the play
+    button, inset to the page inset with clear backgrounds and hidden
+    separators. `.onMove` calls `moveTracks(from:to:)`: the local array moves
+    at once with `move(fromOffsets:toOffset:)` for the List's animation, and
+    the store is called with the song's final zero-based position
+    (`destination > from ? destination - 1 : destination`, because
+    `PlaylistStore.reorder` takes a final index while `onMove` reports an
+    insertion offset before removal). Each move is saved straight away;
+    `reload()` then reads back what the store holds, and a failure reloads
+    and raises "Could not reorder the playlist" with "The order was put back
+    the way it was." "Done" sets `editMode` back to `.inactive` and returns
+    to the read layout.
+  - Rename: a quiet "Rename" plaque raises `LithicPromptDialogView` over the
+    page ("Rename playlist" / "Give “Title” a new name." / "Playlist title" /
+    "Save", prefilled with the current title); Save calls
+    `env.playlists.rename(id:title:)` (skipped when the name is unchanged),
+    reloads and raises "Renamed to “Title”"; a failure raises "Could not
+    rename the playlist".
+  - Delete: a Lithic confirm ("Delete “Title”?" / "The playlist is removed
+    from this iPhone. The songs themselves stay in your library and in your
+    other playlists." / Cancel + danger Delete) calls
+    `env.playlists.delete(id:)`, raises "Deleted “Title”" and pops
+    (`dismiss()`); a failure raises "Could not delete “Title”".
+  - Missing: when the playlist is no longer in the store, `EmptyState`
+    "Playlist not found" / "This playlist is no longer on this iPhone." with
+    the quiet "Back to library" plaque.
+  - The page reads RootView's `LithicOverlayCenter` for dialogs and
+    placards; the rename prompt is drawn locally because the overlay centre
+    only carries text dialogs and placards. The page reloads on `.task`
+    (each appearance) and after every mutation.
+- **SmartPlaylistView** (`SmartPlaylistView.swift`, new in pass 6): a smart
+  playlist page pushed inside Library's stack from a
+  `.smartPlaylist(id:title:)` route. Inputs: `smartID`, `title`.
+  `SmartPlaylistCatalog` (same file) lists the three smart playlists in
+  display order with their ids from `HistoryStore`: On Repeat (`topPlays`,
+  30 days, "Top plays", `repeat`), Recently Played (`recentUnique`, 7 days,
+  "Last 7 days", `clock.arrow.circlepath`) and Rediscover (latest play 7 to
+  14 days ago, "1 to 2 weeks ago", `sparkles`); each carries a lead sentence
+  and the honest empty line. `.task` reads
+  `env.history.tracks(forSmartID:)` synchronously (nil or empty → empty).
+  Layout: `LithicDetailBar` ("Ryotunes / Smart playlist", local provider
+  mark, back chevron), `LithicDetailHead` (empty cover, kicker "Smart
+  playlist", the title in `hero`, the lead as subtitle, facts `Songs NN` and
+  `Time` once loaded), then a gold "Play all" plaque
+  (`env.playback.play(tracks: tracks, startingAt: 0)`), `LithicSectionHead`
+  "Songs" (`01 / 01`) and a `LithicSlab(inset: 0)` of `LithicTrackRow`s (tap
+  plays the list from that row; context menu Play / Play next / Add to
+  queue). Empty: `EmptyState` with the smart playlist's glyph, title
+  "Nothing here yet" and its explanation (On Repeat: "Play songs for at
+  least half their length and your most played ones show up here.";
+  Recently Played: "Play a song for at least half its length and it will
+  show up here."; Rediscover: "Songs you last played one to two weeks ago
+  show up here."). No rename, delete, reorder or add affordance: the list is
+  derived from play history. Colophon `smart playlist`.
 - **Settings** (`SettingsView.swift`): page head ("Settings", "How Ryotunes
   plays, your SoundCloud, TIDAL and YouTube Music accounts, what it keeps on
   this iPhone, and which Ryotunes this is.", `Version`, `Songs`). Six sections
@@ -958,6 +1163,131 @@ absent the title block is unchanged.
 - **Untouched.** The cover backdrop, artwork, seek bar, transport, chip,
   volume, queue, empty state and close chevron behave exactly as before.
 
+### Now Playing lyrics (pass 6)
+
+- **Controls.** Two `line` small plaques sit under the title block in
+  `NowPlayingInfo` (not in the top bar): "Lyrics" (`quote.bubble`) and "Add to
+  playlist" (`text.badge.plus`), both in the `line` tier (goldInk ink and
+  hairline) so they read
+  as controls on the cover backdrop without competing with the gold
+  play/pause. A `ViewThatFits(in: .horizontal)` keeps them on one row when
+  they fit and folds them into a column at large Dynamic Type sizes. The like
+  heart stays where pass 5 put it (beside the title). "Lyrics" sets
+  `lyricsTrack`, which presents `NowPlayingLyricsView` as a full-screen cover
+  over Now Playing with `env` and the theme injected.
+- **Cover layout.** `NowPlayingLyricsView` draws the ground and
+  `RegistrationSheet` (no cover backdrop: this is a reading page), the shared
+  `NowPlayingTopBar` with the running line "Ryotunes / Lyrics", gloss 歌詞 and
+  close label "Close lyrics" (it still reads `P 07/07`), then a header of the
+  track title in `section` over the artists in `detail` with a vein hairline,
+  then the lyrics area, then a footer caption. The cover follows
+  `env.playback.current` and falls back to the track it was opened for, so a
+  queue advance reloads it through `.task(id: track.id)`.
+- **Loading.** `LyricsStatus`: a 22 pt lapis `WorkingSeal` over "Looking for
+  lyrics…" (`row`, `fg`) and "Checking this iPhone, LRCLIB and lrc.red."
+  (`detail`, `fg2`), centred in the area above the footer and combined for
+  VoiceOver. The lyrics load from `await env.lyrics.lyrics(for: track)`; a
+  result is stored in `@State` as `.loaded(Lyrics)` with its timed-line table
+  precomputed, a nil answer becomes `.notFound`, and a cancelled task
+  (track change or dismissal) applies nothing.
+- **Synced lyrics.** `SyncedLyricsView` reads `env.playback.position` in its
+  own body (so the parent header does not re-render on every tick), converts
+  it to `Int((position * 1000).rounded(.down))`, and finds the active line by
+  binary search over `[TimedLyricLine]` (the timed lines' `(index, timeMS)`
+  pairs, built once when the lyrics land, sorted by time then line index).
+  The active line is the last timed line at or before the position; nil
+  before the first timed line. Lines sit in a centred `VStack` inside a
+  `ScrollViewReader` + `ScrollView` with 160 pt of vertical padding so the
+  first and last lines can reach the centre. Inactive lines are `proof` (15
+  regular) in `fg2`; the active line is `section` (21 bold) in `fg` with a
+  24 x 3 `sel` cut-3 blade beneath it (the tick ruler's marker motif); empty
+  timed cues show a centred `music.note` glyph (`fg3`, `sel` and larger when
+  active) so an instrumental break is visible and tappable. Timed lines are
+  buttons (plain style) that call `env.playback.seek(to: Double(timeMS) /
+  1000)` with a tap haptic; untimed lines are plain text. When the active
+  index changes (and once on appearance, `initial: true`) the list scrolls the
+  active line to the centre (`scrollTo(_:anchor: .center)`) over 240 ms
+  OutCubic, or without animation under reduced motion, after one main-actor
+  `Task.yield()` so the rows are registered. Scrolling fires on index change
+  only, never on a timer, so it does not fight a thumb dragging the list
+  between line changes; the next line change re-centres it. VoiceOver reads
+  each line with the value "Current line" when active and the hint "Seeks to
+  this line"; empty cues read "Musical break".
+- **Unsynced lyrics.** `PlainLyricsView`: a `ScrollView` of the lines centred
+  in `proof` `fg` (max 560 wide), blank lines kept as 13 pt gaps. The footer
+  reads "Not synced · <source>" (the note in `caption` `fg3`, the source in
+  `monoSm` `fg3`).
+- **Instrumental and misses.** An instrumental answer shows `EmptyState`
+  "Instrumental" / "This recording has no lyrics to show." (`music.mic`) and
+  only the source in the footer. A miss shows `EmptyState` "No lyrics found
+  for “Title”" / "Nothing matched in LRCLIB or lrc.red." (`quote.bubble`),
+  with no footer. A synced flag with no timed lines falls back to the plain
+  view and the "Not synced" footer.
+- **Source caption.** The footer always names `Lyrics.source` as the service
+  returns it ("LRCLIB", "lrc.red" or "Local file"), centred at the foot of
+  the cover above the home indicator, combined into one VoiceOver element
+  ("Lyrics from LRCLIB", "Not synced. Lyrics from lrc.red").
+
+### Add to playlist (pass 6)
+
+- **Where it starts.** Now Playing's "Add to playlist" plaque sets `addTrack`
+  (any current track, local or provider) and the Library's local row context
+  menu "Add to playlist…" sets the same state; both present
+  `LithicAddToPlaylistPicker(track:)` as a `.fullScreenCover(item:)` with
+  `env` and the theme injected (Now Playing nests the cover over its own
+  cover; the Library presents it over its stack).
+- **Picker.** Described under "Playlist parts" in section 2: a Lithic paper
+  cover with close chevron ("Close add to playlist") and running line
+  "Ryotunes / Add to playlist", the song slab, "Your playlists" with a count
+  mark and one row per device playlist (title, `PlaylistCopy.trackCount`,
+  quiet plus), and the "New playlist…" row. The picker reloads
+  `env.playlists.playlists()` on appear; with no playlists the list is
+  replaced by "No playlists yet. Create one and this song is added to it."
+- **Adding.** A playlist row calls `env.playlists.add(track, to: id)` and
+  reports the playlist's stored title to `onAdded`; the picker dismisses, and
+  the presenter raises "Added to “Title”" through its overlay centre (Now
+  Playing's local `overlays`, RootView's `overlays` for the Library). In the
+  Library the cover's `onDismiss` also reloads the local sections so the
+  playlist cards' track counts update.
+- **New playlist.** "New playlist…" raises `LithicPromptDialogView` inside
+  the picker ("New playlist" / "Name the playlist. “Title” is added to it." /
+  placeholder "Playlist title" / "Create and add"); confirming calls
+  `env.playlists.create(title:)` (the store trims and caps the name), then
+  `env.playlists.add(track, to: created.id)`, then reports the stored title
+  and dismisses. A create failure raises "Could not create the playlist"; an
+  add failure after a successful create raises "Could not add “Title”" with
+  "The playlist “Name” was created, but the song could not be added. …" and
+  reloads the list. Errors are `LithicDialogView` overlays inside the cover.
+- **What it does not do.** The picker does not mark playlists that already
+  hold the song; the store's `INSERT OR IGNORE` dedupes, and the placard
+  reports the add that was asked for. There is no "remove from playlist" in
+  the picker; removal lives on the playlist page.
+
+### Local playlists and smart playlists (pass 6)
+
+- **Routes.** `BrowseRoute` gains `.localPlaylist(id:title:)` and
+  `.smartPlaylist(id:title:)`; `BrowseDestinationView` builds
+  `LocalPlaylistDetailView(playlistID:)` and
+  `SmartPlaylistView(smartID:title:)` for them and hides the system
+  navigation bar, like the provider pages. `BrowseRoute(item:)` is unchanged,
+  so Home's shelves never produce these routes.
+- **Cards.** The Library's playlist cards are private to `LibraryView.swift`
+  (`PlaylistCardShelf`, `LibraryPlaylistCard`) and copy `LithicBrowseCard`'s
+  measure, press style, kind tag and shelf bleed, with a hatched `field` tile
+  and a glyph in place of cover art. Device cards carry the tag "Playlist"
+  and `PlaylistCopy.trackCount`; smart cards carry "Smart" and a short line
+  ("Top plays", "Last 7 days", "1 to 2 weeks ago").
+- **Copy.** Device playlist counts: "No tracks yet", "1 track", "5 tracks".
+  Smart empty states: title "Nothing here yet" with the per-list explanation
+  in `SmartPlaylistCatalog`. Smart leads: "Your most played songs from the
+  last 30 days." / "Songs you played in the last 7 days, newest first." /
+  "Songs you last played one to two weeks ago, oldest first."
+- **Refresh.** `LocalPlaylistDetailView` and `SmartPlaylistView` read their
+  stores synchronously in `.task` on each appearance; the Library's local
+  sections reload on `.task`, `.onChange(of: path)`, `.onChange(of:
+  tracks.count)`, pull to refresh and after a delete or an add-to-playlist
+  cover.
+
 ### Copy
 
 All strings are English, sentence case, second person, no em dashes, no
@@ -982,18 +1312,21 @@ ios/Ryotunes/Design/
   ArtworkView.swift         artwork source/cache/view, empty cover, backdrop
   SeekBar.swift             TimeFormat, Track helpers, SeekBar
   TransportControls.swift   play/pause, toggle transport, step buttons
-  LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists
+  LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists (+ add/remove from playlist actions, pass 6)
   LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card + style, browse shelf (pass 3; libraryProviders pass 4, YouTube Music added in the pass 5 follow-up)
   LithicDetail.swift        detail bar, detail head, loading slab, error slab (pass 3)
+  LithicPlaylists.swift     PlaylistCopy, LithicPromptModel + LithicPromptDialogView, LithicAddToPlaylistPicker (pass 6)
   LithicPaper.swift         LithicPaperBackground + lithicPaperBackground() for pages inside a NavigationStack (pass 3)
 ios/Ryotunes/UI/
   RootView.swift            LithicPlace, RootView, MastheadBar, LithicBottomBar
   HomeView.swift            HomeView (provider shelves, NavigationStack), HomeNowPlayingCard
-  BrowseRoute.swift         BrowseRoute (playlist/album, artist) + BrowseDestinationView shared by Home's and Library's stacks (pass 4)
+  BrowseRoute.swift         BrowseRoute (playlist/album, artist; localPlaylist + smartPlaylist pass 6) + BrowseDestinationView shared by Home's and Library's stacks (pass 4, extended pass 6)
   PlaylistDetailView.swift  PlaylistDetailView (playlist and album pages)
   ArtistDetailView.swift    ArtistDetailView (top songs, album and playlist shelves)
-  LibraryView.swift         LibraryView (local music, SoundCloud, TIDAL and YouTube Music library sections, NavigationStack), import/delete flows
-  NowPlayingView.swift      NowPlayingView and its private sections (like plaque, pass 5)
+  LocalPlaylistDetailView.swift  LocalPlaylistDetailView, ReorderTrackRow (device playlist page: play, reorder, rename, delete; pass 6)
+  SmartPlaylistView.swift   SmartPlaylistInfo, SmartPlaylistCatalog, SmartPlaylistView (On Repeat / Recently Played / Rediscover; pass 6)
+  LibraryView.swift         LibraryView (local music, Recently played, Playlists, SoundCloud/TIDAL/YouTube Music sections, NavigationStack), PlaylistCardShelf, LibraryPlaylistCard, import/delete flows
+  NowPlayingView.swift      NowPlayingView and its private sections (like plaque pass 5; lyrics cover, synced/plain lyrics, action row pass 6)
   MiniPlayerBar.swift       MiniPlayerBar
   SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsSoundCloudSection, SettingsTidalSection, SettingsYouTubeSection, TidalDeviceCodePanel
   SearchView.swift          SearchView (source chips), SearchSpecStrip
@@ -1395,3 +1728,156 @@ third-party packages. Points to watch on the first macOS build:
   failing provider. Confirm a pull while one provider is slow does not flash
   the loading slabs and that the third outcome is applied in the same
   generation as the other two (a stale generation drops all three).
+
+### Pass 6 risks (written without a compiler)
+
+- **Parallel-lane APIs.** The pass 6 UI was written against the contract in
+  `ios/ARCHITECTURE.md` and then checked against the landed lane files:
+  `Core/Store/HistoryStore.swift` (`onRepeatPlaylistID`,
+  `recentlyPlayedPlaylistID`, `rediscoverPlaylistID`, `recentUnique(since:
+  limit:)`, `tracks(forSmartID:now:)`), `Core/Store/PlaylistStore.swift`
+  (`DevicePlaylist`, `playlists()`, `create(title:)`, `rename(id:title:)`,
+  `delete(id:)`, `tracks(in:)`, `add(_:to:)`, `remove(trackID:from:)`,
+  `reorder(id:from:to:)`), `Core/Lyrics/LyricsModels.swift` (`Lyrics`,
+  `LyricsLine`, `LyricsWord`), `Core/Lyrics/LyricsService.swift`
+  (`lyrics(for:) async -> Lyrics?`) and `App/AppEnvironment.swift`
+  (`env.history`, `env.playlists`, `env.lyrics`). Any rename there must be
+  mirrored in `NowPlayingView`, `LibraryView`, `LocalPlaylistDetailView`,
+  `SmartPlaylistView`, `LithicPlaylists.swift` and `SmartPlaylistCatalog`.
+  The lyrics lane already defines an internal `LyricsTiming` in
+  `Core/Lyrics/LyricsMatcher.swift`; the Now Playing timing helper was renamed
+  `LyricLineTiming` (private to `NowPlayingView.swift`) to keep the two apart.
+- **Reorder semantics.** `PlaylistStore.reorder(id:from:to:)` takes the moved
+  song's **final zero-based position** (it clamps `to` to `count - 1`, removes
+  at `from` and inserts at that position). SwiftUI's `.onMove` hands over an
+  **insertion offset in the list before removal** (`destination` is one past
+  the final index when moving down). `LocalPlaylistDetailView.moveTracks`
+  converts with `destination > from ? destination - 1 : destination` and
+  updates the local array with `move(fromOffsets:toOffset:)` for the List
+  animation, then reloads from the store. Verify in the simulator: (1) drag a
+  row down one, to the middle and to the end, and up to the top, and confirm
+  the persisted order matches what the list shows after leaving and reopening
+  the playlist; (2) the optimistic move and the reload do not flash a jump;
+  (3) a failed reorder puts the old order back and raises the dialog.
+- **`.onMove` inside a `List` in edit mode.** Edit mode swaps the read layout
+  for a `VStack` of header + transparent `List` (not a List nested in a
+  ScrollView), with `.listStyle(.plain)`, `.scrollContentBackground(.hidden)`,
+  `.environment(\.editMode, $editMode)` and `.onMove`. The page's
+  `.lithicPaperBackground()` sits behind the VStack, so the List shows paper
+  when its scroll background is hidden. Check in the simulator that (1) the
+  system reorder grips appear on the trailing edge with the row inset at the
+  page inset and do not cover the duration; (2) dragging works by the grip and
+  the list animates; (3) "Done" returns to the read layout at the top of the
+  page; (4) VoiceOver's reorder actions work in edit mode. If the List's
+  grips clash with the row insets, set the trailing row inset to 0 and pad the
+  row content itself. The `EditMode` environment is bound with
+  `$editMode`; the List only exists while `editMode == .active`, so the two
+  never disagree.
+- **Lyrics timing and scrolling.** `LyricLineTiming.activeLineIndex` binary
+  searches the sorted `[TimedLyricLine]` table built in `load`; the active
+  index is recomputed in `SyncedLyricsView.body` from `env.playback.position`
+  (four ticks a second), so only that child re-renders per tick and the
+  search is O(log n). `scrollTo` runs on `onChange(of: activeIndex,
+  initial: true)` after `await Task.yield()` inside a
+  `Task { @MainActor in ... }`, with `withAnimation` over 240 ms OutCubic (no
+  animation under reduced motion). Check in the simulator that (1) opening
+  the cover mid-song scrolls straight to the current line; (2) the active
+  line advances with playback and re-centres; (3) dragging the list is only
+  re-centred on the next line change, not every tick; (4) tapping a line
+  seeks playback and the active line moves there; (5) a synced result whose
+  lines are all untimed falls back to the plain view with "Not synced". If
+  the first `scrollTo` lands before the rows exist, increase the yield to a
+  short `Task.sleep` or move the initial scroll into `.onAppear` of the line
+  list.
+- **Lyrics copy and states.** The loading line, "Not synced", the source
+  caption ("LRCLIB", "lrc.red", "Local file"), the instrumental note and the
+  miss ("No lyrics found for “Title”" / "Nothing matched in LRCLIB or
+  lrc.red.") follow the pass 6 contract. A local track with a companion `.lrc`
+  or `.txt` names "Local file" as its source; a local track with neither
+  shows the miss line. A radio track always misses (the service returns nil
+  for radio). Check long titles in the header (`lineLimit(2)`) and the miss
+  title (the empty state title wraps).
+- **Lyrics cover over Now Playing.** `NowPlayingView` presents the lyrics
+  cover and the add-to-playlist picker as two `.fullScreenCover(item:)`
+  modifiers on its own root, inside RootView's full-screen cover. Both
+  receive `.environment(env)` and `.environment(\.lithicTheme, theme)`
+  explicitly, like Now Playing itself. Confirm in the simulator that (1)
+  nested full-screen covers present and dismiss cleanly on iOS 17; (2) the
+  lyrics cover follows a queue advance (`.task(id: track.id)`); (3) the
+  add-to-playlist picker's "Added to “Title”" placard is visible on Now
+  Playing after the picker dismisses (it is drawn by Now Playing's local
+  `overlays`, whose 5 s timer starts while the picker is still sliding away);
+  (4) closing Now Playing while a cover is up does not leave the cover behind.
+- **Add-to-playlist picker.** `LithicAddToPlaylistPicker` reads
+  `env.playlists.playlists()` in `onAppear`, adds through `env.playlists.add`,
+  creates through `env.playlists.create` and reports the stored (trimmed,
+  capped) title through `onAdded`. Check in the simulator that (1) adding to
+  an existing playlist dismisses, raises the placard and updates the Library
+  card's count when the Library presented it (`onDismiss` reloads the local
+  sections); (2) "New playlist…" raises the prompt over the picker, the field
+  focuses and the keyboard rises, "Create and add" is disabled until the
+  field has non-whitespace text, and confirming creates the playlist with the
+  song in it; (3) an empty list shows the note and only "New playlist…";
+  (4) the prompt's Cancel/scrim tap returns to the picker, not to the
+  presenter. The picker is a full-screen cover, so it carries its own close
+  bar and draws its error dialogs and prompt locally.
+- **Text prompt keyboard.** `LithicPromptDialogView` is drawn as an overlay
+  (in the Library over the NavigationStack, in `LocalPlaylistDetailView` over
+  the page, in the picker over the cover). Its field focuses after a 250 ms
+  sleep so the keyboard rises with the dialog. Check in the simulator at the
+  smallest screen size that the dialog panel and its Cancel/confirm row stay
+  above the keyboard (SwiftUI's keyboard avoidance shrinks the overlay's
+  host; if the panel is covered, wrap the panel in a `ScrollView` or offset
+  it up when focused). The prompt's `@State text` is seeded from
+  `initialText`; call sites give the view `.id(model.id)` so a second prompt
+  starts with fresh text. `textInputAutocapitalization(.words)` is used for
+  playlist names.
+- **Library sections and numbering.** Section order is Local music (1),
+  Recently played (2, only when non-empty), Playlists (3 or 2), then the
+  loaded providers. `sectionTotal` is `2 + (recent ? 1 : 0) + provider
+  sections`; `sectionStart(for:)` starts providers at `3 + (recent ? 1 : 0)`.
+  With all three providers loaded and a recent list the page reaches
+  `14 / 14` (was `12 / 12`). The `Playlists` fact in the page head counts
+  device playlists only (not the three smart lists). Check that the marks
+  recount when Recently played appears/disappears (first play recorded, or a
+  pull to refresh after a week) and that the `Playlists` fact updates after a
+  create or delete.
+- **Recently played freshness.** The list is a synchronous read on `.task`,
+  `.onChange(of: path)`, `.onChange(of: tracks.count)`, pull to refresh and
+  after a delete. It is not re-read while the Library stays on screen and a
+  song crosses the play threshold (history records after half the song or
+  30 s); switching to another place and back recreates the view and reloads,
+  and returning from a pushed page reloads through `path`. Local snapshots
+  whose file has since been deleted are filtered out; a deleted song can
+  still appear inside a device playlist that holds a snapshot of it (the
+  store keeps snapshots, as the Go store does) and playing it will fail with
+  the playback layer's missing-file behaviour.
+- **Library cards and shelf bleed.** `LibraryPlaylistCard` copies
+  `LithicBrowseCard`'s measure (132/180), kind tag and press style with a
+  hatched `field` tile and a glyph; `PlaylistCardShelf` copies
+  `LithicBrowseShelf`'s negative-inset bleed. Check that the cards scroll to
+  the screen edges, that the first card lines up with the page inset, that
+  the two shelves (device then smart) read as one section with the "Smart
+  playlists" kicker between them, and that long playlist titles wrap to two
+  lines without pushing the subtitle off. The "New playlist" plaque sits
+  under the shelves, not in the section head.
+- **New playlist prompt placement.** The Library's prompt overlay is attached
+  to the `NavigationStack`, so its scrim covers the content column (below the
+  masthead, above the mini player and bottom navigation) rather than the whole
+  window; RootView's overlay centre cannot carry a text prompt. The same is
+  true of `LocalPlaylistDetailView`'s rename prompt. Check that the scrim
+  reads as modal in both places and that confirming creates the playlist,
+  shows "Created “Title”" and pushes its page in one motion.
+- **SF Symbols added in pass 6.** `quote.bubble`, `text.badge.plus`,
+  `music.mic`, `music.note`, `arrow.up.arrow.down`, `pencil`, `trash`,
+  `checkmark`, `repeat`, `clock.arrow.circlepath` and `sparkles` are expected
+  in iOS 17; a missing name renders an empty glyph rather than failing the
+  build. `minus.circle`, `plus`, `chevron.down`, `chevron.left` and
+  `play.fill` are already used elsewhere.
+- **Untouched behaviour.** Now Playing's artwork, seek, transport, chip,
+  volume, queue, like plaque and empty state, the Library's import/delete
+  flows and provider sections, and Home's shelves and detail pages are
+  unchanged apart from the additions above; the only edit to shared code
+  outside the new files is `LithicTrackRow`'s two optional context-menu
+  closures, `BrowseRoute`'s two new cases and `BrowseDestinationView`'s two
+  new branches.

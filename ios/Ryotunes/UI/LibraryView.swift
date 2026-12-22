@@ -33,13 +33,16 @@ private struct ProviderLibraryShelf: Identifiable {
 }
 
 /// The Library place: every imported local track as a Lithic slab of ruled
-/// rows, then what the signed-in providers keep for the reader (SoundCloud
-/// likes and playlists, TIDAL favorites and playlists, YouTube Music liked
-/// songs with playlists, albums and artists). The page lives in its
-/// own NavigationStack so playlist, album and artist cards push their pages
-/// inside the place; import, delete, pull to refresh and the local empty state
-/// keep working as before, and each provider keeps its own loading, error and
-/// retry state so one failing never hides the rest.
+/// rows, then the last week of listening ("Recently played") and the
+/// "Playlists" shelf (device playlists and the three smart playlists, plus
+/// "New playlist"), then what the signed-in providers keep for the reader
+/// (SoundCloud likes and playlists, TIDAL favorites and playlists, YouTube
+/// Music liked songs with playlists, albums and artists). The page lives in its
+/// own NavigationStack so playlist, album, artist, device playlist and smart
+/// playlist cards push their pages inside the place; import, delete, pull to
+/// refresh and the local empty state keep working as before, and each provider
+/// keeps its own loading, error and retry state so one failing never hides
+/// the rest.
 struct LibraryView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(LithicOverlayCenter.self) private var overlays
@@ -53,6 +56,10 @@ struct LibraryView: View {
     @State private var loadGeneration = 0
     @State private var retryGenerations: [ProviderID: Int] = [:]
     @State private var loadTask: Task<Void, Never>?
+    @State private var recentTracks: [Track] = []
+    @State private var devicePlaylists: [DevicePlaylist] = []
+    @State private var addTrack: Track?
+    @State private var newPlaylistPrompt: LithicPromptModel?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -62,6 +69,23 @@ struct LibraryView: View {
                     BrowseDestinationView(route: route, onOpen: { item in open(item) })
                 }
                 .toolbar(.hidden, for: .navigationBar)
+        }
+        .overlay {
+            ZStack {
+                if let prompt = newPlaylistPrompt {
+                    LithicPromptDialogView(model: prompt, onDismiss: { newPlaylistPrompt = nil })
+                        .id(prompt.id)
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : LithicMotion.dialogInAnimation, value: newPlaylistPrompt?.id)
+        }
+        .fullScreenCover(item: $addTrack, onDismiss: { reloadLocalSections() }) { track in
+            LithicAddToPlaylistPicker(track: track, onAdded: { title in
+                overlays.showPlacard("Added to “\(title)”")
+            })
+            .environment(env)
+            .environment(\.lithicTheme, theme)
         }
     }
 
@@ -89,6 +113,27 @@ struct LibraryView: View {
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(2)
 
+                if hasRecentSection {
+                    LithicSectionHead(
+                        title: "Recently played",
+                        mark: LithicOrdinal.mark(recentlyPlayedNumber, of: sectionTotal)
+                    )
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(2)
+
+                    recentSection
+                        .padding(.top, LithicMetrics.sectionTitleGap)
+                        .lithicReveal(3)
+                }
+
+                LithicSectionHead(title: "Playlists", mark: LithicOrdinal.mark(playlistsNumber, of: sectionTotal))
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(3)
+
+                playlistsSection
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                    .lithicReveal(4)
+
                 ForEach(BrowseCopy.libraryProviders, id: \.self) { provider in
                     providerGroup(provider)
                         .padding(.top, LithicMetrics.headerBottom)
@@ -105,7 +150,14 @@ struct LibraryView: View {
             await reloadAll()
         }
         .task {
+            reloadLocalSections()
             await startLoadIfNeeded()
+        }
+        .onChange(of: path) { _, _ in
+            reloadLocalSections()
+        }
+        .onChange(of: tracks.count) { _, _ in
+            reloadLocalSections()
         }
         .fileImporter(
             isPresented: $showImporter,
@@ -120,10 +172,11 @@ struct LibraryView: View {
     private func pageHead(tracks: [Track], importing: Bool) -> some View {
         LithicPageHead(
             title: "Library",
-            lead: "Your music on this iPhone, and your likes on SoundCloud, TIDAL and YouTube Music.",
+            lead: "Your music on this iPhone, your playlists and recent plays, and your likes on SoundCloud, TIDAL and YouTube Music.",
             facts: [
                 SpecFact(label: "Songs", value: TimeFormat.count(tracks.count)),
-                SpecFact(label: "Time", value: TimeFormat.clock(tracks.reduce(0) { $0 + $1.duration }))
+                SpecFact(label: "Time", value: TimeFormat.clock(tracks.reduce(0) { $0 + $1.duration })),
+                SpecFact(label: "Playlists", value: TimeFormat.count(devicePlaylists.count))
             ]
         ) {
             LithicPlaqueButton(
@@ -162,7 +215,8 @@ struct LibraryView: View {
                             index: pair.offset,
                             tracks: tracks,
                             isLast: pair.offset == tracks.count - 1,
-                            onDelete: { requestDelete(pair.element) }
+                            onDelete: { requestDelete(pair.element) },
+                            onAddToPlaylist: { addTrack = pair.element }
                         )
                     }
                 }
@@ -217,6 +271,149 @@ struct LibraryView: View {
                     Spacer(minLength: 0)
                 }
             }
+        }
+    }
+
+    // MARK: Recently played and playlists
+
+    private var hasRecentSection: Bool {
+        !recentTracks.isEmpty
+    }
+
+    /// The last week's songs as a slab of rows, newest first (the store
+    /// dedupes by track id and caps at ten). Hidden when there is nothing to
+    /// show, so the Library never opens with an empty history block.
+    private var recentSection: some View {
+        LithicSlab(inset: 0) {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(recentTracks.enumerated()), id: \.element.id) { pair in
+                    LithicTrackRow(
+                        track: pair.element,
+                        index: pair.offset,
+                        tracks: recentTracks,
+                        isLast: pair.offset == recentTracks.count - 1
+                    )
+                }
+            }
+        }
+    }
+
+    /// Device playlists (when there are any) and the three smart playlists as
+    /// shelves of cards that bleed to the screen edges like the provider
+    /// shelves, with the "New playlist" plaque under them.
+    private var playlistsSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !devicePlaylists.isEmpty {
+                PlaylistCardShelf {
+                    ForEach(devicePlaylists) { playlist in
+                        LibraryPlaylistCard(
+                            title: playlist.title,
+                            subtitle: PlaylistCopy.trackCount(playlist.trackCount),
+                            tag: "Playlist",
+                            systemImage: "music.note.list"
+                        ) {
+                            openLocalPlaylist(playlist)
+                        }
+                    }
+                }
+            }
+            smartPlaylistKicker
+                .padding(.top, devicePlaylists.isEmpty ? 0 : LithicMetrics.sectionBelow)
+            PlaylistCardShelf {
+                ForEach(SmartPlaylistCatalog.all) { info in
+                    LibraryPlaylistCard(
+                        title: info.title,
+                        subtitle: info.cardSubtitle,
+                        tag: "Smart",
+                        systemImage: info.symbol
+                    ) {
+                        openSmartPlaylist(info)
+                    }
+                }
+            }
+            .padding(.top, 9)
+            HStack(spacing: 8) {
+                LithicPlaqueButton(title: "New playlist", systemImage: "plus", tier: .line, size: .small) {
+                    presentNewPlaylistPrompt()
+                }
+                .accessibilityHint(Text("Creates an empty playlist you can add songs to"))
+                Spacer(minLength: 0)
+            }
+            .padding(.top, LithicMetrics.sectionTitleGap)
+        }
+    }
+
+    private var smartPlaylistKicker: some View {
+        HStack(spacing: 8) {
+            LithicText(
+                "Smart playlists",
+                role: .monoSm,
+                color: theme.colors.fg3,
+                tracking: 1.2,
+                uppercase: true,
+                lineLimit: 1
+            )
+            Rectangle()
+                .fill(theme.colors.lineWash)
+                .frame(height: LithicMetrics.hairline)
+                .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    @MainActor
+    private func reloadLocalSections() {
+        let since = Date().addingTimeInterval(-7 * 86_400)
+        // History keeps a snapshot of every play, including local files that
+        // were deleted since; drop local entries that are no longer in the
+        // library so a row never points at a file that is gone.
+        let localIDs = Set(env.library.tracks.map(\.id))
+        recentTracks = env.history.recentUnique(since: since, limit: 10).filter { track in
+            !track.isLocal || localIDs.contains(track.id)
+        }
+        devicePlaylists = env.playlists.playlists()
+    }
+
+    @MainActor
+    private func openLocalPlaylist(_ playlist: DevicePlaylist) {
+        LithicHaptics.select()
+        path.append(.localPlaylist(id: playlist.id, title: playlist.title))
+    }
+
+    @MainActor
+    private func openSmartPlaylist(_ info: SmartPlaylistInfo) {
+        LithicHaptics.select()
+        path.append(.smartPlaylist(id: info.id, title: info.title))
+    }
+
+    @MainActor
+    private func presentNewPlaylistPrompt() {
+        newPlaylistPrompt = LithicPromptModel(
+            title: "New playlist",
+            message: "Name the playlist. You can add songs from your library or Now Playing.",
+            placeholder: "Playlist title",
+            confirmTitle: "Create",
+            confirmKind: .gold,
+            initialText: "",
+            onConfirm: { title in createPlaylist(title: title) }
+        )
+    }
+
+    @MainActor
+    private func createPlaylist(title: String) {
+        do {
+            let playlist = try env.playlists.create(title: title)
+            reloadLocalSections()
+            LithicHaptics.select()
+            overlays.showPlacard("Created “\(playlist.title)”")
+            path.append(.localPlaylist(id: playlist.id, title: playlist.title))
+        } catch {
+            overlays.present(LithicDialogModel(
+                title: "Could not create the playlist",
+                message: "\(error.localizedDescription) Try again.",
+                actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+            ))
         }
     }
 
@@ -388,15 +585,21 @@ struct LibraryView: View {
         return 1 + shelves(for: snapshot).count
     }
 
-    /// Local music is 1, then each loaded provider's sections in order.
+    /// Local music is 1, Recently played is 2 when it shows (the store had
+    /// something from the last week), Playlists follows, then each loaded
+    /// provider's sections in order.
     private var sectionTotal: Int {
-        1 + BrowseCopy.libraryProviders.reduce(0) { partial, provider in
+        2 + (hasRecentSection ? 1 : 0) + BrowseCopy.libraryProviders.reduce(0) { partial, provider in
             partial + sectionCount(for: provider)
         }
     }
 
+    private var recentlyPlayedNumber: Int { 2 }
+
+    private var playlistsNumber: Int { hasRecentSection ? 3 : 2 }
+
     private func sectionStart(for provider: ProviderID) -> Int {
-        var index = 2
+        var index = 3 + (hasRecentSection ? 1 : 0)
         for id in BrowseCopy.libraryProviders {
             if id == provider { break }
             index += sectionCount(for: id)
@@ -446,6 +649,7 @@ struct LibraryView: View {
     @MainActor
     private func reloadAll() async {
         reloadLocal()
+        reloadLocalSections()
         loadGeneration &+= 1
         let gen = loadGeneration
         let registry = env.providers
@@ -643,6 +847,7 @@ struct LibraryView: View {
                         try library.delete(track)
                         playback.removeTracks(ids: [track.id])
                         overlayCenter.showPlacard("Deleted “\(title)”")
+                        reloadLocalSections()
                     } catch {
                         let message = error.localizedDescription
                         overlayCenter.present(LithicDialogModel(
@@ -654,5 +859,107 @@ struct LibraryView: View {
                 }
             ]
         ))
+    }
+}
+
+// MARK: - Playlist cards
+
+/// A horizontal run of playlist cards that bleeds to the screen edges, the
+/// same geometry as `LithicBrowseShelf`: the scroll view takes a negative
+/// page-inset padding and its row restores the inset, so cards scroll off the
+/// trailing edge while the first card lines up with the page inset.
+private struct PlaylistCardShelf<Content: View>: View {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .top, spacing: LithicMetrics.sectionTitleGap) {
+                content
+            }
+            .padding(.horizontal, LithicMetrics.pageInset)
+            .padding(.vertical, 4)
+        }
+        .padding(.horizontal, -LithicMetrics.pageInset)
+    }
+}
+
+/// A playlist card in the Library shelf: the same 132 pt measure (180 pt at
+/// accessibility sizes) as `LithicBrowseCard`, with a `field` tile carrying
+/// the quiet hatch and a glyph instead of cover art, a small kind tag
+/// ("Playlist" or "Smart") on its lower corner, the title in `row` over the
+/// subtitle in `detail`. Tapping opens the playlist page; the press wash and
+/// 1 pt sink are the browse card's.
+private struct LibraryPlaylistCard: View {
+    let title: String
+    let subtitle: String
+    let tag: String
+    let systemImage: String
+    let action: () -> Void
+
+    @Environment(\.lithicTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var cardWidth: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 180 : 132
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 0) {
+                cover
+                LithicText(title, role: .row, color: theme.colors.fg, lineLimit: 2)
+                    .padding(.top, 8)
+                LithicText(subtitle, role: .detail, color: theme.colors.fg2, lineLimit: 1)
+                    .padding(.top, 2)
+            }
+            .frame(width: cardWidth, alignment: .leading)
+        }
+        .buttonStyle(LithicBrowseCardButtonStyle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("\(title), \(tag), \(subtitle)"))
+        .accessibilityHint(Text("Opens the playlist"))
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private var cover: some View {
+        ZStack {
+            theme.colors.field
+            HatchPattern(
+                spacing: 6,
+                lineWidth: 1,
+                color: theme.colors.fg.opacity(theme.colors.isDark ? 0.10 : 0.08)
+            )
+            Image(systemName: systemImage)
+                .font(.system(size: cardWidth * 0.30, weight: .regular))
+                .foregroundStyle(theme.colors.fg3)
+        }
+        .frame(width: cardWidth, height: cardWidth)
+        .clipShape(CutRect(cut: LithicCut.mid))
+        .overlay {
+            CutRect(cut: LithicCut.mid)
+                .strokeBorder(theme.colors.vein, lineWidth: LithicMetrics.hairline)
+        }
+        .overlay(alignment: .bottomLeading) {
+            kindTag.padding(6)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var kindTag: some View {
+        LithicText(tag, role: .monoSm, color: theme.colors.fg2, tracking: 1.0, uppercase: true, lineLimit: 1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background {
+                CutRect(cut: LithicCut.tooltip)
+                    .fill(theme.colors.ground)
+            }
+            .overlay {
+                CutRect(cut: LithicCut.tooltip)
+                    .strokeBorder(theme.colors.vein, lineWidth: LithicMetrics.hairline)
+            }
     }
 }
