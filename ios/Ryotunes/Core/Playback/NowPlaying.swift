@@ -71,17 +71,22 @@ final class NowPlayingArtworkCache {
         Task.detached(priority: .utility) { [weak self] in
             let data = try? Data(contentsOf: url)
             let image = data.flatMap { UIImage(data: $0) }
-            await MainActor.run {
-                guard let self else { return }
-                self.loading.remove(thumbnail)
-                guard let image else {
-                    self.missing.insert(thumbnail)
-                    return
-                }
-                self.cache[thumbnail] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                onLoaded?()
-            }
+            await self?.finishArtworkLoad(thumbnail: thumbnail, image: image, onLoaded: onLoaded)
         }
         return nil
+    }
+
+    private func finishArtworkLoad(
+        thumbnail: String,
+        image: UIImage?,
+        onLoaded: (@MainActor () -> Void)?
+    ) {
+        loading.remove(thumbnail)
+        guard let image else {
+            missing.insert(thumbnail)
+            return
+        }
+        cache[thumbnail] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        onLoaded?()
     }
 }

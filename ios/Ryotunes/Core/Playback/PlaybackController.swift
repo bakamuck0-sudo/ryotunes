@@ -8,8 +8,11 @@ import UIKit
 /// playback lane. SwiftUI observes the read-only properties; mutations go
 /// through the public methods below.
 ///
-/// Pass 1 plays local files only. Non-local entries are dropped on restore and
-/// fail gracefully if played directly.
+/// Local files load synchronously from `musicRoot`. Remote tracks (pass 2)
+/// resolve their stream asynchronously through the injected
+/// `TrackStreamResolver`; a generation token guards every async step so rapid
+/// skips cancel earlier work. Entries the resolver cannot play are dropped on
+/// restore.
 @MainActor
 @Observable
 final class PlaybackController {
@@ -32,6 +35,7 @@ final class PlaybackController {
 
     private let settings: SettingsStore
     private let musicRoot: URL
+    private let resolver: TrackStreamResolver
     private let artworkCache = NowPlayingArtworkCache()
 
     /// Source of truth for the queue. `@Observable` tracks mutations to this
@@ -66,6 +70,9 @@ final class PlaybackController {
     @ObservationIgnored private var lastPositionPersistDate = Date.distantPast
     @ObservationIgnored private var volumePersistTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistedVolumePercent: Int?
+    /// Per-entry stream re-resolve attempts after an item failure. Only the
+    /// current entry is kept; cleared on success and when the entry changes.
+    @ObservationIgnored private var streamRetryCounts: [UUID: Int] = [:]
 
     // MARK: - Public derived state
 
@@ -117,9 +124,16 @@ final class PlaybackController {
     /// observers and the periodic time observer. Does not activate the audio
     /// session and does not restore a queue (call `restore()` for that).
     /// `musicRoot` resolves local track files (`localPath` relative paths).
-    init(settings: SettingsStore, musicRoot: URL = LocalPaths.musicRoot) {
+    /// `resolver` defaults to local files only (`TrackStreamResolver.localOnly`);
+    /// `AppEnvironment` injects one backed by the provider registry.
+    init(
+        settings: SettingsStore,
+        musicRoot: URL = LocalPaths.musicRoot,
+        resolver: TrackStreamResolver? = nil
+    ) {
         self.settings = settings
         self.musicRoot = musicRoot
+        self.resolver = resolver ?? TrackStreamResolver.localOnly(musicRoot: musicRoot)
         let loadedVolume = Self.loadVolume(from: settings)
         self.volumeStorage = loadedVolume
         self.lastPersistedVolumePercent = Int((loadedVolume * 100).rounded())
@@ -143,10 +157,13 @@ final class PlaybackController {
     // MARK: - Restore
 
     /// Restores the persisted queue from `queue_json` (with `queue_index` as
-    /// the current index when present). Drops entries that cannot play in pass 1
-    /// (non-local providers, missing local files), clamps the index, loads the
-    /// current track paused and applies `queue_position` (clamped once the real
-    /// duration is known), then clears `queue_position`.
+    /// the current index when present). Drops entries the resolver cannot play
+    /// (`resolver.canPlay`: missing local files, or remote tracks whose
+    /// provider is not registered), clamps the index, loads the current track
+    /// paused and applies `queue_position` (clamped once the real duration is
+    /// known), then clears `queue_position`. Remote current entries resolve
+    /// asynchronously; the pending seek is applied when the resolved item's
+    /// duration loads and playback stays paused.
     func restore() {
         guard engine.entries.isEmpty else { return }
         flushVolume()
@@ -170,9 +187,10 @@ final class PlaybackController {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { Double($0) }
 
+        let resolver = self.resolver
         var restored = QueueEngine()
         restored.restore(state: state, dropping: { entry in
-            !self.isPlayableInPassOne(entry.track)
+            !resolver.canPlay(entry.track)
         })
         engine = restored
 
@@ -384,7 +402,10 @@ final class PlaybackController {
         guard engine.currentIndex.map({ engine.entries.indices.contains($0) }) ?? false else { return }
         if currentItem == nil {
             lastError = nil
-            loadCurrentEntry(autoplay: true)
+            // Preserve a pending restore/media-reset seek when the item is not
+            // installed yet (e.g. a remote resolve is still in flight or was
+            // restarted); otherwise this loads from the start as before.
+            loadCurrentEntry(autoplay: true, startPosition: pendingSeek)
             return
         }
         if duration > 0, position >= duration - 0.05 {
@@ -402,8 +423,10 @@ final class PlaybackController {
         loadCurrentEntry(autoplay: autoplay)
     }
 
-    /// Loads the engine's current entry into the AVPlayer. Reuses a preloaded
-    /// item when the index and entry identity still match.
+    /// Loads the engine's current entry into the AVPlayer. Local files resolve
+    /// synchronously (reusing a preloaded item when the index and entry
+    /// identity still match); remote tracks resolve asynchronously and install
+    /// their item only if the generation and entry identity are still current.
     private func loadCurrentEntry(autoplay: Bool, startPosition: Double? = nil) {
         guard let index = engine.currentIndex, engine.entries.indices.contains(index) else { return }
         let entry = engine.entries[index]
@@ -412,48 +435,72 @@ final class PlaybackController {
         let gen = generation
         seekSequence &+= 1
         removeItemObservers()
-        isSeeking = startPosition != nil
-        pendingSeek = startPosition
-        if startPosition == nil {
+        // Retry counters are per entry: leaving an entry forgets its attempts.
+        streamRetryCounts = streamRetryCounts.filter { $0.key == entry.entryID }
+        let metadataDuration = entry.track.duration > 0 ? entry.track.duration : 0
+        // Clamp a restore/reset position against the known metadata duration
+        // immediately so the UI never shows a bogus position while the real
+        // asset duration is still loading; loadDuration refines the clamp once
+        // the asset duration arrives.
+        let clampedStart: Double? = startPosition.map { requested in
+            let nonNegative = max(0, requested)
+            return metadataDuration > 0 ? min(nonNegative, metadataDuration) : nonNegative
+        }
+        isSeeking = clampedStart != nil
+        pendingSeek = clampedStart
+        if clampedStart == nil {
             resumeAfterPendingSeek = false
         }
-        position = max(0, startPosition ?? 0)
-        duration = entry.track.duration > 0 ? entry.track.duration : 0
+        position = clampedStart ?? 0
+        duration = metadataDuration
         lastError = nil
 
-        let item: AVPlayerItem
-        if let preloaded = preloadedItem, preloadedIndex == index, preloadedEntryID == entry.entryID {
-            item = preloaded
-        } else if let url = mediaURL(for: entry.track) {
-            item = AVPlayerItem(url: url)
+        if entry.track.isLocal {
+            let item: AVPlayerItem
+            if let preloaded = preloadedItem, preloadedIndex == index, preloadedEntryID == entry.entryID {
+                item = preloaded
+            } else if let url = localMediaURL(for: entry.track) {
+                item = AVPlayerItem(url: url)
+            } else {
+                handleLoadFailure(message: "The audio file for this track is missing.")
+                return
+            }
+            clearPreload()
+            installLoadedItem(
+                item,
+                entry: entry,
+                shouldPlay: autoplay,
+                startPosition: clampedStart,
+                generation: gen,
+                durationURL: localMediaURL(for: entry.track)
+            )
         } else {
-            preloadedItem = nil
-            preloadedIndex = nil
-            preloadedEntryID = nil
-            currentItem = nil
-            player.pause()
-            player.replaceCurrentItem(with: nil)
-            isPlaying = false
-            pendingSeek = nil
-            resumeAfterPendingSeek = false
-            isSeeking = false
-            position = 0
-            lastError = entry.track.isLocal
-                ? "The audio file for this track is missing."
-                : "This source is not available yet."
-            schedulePreload()
-            persistQueueState()
-            return
+            clearPreload()
+            beginRemoteResolve(
+                entry: entry,
+                generation: gen,
+                autoplay: autoplay,
+                startPosition: clampedStart
+            )
         }
+    }
 
-        preloadedItem = nil
-        preloadedIndex = nil
-        preloadedEntryID = nil
+    /// Installs a ready `AVPlayerItem` for the current entry and wires the
+    /// observers, autoplay state, duration load, preload and persistence.
+    /// Shared by the local fast path and the async remote-resolve paths.
+    private func installLoadedItem(
+        _ item: AVPlayerItem,
+        entry: QueueEntry,
+        shouldPlay: Bool,
+        startPosition: Double?,
+        generation gen: UInt64,
+        durationURL: URL? = nil
+    ) {
         currentItem = item
         player.replaceCurrentItem(with: item)
         installItemObservers(for: item, generation: gen)
 
-        if autoplay {
+        if shouldPlay {
             activateAudioSession()
             player.play()
             isPlaying = true
@@ -467,17 +514,116 @@ final class PlaybackController {
             persistPosition(force: true)
         }
 
-        loadDuration(for: item, generation: gen, fallbackDuration: entry.track.duration)
+        loadDuration(for: item, generation: gen, fallbackDuration: entry.track.duration, durationURL: durationURL)
         schedulePreload()
         persistQueueState()
     }
 
-    private func loadDuration(for item: AVPlayerItem, generation gen: UInt64, fallbackDuration: Double) {
+    /// Starts resolving a remote entry's stream off the main actor. Any
+    /// previous item is detached immediately so ticks, seeks and failure
+    /// notifications cannot touch it; `pendingSeek` / `resumeAfterPendingSeek`
+    /// stay queued for `loadDuration` once the resolved item is installed.
+    private func beginRemoteResolve(
+        entry: QueueEntry,
+        generation gen: UInt64,
+        autoplay: Bool,
+        startPosition: Double?
+    ) {
+        currentItem = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        // Optimistic transport state, like the local `player.play()` path:
+        // a pause during resolve flips this false and the item installs paused.
+        isPlaying = autoplay
+
+        let resolver = self.resolver
+        let track = entry.track
+        Task { @MainActor [weak self] in
+            do {
+                let stream = try await resolver.resolve(track)
+                guard let self,
+                      self.generation == gen,
+                      self.engine.current?.entryID == entry.entryID else { return }
+                self.installRemoteItem(
+                    stream,
+                    entry: entry,
+                    shouldPlay: autoplay && self.isPlaying,
+                    startPosition: startPosition,
+                    generation: gen
+                )
+            } catch {
+                guard let self,
+                      self.generation == gen,
+                      self.engine.current?.entryID == entry.entryID else { return }
+                self.handleLoadFailure(message: Self.loadErrorMessage(for: error))
+            }
+        }
+    }
+
+    /// Builds the `AVPlayerItem` for a resolved remote stream and installs it.
+    /// The undocumented header-fields key is passed only when the stream
+    /// actually carries extra HTTP headers.
+    private func installRemoteItem(
+        _ stream: StreamInfo,
+        entry: QueueEntry,
+        shouldPlay: Bool,
+        startPosition: Double?,
+        generation gen: UInt64
+    ) {
+        let item: AVPlayerItem
+        if stream.headers.isEmpty {
+            item = AVPlayerItem(url: stream.url)
+        } else {
+            let options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": stream.headers]
+            let asset = AVURLAsset(url: stream.url, options: options)
+            item = AVPlayerItem(asset: asset)
+        }
+        lastError = nil
+        installLoadedItem(
+            item,
+            entry: entry,
+            shouldPlay: shouldPlay,
+            startPosition: startPosition,
+            generation: gen,
+            durationURL: stream.url.isFileURL ? stream.url : nil
+        )
+    }
+
+    /// The current entry could not be loaded (missing local file or a failed
+    /// stream resolve): stay on the row, paused, surface the error. The entry
+    /// stays in the queue so a later play attempt retries it.
+    private func handleLoadFailure(message: String) {
+        clearPreload()
+        currentItem = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        isPlaying = false
+        pendingSeek = nil
+        resumeAfterPendingSeek = false
+        isSeeking = false
+        position = 0
+        lastError = message
+        schedulePreload()
+        persistQueueState()
+    }
+
+    private func loadDuration(
+        for item: AVPlayerItem,
+        generation gen: UInt64,
+        fallbackDuration: Double,
+        durationURL: URL? = nil
+    ) {
         Task { @MainActor [weak self, weak item] in
             var loaded: Double?
-            if let item {
+            // Local files (and file-backed test streams) read their duration
+            // from a standalone AVURLAsset: the item's own asset can stall for
+            // seconds in a headless simulator while the player sets up audio,
+            // whereas a plain URL asset answers immediately. Remote items fall
+            // back to the item's asset.
+            let durationAsset: AVAsset? = durationURL.map { AVURLAsset(url: $0) } ?? item?.asset
+            if let durationAsset {
                 do {
-                    let time = try await item.asset.load(.duration)
+                    let time = try await durationAsset.load(.duration)
                     let seconds = time.seconds
                     if seconds.isFinite && seconds > 0 {
                         loaded = seconds
@@ -558,29 +704,33 @@ final class PlaybackController {
     }
 
     /// Preloads the AVPlayerItem that will play after the current entry. Reuses
-    /// an existing preload when the upcoming index and entry identity still match.
+    /// an existing preload when the upcoming index and entry identity still
+    /// match. Pass 2 preloads local files only; remote streams are resolved
+    /// fresh when they become current.
     private func schedulePreload() {
         guard let next = engine.upcomingIndex(),
               engine.entries.indices.contains(next),
               next != engine.currentIndex else {
-            preloadedItem = nil
-            preloadedIndex = nil
-            preloadedEntryID = nil
+            clearPreload()
             return
         }
         let entry = engine.entries[next]
-        if preloadedIndex == next, preloadedEntryID == entry.entryID, preloadedItem != nil {
+        guard entry.track.isLocal, let url = localMediaURL(for: entry.track) else {
+            clearPreload()
             return
         }
-        guard let url = mediaURL(for: entry.track) else {
-            preloadedItem = nil
-            preloadedIndex = nil
-            preloadedEntryID = nil
+        if preloadedIndex == next, preloadedEntryID == entry.entryID, preloadedItem != nil {
             return
         }
         preloadedItem = AVPlayerItem(url: url)
         preloadedIndex = next
         preloadedEntryID = entry.entryID
+    }
+
+    private func clearPreload() {
+        preloadedItem = nil
+        preloadedIndex = nil
+        preloadedEntryID = nil
     }
 
     // MARK: - Item observers
@@ -630,6 +780,11 @@ final class PlaybackController {
               ObjectIdentifier(current) == itemID else { return }
         guard engine.currentIndex.map({ engine.entries.indices.contains($0) }) ?? false else { return }
 
+        // The stream played to completion: allow a future failure to retry.
+        if let entryID = engine.current?.entryID {
+            streamRetryCounts[entryID] = nil
+        }
+
         let endPosition = duration > 0 ? duration : position
         position = endPosition
 
@@ -672,7 +827,75 @@ final class PlaybackController {
               let current = currentItem,
               ObjectIdentifier(current) == itemID else { return }
         let failureMessage = message ?? "Playback failed."
+
+        // Remote streams carry signed, expiring URLs: re-resolve once and retry
+        // the same entry before falling back to skipping/pausing. The per-entry
+        // counter is reset when the entry changes or when playback actually
+        // progresses/completes, so a stream that resolves but fails immediately
+        // retries exactly once and can never loop.
+        if let entry = engine.current, !entry.track.isLocal {
+            let attempts = streamRetryCounts[entry.entryID] ?? 0
+            if attempts < 1 {
+                streamRetryCounts[entry.entryID] = attempts + 1
+                retryRemoteEntry(entry, wasPlaying: isPlaying, failureMessage: failureMessage)
+                return
+            }
+        }
+
+        fallBackAfterItemFailure(message: failureMessage)
+    }
+
+    /// Re-resolves the current remote entry after its item failed and installs
+    /// a fresh item. Bumps the generation so late callbacks from the failed
+    /// item are ignored. If the re-resolve fails, falls back to the normal
+    /// failure handling (skip paused or discard the item).
+    private func retryRemoteEntry(_ entry: QueueEntry, wasPlaying: Bool, failureMessage: String) {
+        generation &+= 1
+        let gen = generation
+        seekSequence &+= 1
+        removeItemObservers()
+        clearPreload()
+        currentItem = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        pendingSeek = nil
+        resumeAfterPendingSeek = false
+        isSeeking = false
+        position = 0
+        isPlaying = wasPlaying
         lastError = failureMessage
+        updateNowPlaying()
+
+        let resolver = self.resolver
+        let track = entry.track
+        Task { @MainActor [weak self] in
+            do {
+                let stream = try await resolver.resolve(track)
+                guard let self,
+                      self.generation == gen,
+                      self.engine.current?.entryID == entry.entryID else { return }
+                self.installRemoteItem(
+                    stream,
+                    entry: entry,
+                    shouldPlay: wasPlaying && self.isPlaying,
+                    startPosition: nil,
+                    generation: gen
+                )
+            } catch {
+                guard let self,
+                      self.generation == gen,
+                      self.engine.current?.entryID == entry.entryID else { return }
+                self.fallBackAfterItemFailure(message: failureMessage)
+            }
+        }
+    }
+
+    /// Pass-1 item-failure behaviour: pause, surface the error, honour
+    /// stop-after-current, otherwise skip to the next row paused (never
+    /// autoplay: with repeat-all every broken stream would loop), or discard
+    /// the failed item when there is no next row.
+    private func fallBackAfterItemFailure(message: String) {
+        lastError = message
         player.pause()
         isPlaying = false
         flushVolume()
@@ -687,10 +910,9 @@ final class PlaybackController {
         }
 
         if let nextIndex = engine.nextIndex(manual: true) {
-            // Skip past the failed row and load the next one paused. Never
-            // autoplay here: with repeat-all every broken file would loop.
+            // Skip past the failed row and load the next one paused.
             startTrack(at: nextIndex, autoplay: false)
-            lastError = failureMessage
+            lastError = message
             return
         }
 
@@ -733,6 +955,11 @@ final class PlaybackController {
         guard currentItem != nil else { return }
         if !isSeeking, seconds.isFinite, seconds >= 0 {
             position = seconds
+        }
+        if isPlaying, seconds.isFinite, seconds > 0, let entryID = engine.current?.entryID {
+            // Playback is actually progressing: the stream works, so a later
+            // failure may retry the resolve once more.
+            streamRetryCounts[entryID] = nil
         }
         if let itemDuration = currentItem?.duration {
             let value = itemDuration.seconds
@@ -1045,9 +1272,8 @@ final class PlaybackController {
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentItem = nil
-        preloadedItem = nil
-        preloadedIndex = nil
-        preloadedEntryID = nil
+        clearPreload()
+        streamRetryCounts.removeAll()
         pendingSeek = nil
         resumeAfterPendingSeek = false
         isSeeking = false
@@ -1057,27 +1283,21 @@ final class PlaybackController {
         lastPositionPersistDate = Date.distantPast
     }
 
-    // MARK: - Local file resolution
+    // MARK: - Local file resolution and error copy
 
-    private static func localRelativePath(for track: Track) -> String? {
-        if let path = track.localPath, !path.isEmpty {
-            return path
-        }
-        return Track.relativePath(fromLocalID: track.id)
+    /// Existing file URL for a local track under `musicRoot`, or `nil` when the
+    /// track is not local or its file is missing.
+    private func localMediaURL(for track: Track) -> URL? {
+        TrackStreamResolver.localFileURL(for: track, musicRoot: musicRoot)
     }
 
-    private func mediaURL(for track: Track) -> URL? {
-        guard track.isLocal, let relative = Self.localRelativePath(for: track) else { return nil }
-        guard let url = LocalPaths.resolve(relativePath: relative, under: musicRoot) else {
-            return nil
+    /// Short user-facing copy for a failed remote stream resolve. Provider
+    /// errors carry their own UI copy; anything else falls back to the system
+    /// description.
+    private static func loadErrorMessage(for error: Error) -> String {
+        if let providerError = error as? ProviderError {
+            return providerError.userMessage
         }
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return url
-    }
-
-    /// Pass 1 plays local files only; providers (YouTube, SoundCloud, TIDAL,
-    /// radio) are not implemented yet, so those entries are dropped on restore.
-    private func isPlayableInPassOne(_ track: Track) -> Bool {
-        mediaURL(for: track) != nil
+        return error.localizedDescription
     }
 }

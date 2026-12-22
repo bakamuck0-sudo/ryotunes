@@ -126,6 +126,8 @@ the row.
 | `queue_position` | non-negative decimal seconds string | `0` | One-shot paused position restore; cleared after applying. |
 | `provider` | `youtube`, `soundcloud`, `tidal`, `spotify`, `radio`, `local` | `youtube` | Active catalogue provider. |
 | `appearance` | `system`, `light`, `dark` (reserved for the UI lane) | `system` | Interface appearance preference. |
+| `soundcloud_client_id` | 32-character alphanumeric string (`^[A-Za-z0-9]{32}$`) | absent (discovered on demand) | SoundCloud guest `client_id` cache (`SoundCloudClientID`, pass 2). Cleared by `invalidate()` on 401/403; the public fallback id is never persisted. |
+| `soundcloud_auth` | JSON object (reserved for pass 3) | absent | Reserved for the SoundCloud sign-in blob; **not written in pass 2**. |
 
 Any additional key introduced by a later pass or another lane must be added to
 this table. Keys from `docs/PERSISTENCE.md` that belong to Linux-only features
@@ -257,3 +259,16 @@ under `Music/`, its cover (if any), and the DB row; it is idempotent.
 12. **Import naming.** Imported files are flattened into `Music/` with
     sanitized names and deterministic `name (2).ext` collision suffixes; Go's
     scanner indexes folders in place.
+
+## SoundCloud settings keys (pass 2)
+
+The SoundCloud guest provider (`Core/Providers/SoundCloud/`) stores its
+discovered API client id in the `settings` table. Sign-in is deferred to pass 3.
+
+| Key | Type / values | Written by | Notes |
+|---|---|---|---|
+| `soundcloud_client_id` | 32-character alphanumeric string (`^[A-Za-z0-9]{32}$`) | `SoundCloudClientID` (`SoundCloudClientID.swift`) | Cache of the public api-v2 `client_id` scraped from `soundcloud.com` / `a-v2.sndcdn.com` assets (or adopted from `soundcloud_auth` in pass 3). Only valid ids are persisted; a stored value that fails validation is ignored and rediscovered. `invalidate()` (on HTTP 401/403) deletes the row and the in-memory cache so the next request rediscovers. When scraping fails, `SoundCloudClientID` returns the built-in fallback id (`3uJIGBRwdofKn6QKzONvDxUM1Vs4bTv9`) **without** writing it here, so a later invalidate/relaunch retries discovery. When `SoundCloudClientID` is constructed without a `SettingsStore`, the id is cached in memory only. |
+| `soundcloud_auth` | JSON object: `{"accessToken": String, "clientID": String, "expiresAt": Int (Unix seconds), "username": String?, "userID": Int64?, "subject": String?}` | Reserved — pass 3 only | Mirrors Go's `soundcloud_auth` (`internal/provider/soundcloud/auth.go`: `access_token`, `client_id`, `expires_at`, `username`, `user_id`, `subject`), using the iOS camelCase keys listed here. **Not written or read in pass 2**; guest playback resolves fresh HLS URLs per play and no `stream_url_cache` is used. |
+
+Pass 2 adds no new tables and no new GRDB migration; both keys live in the
+existing `settings` key/value table.

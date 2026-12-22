@@ -1,4 +1,5 @@
 import AVFoundation
+import Foundation
 import XCTest
 @testable import Ryotunes
 
@@ -669,7 +670,7 @@ final class PlaybackControllerTests: XCTestCase {
     /// Restore resolves the real asset duration asynchronously and clamps a
     /// pending seek once it arrives; wait until that settles (or time out).
     @MainActor
-    private func waitForDurationAndClamp(_ controller: PlaybackController, timeout: TimeInterval = 5.0) async {
+    private func waitForDurationAndClamp(_ controller: PlaybackController, timeout: TimeInterval = 10.0) async {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             let duration = controller.duration
@@ -679,6 +680,80 @@ final class PlaybackControllerTests: XCTestCase {
             }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
+    }
+
+    /// Polls a main-actor condition until it holds or the timeout elapses.
+    @MainActor
+    private func waitUntil(
+        timeout: TimeInterval = 10.0,
+        _ condition: () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    /// Remote (SoundCloud) track entry for restore tests; no network involved.
+    private func makeRemoteTrack(
+        id: String = "sc:track:123",
+        title: String = "Remote",
+        duration: Double = 180
+    ) -> Track {
+        Track(
+            id: id,
+            title: title,
+            artists: ["Artist"],
+            album: "",
+            duration: duration,
+            source: .soundcloud
+        )
+    }
+
+    /// Thread-safe counter proving whether the injected resolver was called.
+    private final class ResolveCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+
+        func increment() {
+            lock.lock()
+            value += 1
+            lock.unlock()
+        }
+
+        var count: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
+    /// Mirrors the `AppEnvironment` wiring: local tracks delegate to
+    /// `localOnly`, remote tracks answer from `canPlayRemote` and resolve to a
+    /// local temp file URL (so no test ever touches the network).
+    private func makeStreamResolver(
+        musicRoot: URL,
+        streamURL: URL,
+        canPlayRemote: Bool,
+        counter: ResolveCounter? = nil
+    ) -> TrackStreamResolver {
+        let local = TrackStreamResolver.localOnly(musicRoot: musicRoot)
+        return TrackStreamResolver(
+            resolve: { track in
+                if track.isLocal {
+                    return try await local.resolve(track)
+                }
+                counter?.increment()
+                return StreamInfo(url: streamURL, headers: [:], codec: "aac", expiresAt: nil)
+            },
+            canPlay: { track in
+                if track.isLocal {
+                    return local.canPlay(track)
+                }
+                return canPlayRemote
+            }
+        )
     }
 
     // MARK: - Restore
@@ -794,6 +869,125 @@ final class PlaybackControllerTests: XCTestCase {
         XCTAssertNil(env.settings.string("queue_json"))
         XCTAssertNil(env.settings.string("queue_index"))
         XCTAssertNil(env.settings.string("queue_position"))
+    }
+
+    // MARK: - Remote restore (pass 2 resolver seam)
+
+    @MainActor
+    func testRestoreKeepsRemoteEntryWhenResolverCanPlayAndLoadsPaused() async throws {
+        let root = try makeTempDirectory("restore-remote-keep")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let local = makeLocalTrack("a")
+        try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(local.localPath)))
+        let remote = makeRemoteTrack()
+        // The resolver hands back a local temp WAV so the load succeeds offline.
+        let streamURL = root.appendingPathComponent("remote-stream.wav")
+        try writeTestWAV(to: streamURL, duration: 0.25)
+
+        try seedQueue(settings: env.settings, tracks: [local, remote], currentIndex: 1, position: "9999")
+
+        let counter = ResolveCounter()
+        let resolver = makeStreamResolver(
+            musicRoot: env.musicRoot,
+            streamURL: streamURL,
+            canPlayRemote: true,
+            counter: counter
+        )
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot, resolver: resolver)
+        controller.restore()
+
+        // The remote entry resolves asynchronously, then its real duration
+        // loads (0.25 s, well below the 180 s metadata fallback) and clamps the
+        // pending restore seek.
+        await waitUntil {
+            counter.count >= 1 && controller.duration > 0 && controller.duration < 10
+        }
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.queue.count, 2)
+        XCTAssertEqual(controller.current?.id, remote.id)
+        XCTAssertEqual(controller.currentIndex, 1)
+        XCTAssertEqual(counter.count, 1)
+        XCTAssertNil(controller.lastError)
+        XCTAssertGreaterThan(controller.duration, 0)
+        XCTAssertLessThan(controller.duration, 10)
+        XCTAssertGreaterThanOrEqual(controller.position, 0)
+        XCTAssertLessThanOrEqual(controller.position, controller.duration + 0.01)
+        XCTAssertNil(env.settings.string("queue_position"))
+
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.entries.map(\.track.id), [local.id, remote.id])
+        XCTAssertEqual(state.currentIndex, 1)
+        XCTAssertEqual(env.settings.string("queue_index"), "1")
+    }
+
+    @MainActor
+    func testRestoreDropsRemoteEntryWhenResolverCannotPlay() async throws {
+        let root = try makeTempDirectory("restore-remote-drop")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let local = makeLocalTrack("a")
+        try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(local.localPath)))
+        let remote = makeRemoteTrack()
+        let streamURL = root.appendingPathComponent("remote-stream.wav")
+        try writeTestWAV(to: streamURL, duration: 0.25)
+
+        try seedQueue(settings: env.settings, tracks: [local, remote], currentIndex: 1, position: "0")
+
+        let counter = ResolveCounter()
+        let resolver = makeStreamResolver(
+            musicRoot: env.musicRoot,
+            streamURL: streamURL,
+            canPlayRemote: false,
+            counter: counter
+        )
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot, resolver: resolver)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.queue.map(\.track.id), [local.id])
+        XCTAssertEqual(controller.current?.id, local.id)
+        XCTAssertEqual(controller.currentIndex, 0)
+        XCTAssertEqual(counter.count, 0, "a dropped remote entry must not be resolved")
+        XCTAssertNil(env.settings.string("queue_position"))
+
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.entries.map(\.track.id), [local.id])
+        XCTAssertEqual(state.currentIndex, 0)
+        XCTAssertEqual(env.settings.string("queue_index"), "0")
+    }
+
+    @MainActor
+    func testRestoreDropsRemoteEntryWithDefaultLocalOnlyResolver() async throws {
+        let root = try makeTempDirectory("restore-remote-local-only")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let local = makeLocalTrack("a")
+        try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(local.localPath)))
+        let remote = makeRemoteTrack()
+        try seedQueue(settings: env.settings, tracks: [local, remote], currentIndex: 1, position: "0")
+
+        // No resolver injected: defaults to local files only, so the remote
+        // current entry is dropped and the surviving local row becomes current.
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.queue.map(\.track.id), [local.id])
+        XCTAssertEqual(controller.current?.id, local.id)
+        XCTAssertEqual(controller.currentIndex, 0)
+        XCTAssertNil(env.settings.string("queue_position"))
+
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.entries.map(\.track.id), [local.id])
+        XCTAssertEqual(state.currentIndex, 0)
+        XCTAssertEqual(env.settings.string("queue_index"), "0")
     }
 
     // MARK: - removeTracks

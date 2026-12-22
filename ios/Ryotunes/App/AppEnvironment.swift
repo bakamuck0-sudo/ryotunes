@@ -1,25 +1,55 @@
 import Foundation
 import Observation
 
-/// Root dependency container for the app: database, settings, library and playback.
-/// Created once at launch by `RyotunesApp` and injected into the SwiftUI tree.
+/// Root dependency container for the app: database, settings, library, provider
+/// registry and playback. Created once at launch by `RyotunesApp` and injected
+/// into the SwiftUI tree.
 @MainActor
 @Observable
 final class AppEnvironment {
     let db: AppDatabase
     let settings: SettingsStore
     let library: LibraryStore
+    let providers: ProviderRegistry
     let playback: PlaybackController
 
     /// Builds the store graph, reloads the library from disk/SQLite and restores
     /// the persisted playback queue in a paused state.
+    ///
+    /// The playback controller gets a `TrackStreamResolver` backed by the
+    /// provider registry: local tracks resolve straight from `musicRoot`
+    /// (`TrackStreamResolver.localOnly`), remote tracks go through the matching
+    /// provider (`registry.resolveStream(for:)`) and count as playable only
+    /// when a provider is registered for their source.
     init(db: AppDatabase, musicRoot: URL = LocalPaths.musicRoot) throws {
         self.db = db
         let settings = SettingsStore(db: db)
         self.settings = settings
         let library = LibraryStore(db: db, settings: settings, musicRoot: musicRoot)
         self.library = library
-        let playback = PlaybackController(settings: settings, musicRoot: musicRoot)
+
+        let registeredProviders: [any MusicProvider] = [SoundCloudProvider(settings: settings)]
+        let registry = ProviderRegistry(providers: registeredProviders)
+        self.providers = registry
+
+        // Both closures capture only Sendable values: the local-only resolver
+        // (which captures the `musicRoot` URL) and the immutable registry.
+        let localResolver = TrackStreamResolver.localOnly(musicRoot: musicRoot)
+        let resolver = TrackStreamResolver(
+            resolve: { track in
+                if track.isLocal {
+                    return try await localResolver.resolve(track)
+                }
+                return try await registry.resolveStream(for: track)
+            },
+            canPlay: { track in
+                if track.isLocal {
+                    return localResolver.canPlay(track)
+                }
+                return registry.provider(forTrack: track) != nil
+            }
+        )
+        let playback = PlaybackController(settings: settings, musicRoot: musicRoot, resolver: resolver)
         self.playback = playback
         try library.reload()
         playback.restore()

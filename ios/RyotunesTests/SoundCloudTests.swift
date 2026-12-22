@@ -1,0 +1,1370 @@
+import Foundation
+import XCTest
+@testable import Ryotunes
+
+// MARK: - Stub URLProtocol
+
+/// URLProtocol stub used to exercise `SoundCloudClient` / `SoundCloudClientID`
+/// status handling without touching the network.
+final class StubURLProtocol: URLProtocol {
+
+    struct Stub {
+        let status: Int
+        let headers: [String: String]
+        let body: Data
+    }
+
+    /// Set by each test; reset in `tearDown()`. Tests in this class run serially.
+    static var handler: ((URLRequest) throws -> Stub)?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = StubURLProtocol.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let stub = try handler(request)
+            let url = request.url ?? URL(string: "https://stub.invalid/")!
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: stub.status,
+                httpVersion: "HTTP/1.1",
+                headerFields: stub.headers
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: stub.body)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+// MARK: - Test helpers
+
+private final class RequestLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+
+    func record(_ request: URLRequest) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let url = request.url {
+            urls.append(url)
+        }
+    }
+
+    func snapshot() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls
+    }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+}
+
+/// Minimal provider used to check registry routing and ordering.
+private struct DummyProvider: MusicProvider {
+    let id: ProviderID
+
+    func home() async throws -> [Shelf] { [] }
+    func search(_ query: String, kind: SearchKind, offset: Int, limit: Int) async throws -> SearchPage {
+        SearchPage(tracks: [])
+    }
+    func searchMore(_ token: String) async throws -> SearchPage { SearchPage(tracks: []) }
+    func track(id: String) async throws -> Track { throw ProviderError.notFound }
+    func playlist(id: String) async throws -> PlaylistPage { throw ProviderError.notFound }
+    func artist(id: String) async throws -> ArtistPage { throw ProviderError.notFound }
+    func related(trackID: String) async throws -> [Track] { [] }
+    func resolveStream(_ track: Track) async throws -> StreamInfo { throw ProviderError.unavailable }
+    func library() async throws -> LibrarySnapshot { .empty }
+    func rate(trackID: String, rating: Rating) async throws { throw ProviderError.signInRequired }
+}
+
+// MARK: - Fixtures
+
+private enum Fixture {
+    static let track = """
+    {
+      "id": 123,
+      "kind": "track",
+      "title": "Midnight Drive",
+      "duration": 185000,
+      "artwork_url": "https://i1.sndcdn.com/artworks-abc-large.jpg",
+      "genre": "Synthwave",
+      "playback_count": 1200,
+      "permalink_url": "https://soundcloud.com/neon-artist/midnight-drive",
+      "track_authorization": "auth-123",
+      "user": {
+        "id": 7,
+        "username": "Neon Artist",
+        "permalink": "neon-artist",
+        "avatar_url": "https://i1.sndcdn.com/avatars-def-large.jpg"
+      },
+      "media": {
+        "transcodings": [
+          {
+            "url": "https://api-v2.soundcloud.com/media/soundcloud:tracks:123/abc/stream/hls",
+            "preset": "aac_160k",
+            "quality": "sq",
+            "format": {"protocol": "hls", "mime_type": "audio/mp4"}
+          },
+          {
+            "url": "https://api-v2.soundcloud.com/media/soundcloud:tracks:123/def/stream/hls",
+            "preset": "mp3_0_1",
+            "quality": "sq",
+            "format": {"protocol": "hls", "mime_type": "audio/mpeg"}
+          }
+        ]
+      }
+    }
+    """
+
+    static let playlist = """
+    {
+      "id": 55,
+      "kind": "playlist",
+      "title": "Late Night Mix",
+      "user": {"id": 7, "username": "Neon Artist"},
+      "artwork_url": "https://i1.sndcdn.com/artworks-pl-large.jpg",
+      "is_album": false,
+      "track_count": 2,
+      "tracks": [
+        {
+          "id": 1,
+          "kind": "track",
+          "title": "First",
+          "duration": 60000,
+          "user": {"id": 7, "username": "Neon Artist"}
+        },
+        {
+          "id": 2,
+          "kind": "track",
+          "title": "Second Stub"
+        }
+      ]
+    }
+    """
+
+    static let album = """
+    {
+      "id": 56,
+      "kind": "playlist",
+      "title": "Neon Nights",
+      "user": {"id": 7, "username": "Neon Artist"},
+      "artwork_url": "https://i1.sndcdn.com/artworks-album-large.jpg",
+      "is_album": true,
+      "release_date": "2019-05-01T00:00:00Z",
+      "track_count": 1,
+      "tracks": [
+        {"id": 3, "kind": "track", "title": "Track", "user": {"id": 7, "username": "Neon Artist"}}
+      ]
+    }
+    """
+
+    static let systemPlaylist = """
+    {
+      "urn": "soundcloud:system-playlists:top-50",
+      "kind": "system-playlist",
+      "permalink": "top-50",
+      "title": "Top 50",
+      "short_title": "Top 50: Global",
+      "calculated_artwork_url": "https://i1.sndcdn.com/artworks-sys-large.jpg",
+      "track_count": 3,
+      "tracks": [
+        {"id": 10, "kind": "track", "title": "Stub"}
+      ]
+    }
+    """
+
+    static let user = """
+    {
+      "id": 7,
+      "username": "Neon Artist",
+      "full_name": "Neon",
+      "permalink": "neon-artist",
+      "avatar_url": "https://i1.sndcdn.com/avatars-def-large.jpg",
+      "followers_count": 1234,
+      "track_count": 12,
+      "verified": true
+    }
+    """
+
+    static let mixedSelections = """
+    {
+      "collection": [
+        {
+          "urn": "soundcloud:selections:charts",
+          "title": "Charts",
+          "items": {
+            "collection": [
+              {
+                "kind": "playlist",
+                "id": 55,
+                "title": "Late Night Mix",
+                "user": {"id": 7, "username": "Neon Artist"},
+                "artwork_url": "https://i1.sndcdn.com/artworks-pl-large.jpg",
+                "is_album": false,
+                "track_count": 2
+              },
+              {
+                "kind": "system-playlist",
+                "urn": "soundcloud:system-playlists:top-50",
+                "permalink": "top-50",
+                "title": "Top 50",
+                "short_title": "Top 50: Global",
+                "track_count": 3,
+                "tracks": []
+              },
+              {"kind": "track", "id": 999, "title": "Ignored track"}
+            ]
+          }
+        }
+      ],
+      "next_href": null
+    }
+    """
+
+    static let likes = """
+    {
+      "collection": [
+        {"track": {"id": 1, "kind": "track", "title": "Wrapped", "user": {"id": 7, "username": "Neon Artist"}}},
+        {"id": 2, "kind": "track", "title": "Bare", "user": {"id": 7, "username": "Neon Artist"}}
+      ]
+    }
+    """
+}
+
+// MARK: - Tests
+
+final class SoundCloudTests: XCTestCase {
+
+    override func tearDown() {
+        StubURLProtocol.handler = nil
+        super.tearDown()
+    }
+
+    // MARK: - Helpers
+
+    private func makeSettings() throws -> SettingsStore {
+        let db = try AppDatabase.inMemory()
+        return SettingsStore(db: db)
+    }
+
+    private func makeStubbedSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 10
+        return URLSession(configuration: configuration)
+    }
+
+    private func stub(
+        status: Int = 200,
+        body: String,
+        headers: [String: String] = [:],
+        contentType: String = "application/json"
+    ) -> StubURLProtocol.Stub {
+        var merged = headers
+        if merged["Content-Type"] == nil {
+            merged["Content-Type"] = contentType
+        }
+        return StubURLProtocol.Stub(status: status, headers: merged, body: Data(body.utf8))
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        try JSONDecoder().decode(T.self, from: Data(json.utf8))
+    }
+
+    private func queryItems(of url: URL?) -> [String: String] {
+        guard let url,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return [:]
+        }
+        var result: [String: String] = [:]
+        for item in components.queryItems ?? [] {
+            result[item.name] = item.value ?? ""
+        }
+        return result
+    }
+
+    private func expectProviderError(
+        _ expected: ProviderError,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ body: () async throws -> Void
+    ) async {
+        do {
+            try await body()
+            XCTFail("expected \(expected) but succeeded", file: file, line: line)
+        } catch let error as ProviderError {
+            XCTAssertEqual(error, expected, file: file, line: line)
+        } catch {
+            XCTFail("expected \(expected) but got \(error)", file: file, line: line)
+        }
+    }
+
+    private func seedClientID(_ settings: SettingsStore) throws {
+        try settings.set("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", for: "soundcloud_client_id")
+    }
+
+    // MARK: - Decoding and mapping
+
+    func testDecodeTrackAndMapToTrack() throws {
+        let track = try decode(SCTrack.self, Fixture.track)
+        XCTAssertEqual(track.id, 123)
+        XCTAssertEqual(track.kind, "track")
+        XCTAssertEqual(track.title, "Midnight Drive")
+        XCTAssertEqual(track.duration, 185000)
+        XCTAssertEqual(track.trackAuthorization, "auth-123")
+        XCTAssertEqual(track.user?.id, 7)
+        XCTAssertEqual(track.user?.username, "Neon Artist")
+        XCTAssertEqual(track.transcodings.count, 2)
+        XCTAssertEqual(track.transcodings.first?.format.protocolName, "hls")
+        XCTAssertEqual(track.transcodings.first?.format.mimeType, "audio/mp4")
+
+        let mapped = track.toTrack()
+        XCTAssertEqual(mapped.id, "sc:track:123")
+        XCTAssertEqual(mapped.title, "Midnight Drive")
+        XCTAssertEqual(mapped.artists, ["Neon Artist"])
+        XCTAssertEqual(mapped.artistID, "sc:user:7")
+        XCTAssertEqual(mapped.album, "")
+        XCTAssertEqual(mapped.duration, 185.0, accuracy: 0.0001)
+        XCTAssertEqual(mapped.thumbnailURL, "https://i1.sndcdn.com/artworks-abc-t500x500.jpg")
+        XCTAssertEqual(mapped.source, .soundcloud)
+        XCTAssertNil(mapped.albumID)
+        XCTAssertEqual(mapped.rating, .none)
+
+        let card = track.toBrowseItem()
+        XCTAssertEqual(card.id, "sc:track:123")
+        XCTAssertEqual(card.kind, .song)
+        XCTAssertEqual(card.subtitle, "Neon Artist")
+        XCTAssertEqual(card.provider, .soundcloud)
+    }
+
+    func testTrackMappingThumbnailFallbackUpgradeAndMissingFields() throws {
+        let fallbackJSON = """
+        {
+          "id": 5,
+          "kind": "track",
+          "title": "No Artwork",
+          "user": {"id": 8, "username": "Fallback", "avatar_url": "https://i1.sndcdn.com/avatars-fb-large.jpg"}
+        }
+        """
+        let fallback = try decode(SCTrack.self, fallbackJSON).toTrack()
+        XCTAssertEqual(fallback.thumbnailURL, "https://i1.sndcdn.com/avatars-fb-t500x500.jpg")
+        XCTAssertEqual(fallback.duration, 0)
+        XCTAssertEqual(fallback.artists, ["Fallback"])
+        XCTAssertEqual(fallback.artistID, "sc:user:8")
+
+        let unchangedJSON = """
+        {
+          "id": 6,
+          "kind": "track",
+          "title": "Original Art",
+          "artwork_url": "https://i1.sndcdn.com/artworks-orig.jpg",
+          "user": {"id": 8, "username": "Fallback", "avatar_url": "https://i1.sndcdn.com/avatars-fb-large.jpg"}
+        }
+        """
+        let unchanged = try decode(SCTrack.self, unchangedJSON).toTrack()
+        XCTAssertEqual(unchanged.thumbnailURL, "https://i1.sndcdn.com/artworks-orig.jpg")
+
+        let stubJSON = """
+        {"id": 7, "kind": "track", "title": "Stub", "duration": 1000}
+        """
+        let stubTrack = try decode(SCTrack.self, stubJSON).toTrack()
+        XCTAssertNil(stubTrack.thumbnailURL)
+        XCTAssertTrue(stubTrack.artists.isEmpty)
+        XCTAssertNil(stubTrack.artistID)
+        XCTAssertEqual(stubTrack.duration, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(stubTrack.id, "sc:track:7")
+
+        // Tolerant decoding: missing kind/title/user/media do not throw.
+        let sparse = try decode(SCTrack.self, #"{"id": 9}"#)
+        XCTAssertEqual(sparse.id, 9)
+        XCTAssertEqual(sparse.title, "")
+        XCTAssertEqual(sparse.kind, "")
+        XCTAssertNil(sparse.user)
+        XCTAssertTrue(sparse.transcodings.isEmpty)
+
+        // Artwork helper: first `-large.` only, blank -> nil, unchanged otherwise.
+        XCTAssertEqual(SoundCloudID.artwork("https://x/a-large.jpg"), "https://x/a-t500x500.jpg")
+        XCTAssertEqual(SoundCloudID.artwork("https://x/a-large.jpg-large.jpg"), "https://x/a-t500x500.jpg-large.jpg")
+        XCTAssertEqual(SoundCloudID.artwork("https://x/a-original.jpg"), "https://x/a-original.jpg")
+        XCTAssertNil(SoundCloudID.artwork("   "))
+        XCTAssertNil(SoundCloudID.artwork(nil))
+        XCTAssertNil(SoundCloudID.artworkURL(""))
+    }
+
+    func testDecodePlaylistMappingAndAlbumCard() throws {
+        let playlist = try decode(SCPlaylist.self, Fixture.playlist)
+        XCTAssertEqual(playlist.id, 55)
+        XCTAssertFalse(playlist.isAlbum)
+        XCTAssertEqual(playlist.trackCount, 2)
+        XCTAssertEqual(playlist.tracks.count, 2)
+        XCTAssertNil(playlist.tracks[1].user)
+
+        let card = playlist.toBrowseItem()
+        XCTAssertEqual(card.id, "sc:playlist:55")
+        XCTAssertEqual(card.kind, .playlist)
+        XCTAssertEqual(card.title, "Late Night Mix")
+        XCTAssertEqual(card.subtitle, "Neon Artist · 2 tracks")
+        XCTAssertEqual(card.thumbnailURL?.absoluteString, "https://i1.sndcdn.com/artworks-pl-t500x500.jpg")
+        XCTAssertEqual(card.provider, .soundcloud)
+
+        let page = playlist.toPlaylistPage(tracks: playlist.tracks)
+        XCTAssertEqual(page.id, "sc:playlist:55")
+        XCTAssertEqual(page.title, "Late Night Mix")
+        XCTAssertEqual(page.subtitle, "Neon Artist · 2 tracks")
+        XCTAssertEqual(page.thumbnailURL?.absoluteString, "https://i1.sndcdn.com/artworks-pl-t500x500.jpg")
+        XCTAssertEqual(page.tracks.map(\.id), ["sc:track:1", "sc:track:2"])
+        XCTAssertEqual(page.tracks[0].artists, ["Neon Artist"])
+        XCTAssertTrue(page.tracks[1].artists.isEmpty)
+
+        let album = try decode(SCPlaylist.self, Fixture.album)
+        XCTAssertTrue(album.isAlbum)
+        let albumCard = album.toBrowseItem()
+        XCTAssertEqual(albumCard.id, "sc:playlist:56")
+        XCTAssertEqual(albumCard.kind, .album)
+        XCTAssertEqual(albumCard.subtitle, "Album · 2019")
+
+        let solo = try decode(SCPlaylist.self, #"{"id": 1, "kind": "playlist", "title": "Solo", "track_count": 1, "tracks": []}"#)
+        XCTAssertEqual(solo.toBrowseItem().subtitle, "1 track")
+    }
+
+    func testDecodeSystemPlaylistMapping() throws {
+        let system = try decode(SCSystemPlaylist.self, Fixture.systemPlaylist)
+        XCTAssertEqual(system.tracks.count, 1)
+
+        let card = system.toBrowseItem()
+        XCTAssertEqual(card.id, "sc:system:top-50")
+        XCTAssertEqual(card.kind, .playlist)
+        XCTAssertEqual(card.title, "Top 50: Global")
+        XCTAssertEqual(card.subtitle, "Trending · 3 tracks")
+        XCTAssertEqual(card.thumbnailURL?.absoluteString, "https://i1.sndcdn.com/artworks-sys-t500x500.jpg")
+        XCTAssertEqual(card.provider, .soundcloud)
+
+        let page = system.toPlaylistPage(tracks: system.tracks)
+        XCTAssertEqual(page.id, "sc:system:top-50")
+        XCTAssertEqual(page.title, "Top 50")
+        XCTAssertEqual(page.subtitle, "SoundCloud")
+        XCTAssertEqual(page.tracks.map(\.id), ["sc:track:10"])
+    }
+
+    func testDecodeUserAndMapToBrowseItem() throws {
+        let user = try decode(SCUser.self, Fixture.user)
+        XCTAssertEqual(user.id, 7)
+        XCTAssertEqual(user.username, "Neon Artist")
+        XCTAssertEqual(user.fullName, "Neon")
+        XCTAssertEqual(user.followersCount, 1234)
+        XCTAssertEqual(user.trackCount, 12)
+        XCTAssertTrue(user.verified)
+
+        let card = user.toBrowseItem()
+        XCTAssertEqual(card.id, "sc:user:7")
+        XCTAssertEqual(card.kind, .artist)
+        XCTAssertEqual(card.title, "Neon Artist")
+        XCTAssertNil(card.subtitle)
+        XCTAssertEqual(card.thumbnailURL?.absoluteString, "https://i1.sndcdn.com/avatars-def-t500x500.jpg")
+        XCTAssertEqual(card.provider, .soundcloud)
+    }
+
+    func testDecodeMixedSelections() throws {
+        let page = try decode(SCCollection<SCHomeSelection>.self, Fixture.mixedSelections)
+        XCTAssertEqual(page.collection.count, 1)
+        XCTAssertNil(page.nextHref)
+
+        let selection = try XCTUnwrap(page.collection.first)
+        XCTAssertEqual(selection.urn, "soundcloud:selections:charts")
+        XCTAssertEqual(selection.title, "Charts")
+        XCTAssertEqual(selection.items.count, 3)
+
+        XCTAssertEqual(selection.items[0].kind, "playlist")
+        XCTAssertEqual(selection.items[0].playlist?.id, 55)
+        XCTAssertNil(selection.items[0].systemPlaylist)
+
+        XCTAssertEqual(selection.items[1].kind, "system-playlist")
+        XCTAssertEqual(selection.items[1].systemPlaylist?.shortTitle, "Top 50: Global")
+        XCTAssertNil(selection.items[1].playlist)
+
+        XCTAssertEqual(selection.items[2].kind, "track")
+        XCTAssertNil(selection.items[2].playlist)
+        XCTAssertNil(selection.items[2].systemPlaylist)
+    }
+
+    func testDecodeLikesEnvelope() throws {
+        let likes = try decode(SCLibraryLikes.self, Fixture.likes)
+        XCTAssertEqual(likes.tracks.map(\.id), [1, 2])
+        XCTAssertEqual(likes.tracks.map(\.title), ["Wrapped", "Bare"])
+    }
+
+    // MARK: - IDs
+
+    func testIDMappingAndParsing() {
+        XCTAssertEqual(SoundCloudID.track(123), "sc:track:123")
+        XCTAssertEqual(SoundCloudID.user(7), "sc:user:7")
+        XCTAssertEqual(SoundCloudID.playlist(55), "sc:playlist:55")
+        XCTAssertEqual(SoundCloudID.system("top-50"), "sc:system:top-50")
+
+        XCTAssertEqual(try? SoundCloudID.parseNumeric("sc:track:123", prefix: SoundCloudID.trackPrefix), 123)
+        XCTAssertEqual(try? SoundCloudID.parseNumeric("sc:user:7", prefix: SoundCloudID.userPrefix), 7)
+        XCTAssertEqual(try? SoundCloudID.parseNumeric("sc:playlist:55", prefix: SoundCloudID.playlistPrefix), 55)
+
+        let badIDs = [
+            "sc:track:",
+            "sc:track:abc",
+            "sc:track:0",
+            "sc:track:-5",
+            "sc:track:+5",
+            "sc:track:12.5",
+            "track:123",
+            "sc:track: 123",
+            "sc:track:99999999999999999999"
+        ]
+        for bad in badIDs {
+            XCTAssertThrowsError(try SoundCloudID.parseNumeric(bad, prefix: SoundCloudID.trackPrefix), "id \(bad)") { error in
+                XCTAssertEqual(error as? ProviderError, .notFound)
+            }
+        }
+        XCTAssertThrowsError(try SoundCloudID.parseNumeric("sc:user:7", prefix: SoundCloudID.trackPrefix)) { error in
+            XCTAssertEqual(error as? ProviderError, .notFound)
+        }
+    }
+
+    // MARK: - Transcoding choice
+
+    private func transcoding(
+        _ url: String,
+        protocolName: String,
+        mime: String,
+        quality: String?
+    ) -> SCTranscoding {
+        SCTranscoding(
+            url: url,
+            preset: nil,
+            quality: quality,
+            format: SCFormat(protocolName: protocolName, mimeType: mime)
+        )
+    }
+
+    func testChooseTranscodingPrefersHLSMP4AndQuality() {
+        let hlsSqMp4 = transcoding("u-sq-mp4", protocolName: "hls", mime: "audio/mp4", quality: "sq")
+        let hlsHqMp4 = transcoding("u-hq-mp4", protocolName: "hls", mime: "audio/mp4", quality: "hq")
+        let hlsSqMpeg = transcoding("u-sq-mpeg", protocolName: "hls", mime: "audio/mpeg", quality: "sq")
+        let hlsHqMpeg = transcoding("u-hq-mpeg", protocolName: "hls", mime: "audio/mpeg", quality: "hq")
+        let progressive = transcoding("u-prog", protocolName: "progressive", mime: "audio/mpeg", quality: "sq")
+        let cbc = transcoding("u-cbc", protocolName: "cbc-encrypted-hls", mime: "audio/mp4", quality: "hq")
+        let ctr = transcoding("u-ctr", protocolName: "ctr-encrypted-hls", mime: "audio/mp4", quality: "hq")
+
+        // hq over sq within mp4.
+        XCTAssertEqual(SoundCloudClient.chooseTranscoding([hlsSqMp4, hlsHqMp4])?.url, "u-hq-mp4")
+        XCTAssertEqual(SoundCloudClient.chooseTranscoding([hlsHqMp4, hlsSqMp4])?.url, "u-hq-mp4")
+        // mp4 preferred over mpeg regardless of quality.
+        XCTAssertEqual(SoundCloudClient.chooseTranscoding([hlsHqMpeg, hlsSqMp4])?.url, "u-sq-mp4")
+        XCTAssertEqual(SoundCloudClient.chooseTranscoding([hlsSqMp4, hlsHqMpeg])?.url, "u-sq-mp4")
+        // mpeg fallback when no mp4.
+        XCTAssertEqual(SoundCloudClient.chooseTranscoding([progressive, hlsHqMpeg])?.url, "u-hq-mpeg")
+        XCTAssertEqual(SoundCloudClient.chooseTranscoding([hlsSqMpeg])?.url, "u-sq-mpeg")
+        // DRM and progressive are rejected.
+        XCTAssertNil(SoundCloudClient.chooseTranscoding([progressive, cbc, ctr]))
+        XCTAssertNil(SoundCloudClient.chooseTranscoding([]))
+        XCTAssertNil(SoundCloudClient.chooseTranscoding([progressive]))
+
+        // Uppercase protocol accepted; missing quality falls back to first match.
+        let upper = transcoding("u-upper", protocolName: "HLS", mime: "audio/mp4", quality: nil)
+        XCTAssertEqual(SoundCloudClient.chooseTranscoding([upper])?.url, "u-upper")
+
+        // Unknown mime (neither mp4 nor mpeg) is not chosen.
+        let ogg = transcoding("u-ogg", protocolName: "hls", mime: "audio/ogg", quality: "hq")
+        XCTAssertNil(SoundCloudClient.chooseTranscoding([ogg]))
+
+        // Empty URL entries are ignored.
+        let emptyURL = transcoding("", protocolName: "hls", mime: "audio/mp4", quality: "hq")
+        XCTAssertNil(SoundCloudClient.chooseTranscoding([emptyURL]))
+
+        XCTAssertEqual(SoundCloudClient.codec(for: hlsHqMp4), "aac")
+        XCTAssertEqual(SoundCloudClient.codec(for: hlsHqMpeg), "mp3")
+    }
+
+    // MARK: - Client id discovery (pure helpers)
+
+    func testClientIDExtractionFromHTMLAndJS() {
+        let html = """
+        <html><head>
+        <script crossorigin src="https://a-v2.sndcdn.com/assets/0-abc123.js"></script>
+        <script crossorigin src="https://a-v2.sndcdn.com/assets/49-def456.js"></script>
+        <script src="https://example.com/not-sndcdn.js"></script>
+        </head></html>
+        """
+        XCTAssertEqual(SoundCloudClientID.extractScriptURLs(fromHTML: html), [
+            "https://a-v2.sndcdn.com/assets/0-abc123.js",
+            "https://a-v2.sndcdn.com/assets/49-def456.js"
+        ])
+        XCTAssertTrue(SoundCloudClientID.extractScriptURLs(fromHTML: "<html></html>").isEmpty)
+
+        XCTAssertEqual(
+            SoundCloudClientID.extractClientID(fromJS: #"var c={client_id:"0123456789abcdef0123456789abcdef"};"#),
+            "0123456789abcdef0123456789abcdef"
+        )
+        XCTAssertEqual(
+            SoundCloudClientID.extractClientID(fromJS: #"window.x = { client_id : "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345" }"#),
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+        )
+        XCTAssertNil(SoundCloudClientID.extractClientID(fromJS: #"client_id:"short""#))
+        XCTAssertNil(SoundCloudClientID.extractClientID(fromJS: #"client_id:"0123456789abcdef0123456789abcdef0""#))
+        XCTAssertNil(SoundCloudClientID.extractClientID(fromJS: #"client_id:"0123456789abcdef0123456789abcde-""#))
+        XCTAssertNil(SoundCloudClientID.extractClientID(fromJS: "no id here"))
+
+        XCTAssertTrue(SoundCloudClientID.isValidClientID("3uJIGBRwdofKn6QKzONvDxUM1Vs4bTv9"))
+        XCTAssertFalse(SoundCloudClientID.isValidClientID("3uJIGBRwdofKn6QKzONvDxUM1Vs4bTv"))
+        XCTAssertFalse(SoundCloudClientID.isValidClientID("3uJIGBRwdofKn6QKzONvDxUM1Vs4bTv99"))
+        XCTAssertFalse(SoundCloudClientID.isValidClientID("3uJIGBRwdofKn6QKzONvDxUM1Vs4bTv-"))
+        XCTAssertFalse(SoundCloudClientID.isValidClientID(""))
+    }
+
+    // MARK: - Client id discovery (stubbed network)
+
+    func testClientIDDiscoveryFetchesNewestScriptAndPersists() async throws {
+        let settings = try makeSettings()
+        let log = RequestLog()
+        let html = """
+        <script src="https://a-v2.sndcdn.com/assets/old.js"></script>
+        <script src="https://a-v2.sndcdn.com/assets/new.js"></script>
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "soundcloud.com" {
+                return self.stub(body: html, contentType: "text/html")
+            }
+            if url.host == "a-v2.sndcdn.com" {
+                if url.path == "/assets/new.js" {
+                    return self.stub(
+                        body: #"var a={client_id:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"};"#,
+                        contentType: "application/javascript"
+                    )
+                }
+                if url.path == "/assets/old.js" {
+                    return self.stub(
+                        body: #"var a={client_id:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};"#,
+                        contentType: "application/javascript"
+                    )
+                }
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+
+        let session = makeStubbedSession()
+        let clientID = SoundCloudClientID(settings: settings, session: session)
+
+        let first = await clientID.clientID()
+        XCTAssertEqual(first, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        XCTAssertEqual(settings.string("soundcloud_client_id"), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        // Newest script (last in document order) is fetched first and stops discovery.
+        XCTAssertEqual(log.snapshot().map(\.path), ["/", "/assets/new.js"])
+
+        // Second call is served from the in-memory cache: no new requests.
+        let second = await clientID.clientID()
+        XCTAssertEqual(second, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        XCTAssertEqual(log.snapshot().count, 2)
+    }
+
+    func testClientIDUsesPersistedSettingWithoutNetwork() async throws {
+        let settings = try makeSettings()
+        try settings.set("dddddddddddddddddddddddddddddddd", for: "soundcloud_client_id")
+        StubURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        let clientID = SoundCloudClientID(settings: settings, session: makeStubbedSession())
+        let id = await clientID.clientID()
+        XCTAssertEqual(id, "dddddddddddddddddddddddddddddddd")
+    }
+
+    func testClientIDIgnoresInvalidPersistedSetting() async throws {
+        let settings = try makeSettings()
+        try settings.set("not-a-valid-id", for: "soundcloud_client_id")
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "soundcloud.com" {
+                return self.stub(
+                    body: #"<script src="https://a-v2.sndcdn.com/assets/app.js"></script>"#,
+                    contentType: "text/html"
+                )
+            }
+            return self.stub(
+                body: #"client_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";"#,
+                contentType: "application/javascript"
+            )
+        }
+        let clientID = SoundCloudClientID(settings: settings, session: makeStubbedSession())
+        let id = await clientID.clientID()
+        XCTAssertEqual(id, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+        XCTAssertEqual(settings.string("soundcloud_client_id"), "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+    }
+
+    func testClientIDFallsBackWhenScrapingFailsAndRefreshesOnInvalidate() async throws {
+        let settings = try makeSettings()
+        StubURLProtocol.handler = { _ in self.stub(status: 500, body: "down") }
+        let session = makeStubbedSession()
+        let clientID = SoundCloudClientID(settings: settings, session: session)
+
+        let fallback = await clientID.clientID()
+        XCTAssertEqual(fallback, SoundCloudClientID.fallbackClientID)
+        XCTAssertEqual(fallback, "3uJIGBRwdofKn6QKzONvDxUM1Vs4bTv9")
+        // The fallback is not persisted, so a later invalidate() rediscovers.
+        XCTAssertNil(settings.string("soundcloud_client_id"))
+
+        await clientID.invalidate()
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "soundcloud.com" {
+                return self.stub(
+                    body: #"<script src="https://a-v2.sndcdn.com/assets/app.js"></script>"#,
+                    contentType: "text/html"
+                )
+            }
+            return self.stub(
+                body: #"client_id:"cccccccccccccccccccccccccccccccc""#,
+                contentType: "application/javascript"
+            )
+        }
+        let refreshed = await clientID.clientID()
+        XCTAssertEqual(refreshed, "cccccccccccccccccccccccccccccccc")
+        XCTAssertEqual(settings.string("soundcloud_client_id"), "cccccccccccccccccccccccccccccccc")
+    }
+
+    // MARK: - Client status mapping
+
+    func testClientRetriesOnceAfter401WithRediscoveredClientID() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let searchBody = """
+        {"collection":[{"id":1,"kind":"track","title":"Recovered","user":{"id":7,"username":"Neon Artist"}}],"next_href":null}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "soundcloud.com" {
+                return self.stub(
+                    body: #"<script src="https://a-v2.sndcdn.com/assets/app.js"></script>"#,
+                    contentType: "text/html"
+                )
+            }
+            if url.host == "a-v2.sndcdn.com" {
+                return self.stub(
+                    body: #"var x={client_id:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"};"#,
+                    contentType: "application/javascript"
+                )
+            }
+            let clientID = self.queryItems(of: url)["client_id"]
+            if clientID == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+                return self.stub(status: 401, body: #"{"error":"unauthorized"}"#)
+            }
+            if clientID == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+                return self.stub(body: searchBody)
+            }
+            return self.stub(status: 403, body: "{}")
+        }
+
+        let session = makeStubbedSession()
+        let clientID = SoundCloudClientID(settings: settings, session: session)
+        let client = SoundCloudClient(clientID: clientID, session: session, retryDelays: [])
+        let page: SCCollection<SCTrack> = try await client.get("/search/tracks", query: ["q": "neon"])
+
+        XCTAssertEqual(page.collection.map(\.title), ["Recovered"])
+        let apiRequests = log.snapshot().filter { $0.host == "api-v2.soundcloud.com" }
+        XCTAssertEqual(apiRequests.count, 2)
+        XCTAssertEqual(queryItems(of: apiRequests[0])["client_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(queryItems(of: apiRequests[1])["client_id"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        XCTAssertEqual(settings.string("soundcloud_client_id"), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    }
+
+    func testClientThrowsHTTP401WhenRetryIsAlsoUnauthorized() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "soundcloud.com" {
+                // No script tags: discovery falls back to the public client id.
+                return self.stub(body: "<html></html>", contentType: "text/html")
+            }
+            return self.stub(status: 401, body: "{}")
+        }
+        let session = makeStubbedSession()
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: []
+        )
+        await expectProviderError(.http(401)) {
+            let _: SCCollection<SCTrack> = try await client.get("/search/tracks", query: ["q": "x"])
+        }
+    }
+
+    func testClientMaps404ToNotFound() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        StubURLProtocol.handler = { _ in self.stub(status: 404, body: "{}") }
+        let session = makeStubbedSession()
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: []
+        )
+        await expectProviderError(.notFound) {
+            let _: SCTrack = try await client.get("/tracks/999")
+        }
+    }
+
+    func testClientRetries429BoundedThenThrowsHTTP429() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 429, body: "{}", headers: ["Retry-After": "0"])
+        }
+        let session = makeStubbedSession()
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [0, 0]
+        )
+        await expectProviderError(.http(429)) {
+            let _: SCCollection<SCTrack> = try await client.get("/search/tracks", query: ["q": "x"])
+        }
+        // 1 initial attempt + 2 retries.
+        XCTAssertEqual(log.snapshot().count, 3)
+    }
+
+    func testClientRecoversAfter429() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let counter = Counter()
+        StubURLProtocol.handler = { _ in
+            if counter.next() == 1 {
+                return self.stub(status: 429, body: "{}")
+            }
+            return self.stub(body: #"{"collection":[],"next_href":null}"#)
+        }
+        let session = makeStubbedSession()
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [0]
+        )
+        let page: SCCollection<SCTrack> = try await client.get("/search/tracks", query: ["q": "x"])
+        XCTAssertTrue(page.collection.isEmpty)
+        XCTAssertEqual(counter.next(), 3)
+    }
+
+    func testClientMapsServerAndTransportErrorsToOffline() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let session = makeStubbedSession()
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: []
+        )
+
+        StubURLProtocol.handler = { _ in self.stub(status: 503, body: "down") }
+        await expectProviderError(.offline) {
+            let _: SCTrack = try await client.get("/tracks/1")
+        }
+
+        StubURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        await expectProviderError(.offline) {
+            let _: SCTrack = try await client.get("/tracks/1")
+        }
+    }
+
+    func testClientMapsDecodeFailureToDecoding() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        StubURLProtocol.handler = { _ in self.stub(body: "not json") }
+        let session = makeStubbedSession()
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: []
+        )
+        do {
+            let _: SCTrack = try await client.get("/tracks/1")
+            XCTFail("expected decoding error")
+        } catch let error as ProviderError {
+            guard case .decoding = error else {
+                XCTFail("expected .decoding, got \(error)")
+                return
+            }
+        }
+    }
+
+    // MARK: - Stream resolution
+
+    func testResolveStreamPicksHLSMP4AndSendsAuthQuery() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let trackBody = """
+        {
+          "id": 42,
+          "kind": "track",
+          "title": "Playable",
+          "duration": 1000,
+          "track_authorization": "auth-token-123",
+          "user": {"id": 7, "username": "Neon Artist"},
+          "media": {
+            "transcodings": [
+              {"url": "https://api-v2.soundcloud.com/media/42/prog", "quality": "sq", "format": {"protocol": "progressive", "mime_type": "audio/mpeg"}},
+              {"url": "https://api-v2.soundcloud.com/media/42/drm", "quality": "hq", "format": {"protocol": "cbc-encrypted-hls", "mime_type": "audio/mp4"}},
+              {"url": "https://api-v2.soundcloud.com/media/42/sq-mpeg", "quality": "sq", "format": {"protocol": "hls", "mime_type": "audio/mpeg"}},
+              {"url": "https://cf-media.sndcdn.com/42-sq-mp4.playlist?secret_token=keepme", "quality": "sq", "format": {"protocol": "hls", "mime_type": "audio/mp4"}},
+              {"url": "https://cf-media.sndcdn.com/42-hq-mp4.playlist?secret_token=keepme", "quality": "hq", "format": {"protocol": "hls", "mime_type": "audio/mp4"}}
+            ]
+          }
+        }
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "api-v2.soundcloud.com", url.path == "/tracks/42" {
+                return self.stub(body: trackBody)
+            }
+            if url.host == "cf-media.sndcdn.com", url.path == "/42-hq-mp4.playlist" {
+                return self.stub(body: #"{"url":"https://cf-hls-media.sndcdn.com/playlist/abc.m3u8?token=xyz"}"#)
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+
+        let session = makeStubbedSession()
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: []
+        )
+        let stream = try await client.resolveStream(trackID: 42)
+
+        XCTAssertEqual(stream.url.absoluteString, "https://cf-hls-media.sndcdn.com/playlist/abc.m3u8?token=xyz")
+        XCTAssertEqual(stream.codec, "aac")
+        XCTAssertTrue(stream.headers.isEmpty)
+        XCTAssertNil(stream.expiresAt)
+
+        let transcodingRequest = try XCTUnwrap(log.snapshot().first { $0.host == "cf-media.sndcdn.com" })
+        let query = queryItems(of: transcodingRequest)
+        XCTAssertEqual(query["client_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(query["track_authorization"], "auth-token-123")
+        XCTAssertEqual(query["secret_token"], "keepme")
+    }
+
+    func testResolveStreamThrowsUnavailableWhenNoPlayableTranscoding() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let trackBody = """
+        {"id": 43, "kind": "track", "title": "Locked", "user": {"id": 7, "username": "Neon Artist"},
+         "media": {"transcodings": [
+            {"url": "https://api-v2.soundcloud.com/media/43/prog", "quality": "sq", "format": {"protocol": "progressive", "mime_type": "audio/mpeg"}},
+            {"url": "https://api-v2.soundcloud.com/media/43/drm", "quality": "hq", "format": {"protocol": "ctr-encrypted-hls", "mime_type": "audio/mp4"}}
+         ]}}
+        """
+        StubURLProtocol.handler = { _ in self.stub(body: trackBody) }
+        let session = makeStubbedSession()
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: []
+        )
+        await expectProviderError(.unavailable) {
+            _ = try await client.resolveStream(trackID: 43)
+        }
+    }
+
+    func testBuildURLPreservesExistingQueryAndEncodesValues() throws {
+        let base = try XCTUnwrap(URL(string: "https://cf-media.sndcdn.com/a.playlist?secret_token=keepme"))
+        let url = SoundCloudClient.buildURL(
+            base: base,
+            query: ["track_authorization": "a+b/c=d", "q": "björk"],
+            clientID: "cid"
+        )
+        let absolute = url.absoluteString
+        XCTAssertTrue(absolute.hasPrefix("https://cf-media.sndcdn.com/a.playlist?"))
+        XCTAssertTrue(absolute.contains("secret_token=keepme"))
+        XCTAssertTrue(absolute.contains("client_id=cid"))
+        XCTAssertTrue(absolute.contains("track_authorization=a%2Bb%2Fc%3Dd"))
+        XCTAssertTrue(absolute.contains("q=bj%C3%B6rk"))
+
+        let query = queryItems(of: url)
+        XCTAssertEqual(query["track_authorization"], "a+b/c=d")
+        XCTAssertEqual(query["q"], "björk")
+        XCTAssertEqual(query["secret_token"], "keepme")
+        XCTAssertEqual(query["client_id"], "cid")
+    }
+
+    // MARK: - Provider
+
+    func testProviderHomeBuildsShelvesFromMixedSelections() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: Fixture.mixedSelections)
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+        let shelves = try await provider.home()
+
+        XCTAssertEqual(shelves.count, 1)
+        let shelf = try XCTUnwrap(shelves.first)
+        XCTAssertEqual(shelf.id, "soundcloud:selections:charts")
+        XCTAssertEqual(shelf.title, "Charts")
+        XCTAssertEqual(shelf.items.map(\.id), [
+            "sc:playlist:55",
+            "sc:system:top-50"
+        ])
+        XCTAssertEqual(shelf.items.map(\.kind), [.playlist, .playlist])
+        XCTAssertEqual(shelf.items.last?.subtitle, "Trending · 3 tracks")
+
+        XCTAssertEqual(log.snapshot().first?.path, "/mixed-selections")
+        XCTAssertEqual(queryItems(of: log.snapshot().first)["limit"], "20")
+    }
+
+    func testSearchTokenRoundTripAndSearchMoreContinuation() async throws {
+        let token = SoundCloudSearchToken(kind: "tracks", query: "neon nights", offset: 2)
+        let encoded = try XCTUnwrap(SoundCloudProvider.encodeSearchToken(token))
+        XCTAssertFalse(encoded.contains("="))
+        XCTAssertFalse(encoded.contains("+"))
+        XCTAssertFalse(encoded.contains("/"))
+        XCTAssertEqual(SoundCloudProvider.decodeSearchToken(encoded), token)
+        XCTAssertNil(SoundCloudProvider.decodeSearchToken(""))
+        XCTAssertNil(SoundCloudProvider.decodeSearchToken("!!!not-base64!!!"))
+        let wrongKind = try XCTUnwrap(SoundCloudProvider.encodeSearchToken(
+            SoundCloudSearchToken(kind: "albums", query: "x", offset: 0)
+        ))
+        XCTAssertNil(SoundCloudProvider.decodeSearchToken(wrongKind))
+
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let page1 = """
+        {"collection":[
+          {"id": 1, "kind": "track", "title": "One", "user": {"id": 7, "username": "Neon Artist"}},
+          {"id": 2, "kind": "track", "title": "Two", "user": {"id": 7, "username": "Neon Artist"}}
+        ],"next_href":"https://api-v2.soundcloud.com/search/tracks?q=neon%20nights&offset=2"}
+        """
+        let page2 = """
+        {"collection":[
+          {"id": 3, "kind": "track", "title": "Three", "user": {"id": 7, "username": "Neon Artist"}}
+        ],"next_href":null}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            let query = self.queryItems(of: url)
+            if query["offset"] == "2" {
+                return self.stub(body: page2)
+            }
+            return self.stub(body: page1)
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+
+        let first = try await provider.search("neon nights", kind: .tracks)
+        XCTAssertEqual(first.tracks.map(\.title), ["One", "Two"])
+        let nextToken = try XCTUnwrap(first.next)
+
+        let second = try await provider.searchMore(nextToken)
+        XCTAssertEqual(second.tracks.map(\.title), ["Three"])
+        XCTAssertNil(second.next)
+
+        let requests = log.snapshot()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests[0].path, "/search/tracks")
+        XCTAssertEqual(queryItems(of: requests[0])["q"], "neon nights")
+        XCTAssertEqual(queryItems(of: requests[0])["limit"], "20")
+        XCTAssertEqual(queryItems(of: requests[0])["offset"], "0")
+        XCTAssertEqual(queryItems(of: requests[1])["q"], "neon nights")
+        XCTAssertEqual(queryItems(of: requests[1])["limit"], "20")
+        XCTAssertEqual(queryItems(of: requests[1])["offset"], "2")
+
+        await expectProviderError(.decoding("Invalid SoundCloud search continuation")) {
+            _ = try await provider.searchMore("not-a-token")
+        }
+        await expectProviderError(.decoding("Invalid SoundCloud search continuation")) {
+            _ = try await provider.searchMore(wrongKind)
+        }
+    }
+
+    func testProviderSearchOtherKindsQueryTheirEndpoints() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.path == "/search/playlists" {
+                return self.stub(
+                    body: #"{"collection":[{"id": 55, "kind": "playlist", "title": "Mix", "user": {"id": 7, "username": "Neon Artist"}, "track_count": 2}]}"#
+                )
+            }
+            if url.path == "/search/users" {
+                return self.stub(body: #"{"collection":[{"id": 7, "username": "Neon Artist"}]}"#)
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+
+        let albums = try await provider.search("neon", kind: .albums, offset: 0, limit: 20)
+        XCTAssertTrue(albums.tracks.isEmpty)
+        XCTAssertNil(albums.next)
+        let playlists = try await provider.search("neon", kind: .playlists, offset: 0, limit: 20)
+        XCTAssertTrue(playlists.tracks.isEmpty)
+        let artists = try await provider.search("neon", kind: .artists, offset: 0, limit: 20)
+        XCTAssertTrue(artists.tracks.isEmpty)
+
+        XCTAssertEqual(log.snapshot().map(\.path), ["/search/playlists", "/search/playlists", "/search/users"])
+    }
+
+    func testProviderPlaylistHydratesStubsInChunksOf50() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let stubCount = 52
+        let embedded = #"{"id": 500, "kind": "track", "title": "Embedded", "duration": 1000, "user": {"id": 7, "username": "Neon Artist"}}"#
+        let stubs = (1...stubCount)
+            .map { #"{"id": \#($0), "kind": "track", "title": "Stub \#($0)"}"# }
+            .joined(separator: ",")
+        let playlistBody = """
+        {"id": 77, "kind": "playlist", "title": "Big Mix", "user": {"id": 7, "username": "Neon Artist"}, "track_count": \(stubCount + 1), "tracks": [\(embedded),\(stubs)]}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.path == "/playlists/77" {
+                return self.stub(body: playlistBody)
+            }
+            if url.path == "/tracks" {
+                let ids = (self.queryItems(of: url)["ids"] ?? "").split(separator: ",").map { String($0) }
+                let rows = ids.map { id in
+                    "{\"id\": \(id), \"kind\": \"track\", \"title\": \"Full \(id)\", \"duration\": 2000, \"user\": {\"id\": 7, \"username\": \"Neon Artist\"}}"
+                }.joined(separator: ",")
+                return self.stub(body: "[\(rows)]")
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+        let page = try await provider.playlist(id: "sc:playlist:77")
+
+        XCTAssertEqual(page.id, "sc:playlist:77")
+        XCTAssertEqual(page.title, "Big Mix")
+        XCTAssertEqual(page.subtitle, "Neon Artist · 53 tracks")
+        XCTAssertEqual(page.tracks.count, stubCount + 1)
+        XCTAssertEqual(page.tracks.first?.title, "Embedded")
+        XCTAssertEqual(page.tracks[1].title, "Full 1")
+        XCTAssertEqual(page.tracks.last?.title, "Full 52")
+        XCTAssertEqual(page.tracks[1].artists, ["Neon Artist"])
+        XCTAssertEqual(page.tracks[1].duration, 2.0, accuracy: 0.0001)
+
+        let trackRequests = log.snapshot().filter { $0.path == "/tracks" }
+        XCTAssertEqual(trackRequests.count, 2)
+        let firstIDs = (queryItems(of: trackRequests[0])["ids"] ?? "").split(separator: ",")
+        let secondIDs = (queryItems(of: trackRequests[1])["ids"] ?? "").split(separator: ",")
+        XCTAssertEqual(firstIDs.count, 50)
+        XCTAssertEqual(secondIDs.count, 2)
+        XCTAssertEqual(secondIDs.map { String($0) }, ["51", "52"])
+    }
+
+    func testProviderSystemPlaylistUsesEncodedPathAndHydrates() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let body = """
+        {"urn": "soundcloud:system-playlists:top-50", "kind": "system-playlist", "permalink": "top-50", "title": "Top 50", "short_title": "Top 50: Global", "calculated_artwork_url": "https://i1.sndcdn.com/artworks-sys-large.jpg", "track_count": 1, "tracks": [{"id": 10, "kind": "track", "title": "Stub"}]}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.absoluteString.contains("/system-playlists/soundcloud%3Asystem-playlists%3Atop-50") {
+                return self.stub(body: body)
+            }
+            if url.path == "/tracks" {
+                return self.stub(
+                    body: #"[{"id": 10, "kind": "track", "title": "Hydrated", "duration": 3000, "user": {"id": 7, "username": "Neon Artist"}}]"#
+                )
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+        let page = try await provider.playlist(id: "sc:system:top-50")
+
+        XCTAssertEqual(page.id, "sc:system:top-50")
+        XCTAssertEqual(page.title, "Top 50")
+        XCTAssertEqual(page.subtitle, "SoundCloud")
+        XCTAssertEqual(page.thumbnailURL?.absoluteString, "https://i1.sndcdn.com/artworks-sys-t500x500.jpg")
+        XCTAssertEqual(page.tracks.map(\.title), ["Hydrated"])
+        XCTAssertEqual(log.snapshot().first?.absoluteString.contains("soundcloud%3Asystem-playlists%3Atop-50"), true)
+
+        // An already-qualified system id is accepted too and hits the same path.
+        let prefixed = try await provider.playlist(id: "sc:system:soundcloud:system-playlists:top-50")
+        XCTAssertEqual(prefixed.id, "sc:system:top-50")
+        XCTAssertEqual(prefixed.tracks.map(\.title), ["Hydrated"])
+        XCTAssertEqual(log.snapshot().count, 4)
+    }
+
+    func testProviderArtistDegradesWhenSecondaryCallsFail() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            switch url.path {
+            case "/users/7":
+                return self.stub(body: Fixture.user)
+            case "/users/7/tracks":
+                return self.stub(
+                    body: #"{"collection":[{"id": 1, "kind": "track", "title": "Top", "user": {"id": 7, "username": "Neon Artist"}}]}"#
+                )
+            case "/users/7/albums":
+                return self.stub(status: 500, body: "{}")
+            case "/users/7/playlists_without_albums":
+                return self.stub(
+                    body: #"{"collection":[{"id": 55, "kind": "playlist", "title": "Mix", "user": {"id": 7, "username": "Neon Artist"}, "track_count": 2}]}"#
+                )
+            default:
+                return self.stub(status: 404, body: "{}")
+            }
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+        let artist = try await provider.artist(id: "sc:user:7")
+
+        XCTAssertEqual(artist.id, "sc:user:7")
+        XCTAssertEqual(artist.name, "Neon Artist")
+        XCTAssertEqual(artist.thumbnailURL?.absoluteString, "https://i1.sndcdn.com/avatars-def-t500x500.jpg")
+        XCTAssertEqual(artist.topTracks.map(\.title), ["Top"])
+        XCTAssertTrue(artist.albums.isEmpty)
+        XCTAssertEqual(artist.playlists.map(\.id), ["sc:playlist:55"])
+    }
+
+    func testProviderTrackRelatedLibraryRateAndMalformedIDs() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            switch url.path {
+            case "/tracks/123":
+                return self.stub(body: Fixture.track)
+            case "/tracks/123/related":
+                return self.stub(
+                    body: #"{"collection":[{"id": 124, "kind": "track", "title": "Next", "user": {"id": 7, "username": "Neon Artist"}}]}"#
+                )
+            default:
+                return self.stub(status: 404, body: "{}")
+            }
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+
+        let track = try await provider.track(id: "sc:track:123")
+        XCTAssertEqual(track.id, "sc:track:123")
+        XCTAssertEqual(track.title, "Midnight Drive")
+        XCTAssertEqual(track.artists, ["Neon Artist"])
+
+        let related = try await provider.related(trackID: "sc:track:123")
+        XCTAssertEqual(related.map(\.id), ["sc:track:124"])
+
+        let library = try await provider.library()
+        XCTAssertEqual(library, .empty)
+
+        await expectProviderError(.signInRequired) {
+            try await provider.rate(trackID: "sc:track:123", rating: .liked)
+        }
+
+        for badID in ["123", "sc:track:", "sc:track:abc", "sc:track:0", "sc:playlist:55", "sc:user:7"] {
+            await expectProviderError(.notFound) {
+                _ = try await provider.track(id: badID)
+            }
+        }
+        await expectProviderError(.notFound) {
+            _ = try await provider.playlist(id: "sc:playlist:abc")
+        }
+        await expectProviderError(.notFound) {
+            _ = try await provider.playlist(id: "sc:system:")
+        }
+        await expectProviderError(.notFound) {
+            _ = try await provider.artist(id: "sc:track:123")
+        }
+        await expectProviderError(.notFound) {
+            _ = try await provider.related(trackID: "sc:user:7")
+        }
+    }
+
+    // MARK: - Registry and errors
+
+    func testProviderRegistryRoutesAndOrdersProviders() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.path == "/tracks/123" {
+                return self.stub(body: Fixture.track)
+            }
+            if url.path.hasPrefix("/media/") {
+                return self.stub(body: #"{"url":"https://cf-hls-media.sndcdn.com/playlist/abc.m3u8"}"#)
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let soundcloud = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+        let youtube = DummyProvider(id: .youtube)
+        let tidal = DummyProvider(id: .tidal)
+        let registry = ProviderRegistry(providers: [tidal, soundcloud, youtube])
+
+        XCTAssertEqual(registry.available.map { $0.id }, [.soundcloud, .youtube, .tidal])
+        XCTAssertNotNil(registry.provider(for: .soundcloud))
+        XCTAssertNil(registry.provider(for: .spotify))
+
+        let remote = Track(id: "sc:track:123", title: "Midnight Drive", source: .soundcloud)
+        let local = Track(id: "LOCAL:a.mp3", title: "Local", source: .local)
+        XCTAssertEqual(registry.provider(forTrack: remote)?.id, ProviderID.soundcloud)
+        XCTAssertNil(registry.provider(forTrack: local))
+
+        let stream = try await registry.resolveStream(for: remote)
+        XCTAssertEqual(stream.codec, "aac")
+        XCTAssertEqual(stream.url.absoluteString, "https://cf-hls-media.sndcdn.com/playlist/abc.m3u8")
+
+        await expectProviderError(.unsupported) {
+            _ = try await registry.resolveStream(for: local)
+        }
+    }
+
+    func testProviderErrorUserMessagesAndSearchKindTitles() {
+        let cases: [ProviderError] = [
+            .signInRequired,
+            .unavailable,
+            .notFound,
+            .unsupported,
+            .offline,
+            .http(500),
+            .decoding("bad json")
+        ]
+        for error in cases {
+            XCTAssertFalse(error.userMessage.isEmpty)
+        }
+        XCTAssertNotEqual(ProviderError.offline, ProviderError.http(503))
+        XCTAssertEqual(ProviderError.http(401), ProviderError.http(401))
+
+        XCTAssertEqual(SearchKind.allCases.map(\.title), ["Tracks", "Albums", "Playlists", "Artists"])
+        XCTAssertEqual(SearchKind.tracks.id, "tracks")
+        XCTAssertEqual(SearchKind.artists.id, "artists")
+    }
+}

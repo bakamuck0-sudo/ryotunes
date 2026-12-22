@@ -83,6 +83,16 @@ jobs:
           echo "Selected simulator UDID: $UDID"
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
 
+      - name: Cache simulator build products
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios/build/Build/Intermediates.noindex
+            ios/build/Build/Products
+          key: ${{ runner.os }}-sim-build-${{ hashFiles('ios/project.yml', 'ios/Ryotunes/**/*.swift', 'ios/RyotunesTests/**/*.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-sim-build-
+
       - name: Run unit tests on simulator
         run: |
           set -euo pipefail

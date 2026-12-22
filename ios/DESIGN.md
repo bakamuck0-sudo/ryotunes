@@ -7,6 +7,10 @@ The pass contract is `ios/ARCHITECTURE.md`; the reference material is
 `docs/lithic/` and `tokens.json` in the Ryoku repository and Ryotunes'
 `internal/client/ui/look/*.go` and `internal/client/ui/chrome/*.go`.
 
+Pass 2 keeps this foundation and makes the Search place real over the
+SoundCloud provider; section 4 ("Search over SoundCloud (pass 2)") records
+what Search does now and what was extracted for it.
+
 ## 1. What was ported and from where
 
 ### Tokens (`Design/LithicTokens.swift`)
@@ -123,7 +127,8 @@ Library, Settings, Search and Radio.
   in the same cut.
 - **Toggle** (`LithicToggleStyle`), **Slider** (`LithicSlider`), **Chip**
   (`LithicChip` + `LithicChipButtonStyle`), **Search field**
-  (`LithicSearchField`).
+  (`LithicSearchField`: prompt, VoiceOver label, optional `onSubmit`, 44 pt
+  clear button).
 - **Layout parts** (`LithicLayout.swift`): `LithicPageHead` (title, lead,
   spec strip with lit facts), `LithicSectionHead` (title, hairline, ordinal or
   count mark), `LithicSlab` (paper, cut 8, vein hairline, inset 21 or 0),
@@ -152,6 +157,13 @@ Library, Settings, Search and Radio.
 - **Transport** (`TransportControls.swift`): `PlayPauseButton` (gold cut-8
   plaque, glyph crossfade on chisel), `TransportIconButton` (quiet when off,
   solid `sel` plane when on), `TransportStepButton`.
+- **Track row** (`LithicTrackRow.swift`): the slab row shared by Library and
+  Search: ordinal in mono (or the moving now-playing bars for the current
+  track), 40 pt cover cut 6, title over artists, duration in mono, the
+  selection wash on the current track, and a hairline between rows. Tapping
+  plays the row's list from its position; the context menu offers Play, Play
+  next and Add to queue, plus Delete when the caller passes `onDelete` (the
+  Library does; Search results do not).
 
 ### Deliberate deviations from the desktop components
 
@@ -228,10 +240,11 @@ Library, Settings, Search and Radio.
   a placard, failures raise a Lithic dialog listing each file and reason;
   cancellation is ignored. While `env.library.isImporting` the header shows
   the lapis working seal and "Importing files", and the import buttons show
-  the seal and are disabled. Tracks render in a `LazyVStack` inside a slab:
-  ordinal (or animated now-playing bars for the current track), 40 pt cover
-  cut 6, title, artists, duration; the current row wears the selection wash.
-  Tap plays `env.playback.play(tracks: tracks, startingAt: index)`. Context
+  the seal and are disabled. Tracks render as `LithicTrackRow`s in a
+  `LazyVStack` inside a slab: ordinal (or animated now-playing bars for the
+  current track), 40 pt cover cut 6, title, artists, duration; the current
+  row wears the selection wash. Tap plays
+  `env.playback.play(tracks: tracks, startingAt: index)`. Context
   menu: Play, Play next, Add to queue, Delete. Delete asks in a Lithic
   confirm ("Delete “Title”?" / consequence / Cancel + danger Delete), then
   calls `env.library.delete(track)` and `env.playback.removeTracks(ids: [track.id])`
@@ -253,12 +266,77 @@ Library, Settings, Search and Radio.
   time, storage facts, note that imported files are copied into Ryotunes'
   folder), About 03 (app, version from the bundle with 1.0.0 fallback, design,
   motto and gloss, colophon note). No non-functional controls.
-- **Search** (`SearchView.swift`): honest placeholder: page head, a disabled
-  `LithicSearchField` at 0.5 alpha, and an empty state explaining that search
-  arrives with the providers pass, with a quiet "Open library" plaque.
+- **Search** (`SearchView.swift`): the real search over SoundCloud. Page head
+  ("Search", "Find any song on SoundCloud and play it here.", `Source
+  SoundCloud`), the enabled `LithicSearchField` ("Search SoundCloud"), a
+  debounced query, a results spec strip (`Results`, `Source`, `Query`) and a
+  `LazyVStack` slab of `LithicTrackRow`s that play the results as a queue and
+  page in more at the end. States, copy and behaviour are under "Search over
+  SoundCloud (pass 2)" below.
 - **Radio** (`RadioView.swift`): honest placeholder: page head, empty state
   ("No stations yet") explaining that stations arrive with the providers pass,
   quiet "Open library" plaque.
+
+### Search over SoundCloud (pass 2)
+
+- **Field.** `LithicSearchField` (`Design/LithicControls.swift`) is enabled and
+  bound to `@State private var query`, with the "Search SoundCloud" prompt,
+  `.submitLabel(.search)`, autocorrection and auto-capitalisation off, a
+  44 x 44 clear button, and a VoiceOver label of "Search SoundCloud" (the
+  prompt stays a placeholder). The keyboard's Search key calls `onSubmit`,
+  which skips the debounce and asks at once. The scroll view uses
+  `.scrollDismissesKeyboard(.immediately)`. Clearing the field is the cancel:
+  it cancels the pending task and returns to the invitation.
+- **Debounce and staleness.** Every change of `query` trims whitespace; an
+  empty query resets to idle. Otherwise the previous task is cancelled, a
+  generation counter is bumped, and a `Task { @MainActor in ... }` sleeps
+  300 ms, checks cancellation, then calls
+  `env.providers.provider(for: .soundcloud)?.search(trimmed, kind: .tracks,
+  offset: 0, limit: 20)`. A result is applied only when the task was not
+  cancelled, its generation is still current, and the trimmed field still
+  matches the query that was sent.
+- **States.**
+  - Idle: `EmptyState` "Search SoundCloud" / "Type a song, artist or mix to
+    begin." with a quiet "Open library" plaque.
+  - First search: a slab with a lapis `WorkingSeal`, "Searching SoundCloud",
+    and "Looking for “query”".
+  - Results: the spec strip and slab below.
+  - Empty results: `EmptyState` "No results for “query”" / "Nothing on
+    SoundCloud matches. Try another spelling."; the query stays in the field.
+  - Error: an inline slab with a jasper alert glyph, "Search did not finish",
+    `ProviderError.userMessage` (or "Could not reach SoundCloud. Check your
+    connection and try again.") and a line "Try again" plaque that repeats the
+    query at once.
+  - No provider registered: `EmptyState` "SoundCloud is not available" /
+    "Search has no SoundCloud source to ask. Your library still plays on this
+    iPhone." with the quiet library plaque; the field is disabled.
+- **Results.** The strip reads `RESULTS 20  SOURCE SoundCloud  QUERY …` in the
+  page-head spec-strip manner (monoSm, `fg3` labels, `fg` values, tracking
+  1.2, 18 apart); the first two facts hold their width and the query takes
+  the rest, truncating at the tail. Rows are `LithicTrackRow`s (extracted to
+  `Design/LithicTrackRow.swift` and shared with the Library), so the current
+  track wears the selection wash and animated bars and the context menu is
+  Play, Play next, Add to queue (no Delete). Tapping a row calls
+  `env.playback.play(tracks: results, startingAt: index)`.
+- **Re-searching.** While a new query is debounced or in flight and the
+  previous results are still on screen, the old strip and rows stay put and a
+  small lapis seal with "Searching SoundCloud" appears in a reserved 18 pt
+  slot under the field, so nothing jumps. The strip keeps naming the query
+  those rows answer until the new page lands.
+- **Pagination.** When the last row appears and a `next` token exists (no
+  search pending, no page loading, no paging error showing), the view calls
+  `searchMore(token)`. New tracks are appended in order, deduped by id; a page
+  with nothing new, or the same token again, ends the run. While loading, a
+  footer row inside the slab shows a lapis seal and "Finding more songs". A
+  paging error keeps the existing rows and shows the message with a quiet
+  "Try again" plaque in the footer; it never wipes the list.
+- **Motion and accessibility.** State swaps animate on the quick curve unless
+  `accessibilityReduceMotion` is on; the seal and bars hold still under
+  reduced motion. The spec strip is one VoiceOver element ("20 results from
+  SoundCloud for …"), the loading slab and paging footer combine, rows keep
+  the Library's label/value/hint, and every icon-only control (the field's
+  clear button) has a label. Controls keep 44 pt targets; text uses the Lithic
+  roles with their Dynamic Type caps.
 
 ### Copy
 
@@ -284,14 +362,15 @@ ios/Ryotunes/Design/
   ArtworkView.swift         artwork source/cache/view, empty cover, backdrop
   SeekBar.swift             TimeFormat, Track helpers, SeekBar
   TransportControls.swift   play/pause, toggle transport, step buttons
+  LithicTrackRow.swift      slab track row shared by Library and Search
 ios/Ryotunes/UI/
   RootView.swift            LithicPlace, RootView, MastheadBar, LithicBottomBar
   HomeView.swift            HomeView, HomeNowPlayingCard
-  LibraryView.swift         LibraryView, TrackRowView, import/delete flows
+  LibraryView.swift         LibraryView, import/delete flows
   NowPlayingView.swift      NowPlayingView and its private sections
   MiniPlayerBar.swift       MiniPlayerBar
   SettingsView.swift        SettingsView, SettingsPlaybackSection
-  SearchView.swift          SearchView
+  SearchView.swift          SearchView, SearchSpecStrip
   RadioView.swift           RadioView
 ios/DESIGN.md               this file
 ```
@@ -334,3 +413,25 @@ third-party packages. Points to watch on the first macOS build:
 - **No previews or screenshots** were produced here. The first visual pass
   should check spacing of the masthead ruler, the 21 pt page inset on a 393 pt
   screen, and the Now Playing column against a real device.
+- **Pass 2 Search depends on the parallel lanes' types.** `SearchView` reads
+  `env.providers.provider(for: .soundcloud)`,
+  `MusicProvider.search(_:kind:offset:limit:)`, `searchMore(_:)`, `SearchPage`,
+  `SearchKind` and `ProviderError.userMessage` exactly as written in
+  `ios/ARCHITECTURE.md` and delivered by the providers and playback lanes
+  (`Core/Providers/**`, `AppEnvironment.providers`). Any rename there must be
+  mirrored here.
+- **Search tasks.** `SearchView` keeps `Task<Void, Never>?` handles in `@State`,
+  creates them with `Task { @MainActor in ... }`, and mutates `@State` after an
+  `await` only when the task was not cancelled, its generation is current and
+  the trimmed field still matches the sent query. Expect at most Swift 5
+  concurrency warnings for capturing the view struct in the `@Sendable` task
+  closure.
+- **Search field clear button.** It is 44 x 44 with `.padding(.trailing, -10)`
+  so the glyph sits near the field's trailing edge while the tap area stays
+  44 pt; check on device that the hit box is not clipped and does not overlap
+  the text field, and that the reserved 18 pt searching slot under the field
+  keeps the spec strip from jumping when the line appears.
+- **Pagination trigger.** The next page is requested from the last row's
+  `.onAppear`; verify in the simulator that appending a page does not re-fire
+  it in a loop and that a failing `searchMore` leaves the existing rows in
+  place with the footer's "Try again" plaque.

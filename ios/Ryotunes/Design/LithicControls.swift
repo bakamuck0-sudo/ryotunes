@@ -544,20 +544,32 @@ struct LithicSlider: View {
 // MARK: - Search field
 
 /// The Lithic search field: `field` fill, `edge` hairline (fg2 while focused),
-/// cut 8, 44 tall, a 16 pt search glyph 14 in from the leading edge. Pass
-/// `isEnabled: false` for the pass-1 placeholder on the Search page.
+/// cut 8, 44 tall, a 16 pt search glyph 14 in from the leading edge, a 44 pt
+/// clear button while there is text, and the keyboard's Search key wired to
+/// `onSubmit`. `accessibilityLabel` names the field for VoiceOver (the prompt
+/// stays a placeholder). Pass `isEnabled: false` for a field that cannot run.
 struct LithicSearchField: View {
     @Binding var text: String
     var prompt: String
     var isEnabled: Bool
+    var accessibilityLabel: String
+    var onSubmit: (() -> Void)?
 
     @Environment(\.lithicTheme) private var theme
     @FocusState private var focused: Bool
 
-    init(text: Binding<String>, prompt: String = "Search", isEnabled: Bool = true) {
+    init(
+        text: Binding<String>,
+        prompt: String = "Search",
+        isEnabled: Bool = true,
+        accessibilityLabel: String = "Search",
+        onSubmit: (() -> Void)? = nil
+    ) {
         self._text = text
         self.prompt = prompt
         self.isEnabled = isEnabled
+        self.accessibilityLabel = accessibilityLabel
+        self.onSubmit = onSubmit
     }
 
     var body: some View {
@@ -577,6 +589,8 @@ struct LithicSearchField: View {
             .submitLabel(.search)
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
+            .onSubmit { onSubmit?() }
+            .accessibilityLabel(Text(accessibilityLabel))
             .disabled(!isEnabled)
             if !text.isEmpty && isEnabled {
                 Button {
@@ -585,11 +599,12 @@ struct LithicSearchField: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(theme.colors.fg2)
-                        .frame(width: 32, height: 32)
+                        .frame(width: LithicMetrics.hitTarget, height: LithicMetrics.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Clear search"))
+                .padding(.trailing, -10)
             }
         }
         .padding(.horizontal, LithicMetrics.searchInset)
@@ -601,6 +616,7 @@ struct LithicSearchField: View {
         .overlay {
             CutRect(cut: LithicCut.mid)
                 .strokeBorder(focused ? theme.colors.fg2 : theme.colors.edge, lineWidth: LithicMetrics.hairline)
+                .allowsHitTesting(false)
         }
         .opacity(isEnabled ? 1 : LithicAlpha.disabled)
     }
