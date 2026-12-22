@@ -51,7 +51,7 @@ final class SoundCloudProvider: MusicProvider, Sendable {
         settings: SettingsStore? = nil,
         session: URLSession? = nil,
         auth: (@Sendable () async -> SoundCloudAuth?)? = nil,
-        onAuthRejected: (@Sendable () async () -> Void)? = nil
+        onAuthRejected: (@Sendable () async -> Void)? = nil
     ) {
         let clientID = SoundCloudClientID(settings: settings, session: session)
         let client = SoundCloudClient(

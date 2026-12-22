@@ -44,7 +44,7 @@ actor SoundCloudClient {
         apiBase: URL = SoundCloudClient.defaultAPIBase,
         retryDelays: [TimeInterval] = [1, 2, 4],
         auth: (@Sendable () async -> SoundCloudAuth?)? = nil,
-        onAuthRejected: (@Sendable () async () -> Void)? = nil
+        onAuthRejected: (@Sendable () async -> Void)? = nil
     ) {
         self.clientID = clientID
         self.session = session ?? SoundCloudClient.makeDefaultSession()
