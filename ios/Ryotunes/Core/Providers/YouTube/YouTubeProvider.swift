@@ -1,14 +1,16 @@
 import Foundation
 
-/// Guest (signed-out) YouTube Music provider.
+/// YouTube Music provider.
 ///
-/// Implements the pass-3 catalogue surface over InnerTube WEB_REMIX: home
-/// shelves, track search with continuation, track/playlist/album/artist pages,
-/// related (radio) tracks and stream resolution through the player client
-/// chain with JavaScriptCore cipher solving. Account features (`library`,
-/// `rate`) require sign-in (deferred to pass 4) and throw `.signInRequired`.
+/// Implements the catalogue surface over InnerTube WEB_REMIX: home shelves,
+/// track search with continuation, track/playlist/album/artist pages, related
+/// (radio) tracks and stream resolution through the player client chain with
+/// JavaScriptCore cipher solving. When a signed-in session exists the client
+/// attaches `Cookie` + `SAPISIDHASH` headers (personal home, personal
+/// library); `library()` and `rate()` require sign-in and throw
+/// `.signInRequired` when signed out.
 ///
-/// Mirrors Go `internal/provider/youtube/{browse,parser,stream}.go`.
+/// Mirrors Go `internal/provider/youtube/{browse,parser,stream,write}.go`.
 final class YouTubeProvider: MusicProvider, Sendable {
 
     let id: ProviderID = .youtube
@@ -16,6 +18,10 @@ final class YouTubeProvider: MusicProvider, Sendable {
     /// Blank playlist responses are retried at ~400 ms · attempt (Go
     /// `Playlist`: 4 attempts total, `attempt * 400ms` backoff).
     static let defaultPlaylistRetryDelays: [TimeInterval] = [0.4, 0.8, 1.2]
+
+    /// Maximum continuation pages followed per library shelf (`VLLM` liked
+    /// tracks and each account grid, mirroring Go `libraryGrid`).
+    static let libraryPageCap = 20
 
     private let client: YouTubeClient
     private let cipher: YouTubeCipherSolver
@@ -46,8 +52,21 @@ final class YouTubeProvider: MusicProvider, Sendable {
     ///     `youtube_visitor_data` and reused across launches.
     ///   - session: Injectable `URLSession` (tests), shared by the InnerTube
     ///     client and the cipher solver; defaults to ephemeral 30 s sessions.
-    convenience init(settings: SettingsStore? = nil, session: URLSession? = nil) {
-        let client = YouTubeClient(settings: settings, session: session)
+    ///   - auth: Resolves the current YouTube session (nil when signed out).
+    ///   - onAuthRejected: Called when YouTube answers 401 to a request that
+    ///     carried the session.
+    convenience init(
+        settings: SettingsStore? = nil,
+        session: URLSession? = nil,
+        auth: (@Sendable () async -> YouTubeAuth?)? = nil,
+        onAuthRejected: (@Sendable () async -> Void)? = nil
+    ) {
+        let client = YouTubeClient(
+            settings: settings,
+            session: session,
+            auth: auth,
+            onAuthRejected: onAuthRejected
+        )
         let cipher = YouTubeCipherSolver(session: session)
         self.init(client: client, cipher: cipher)
     }
@@ -224,16 +243,138 @@ final class YouTubeProvider: MusicProvider, Sendable {
         throw lastError
     }
 
-    // MARK: - Account (pass 4)
+    // MARK: - Account (pass 5)
 
-    /// Guests have no library; sign-in is deferred to pass 4.
+    /// The signed-in account's library (Go `Library`): liked tracks from
+    /// `browse VLLM` (first page plus continuations, up to `libraryPageCap`
+    /// pages) and the three account grids `FEmusic_liked_playlists`,
+    /// `FEmusic_liked_albums` and `FEmusic_library_corpus_track_artists`
+    /// (each with continuations). Throws `.signInRequired` when signed out;
+    /// a failing grid aborts the snapshot (like Go) when its list is empty.
     func library() async throws -> LibrarySnapshot {
-        throw ProviderError.signInRequired
+        let likedRoot = try await client.post(
+            "browse",
+            body: ["browseId": "VLLM"],
+            client: .webRemix,
+            authenticated: true
+        )
+        var likedTracks = YouTubeParser.tracks(from: likedRoot)
+        var seenTrackIDs = Set(likedTracks.map { $0.id })
+        var token = YouTubeParser.continuation(from: likedRoot)
+        var seenTokens = Set<String>()
+        for _ in 0..<Self.libraryPageCap {
+            guard let current = token, !current.isEmpty, seenTokens.insert(current).inserted else { break }
+            let page: [String: Any]
+            do {
+                page = try await client.browseMore(current)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                break
+            }
+            let more = YouTubeParser.tracks(from: page)
+            if more.isEmpty { break }
+            for track in more where seenTrackIDs.insert(track.id).inserted {
+                likedTracks.append(track)
+            }
+            token = YouTubeParser.continuation(from: page)
+        }
+
+        let grids = try await libraryGrids()
+        return LibrarySnapshot(
+            likedTracks: likedTracks,
+            playlists: grids.playlists,
+            albums: grids.albums,
+            artists: grids.artists
+        )
     }
 
-    /// Rating requires a signed-in account.
+    /// Likes (`.liked` → `like/like`), dislikes (`.disliked` →
+    /// `like/dislike`) or clears (`.none` → `like/removelike`) a track's
+    /// rating. Body `{"target": {"videoId": "<videoId>"}}`; ids are raw
+    /// videoIds (Go `Rate`). Throws `.signInRequired` when signed out.
     func rate(trackID: String, rating: Rating) async throws {
-        throw ProviderError.signInRequired
+        let videoID = trackID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint: String
+        switch rating {
+        case .liked:
+            endpoint = "like/like"
+        case .disliked:
+            endpoint = "like/dislike"
+        case .none:
+            endpoint = "like/removelike"
+        }
+        _ = try await client.post(
+            endpoint,
+            body: ["target": ["videoId": videoID]],
+            client: .webRemix,
+            authenticated: true
+        )
+    }
+
+    /// Loads the three account card grids. Mirrors Go `Library`: a grid that
+    /// fails aborts the snapshot when its list is still empty; otherwise the
+    /// remaining grids are skipped and the partial snapshot is kept.
+    private func libraryGrids() async throws -> (playlists: [BrowseItem], albums: [BrowseItem], artists: [BrowseItem]) {
+        var playlists: [BrowseItem] = []
+        var albums: [BrowseItem] = []
+        var artists: [BrowseItem] = []
+        let targets = [
+            "FEmusic_liked_playlists",
+            "FEmusic_liked_albums",
+            "FEmusic_library_corpus_track_artists"
+        ]
+        for (index, gridID) in targets.enumerated() {
+            do {
+                let items = try await libraryGrid(gridID)
+                switch index {
+                case 0: playlists = items
+                case 1: albums = items
+                default: artists = items
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                switch index {
+                case 0: if playlists.isEmpty { throw error }
+                case 1: if albums.isEmpty { throw error }
+                default: if artists.isEmpty { throw error }
+                }
+                break
+            }
+        }
+        return (playlists, albums, artists)
+    }
+
+    /// One account grid: `browse {browseId}` plus continuation pages through
+    /// `browseMore` (at most `libraryPageCap`, stopping on an empty page, a
+    /// repeated token or a failed continuation).
+    private func libraryGrid(_ id: String) async throws -> [BrowseItem] {
+        let root = try await client.post(
+            "browse",
+            body: ["browseId": id],
+            client: .webRemix,
+            authenticated: true
+        )
+        var items = YouTubeParser.browseRows(in: root).filter { !$0.isVideo }.map { $0.item }
+        var token = YouTubeParser.continuation(from: root)
+        var seenTokens = Set<String>()
+        for _ in 0..<Self.libraryPageCap {
+            guard let current = token, !current.isEmpty, seenTokens.insert(current).inserted else { break }
+            let page: [String: Any]
+            do {
+                page = try await client.browseMore(current)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                break
+            }
+            let more = YouTubeParser.browseRows(in: page).filter { !$0.isVideo }.map { $0.item }
+            if more.isEmpty { break }
+            items.append(contentsOf: more)
+            token = YouTubeParser.continuation(from: page)
+        }
+        return items
     }
 
     // MARK: - Stream resolution helpers

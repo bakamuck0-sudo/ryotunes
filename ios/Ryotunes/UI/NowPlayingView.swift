@@ -2,14 +2,36 @@ import SwiftUI
 import Foundation
 
 /// Now Playing, presented full screen from the mini player: the large cover
-/// registered by plate ticks over the blurred cover backdrop, the title,
-/// artists and album, the seek bar, the transport, the stop-after-current
-/// chip and volume, and the queue below. Everything is read from
-/// `env.playback`; with nothing loaded it shows an honest empty state.
+/// registered by plate ticks over the blurred cover backdrop, the title with
+/// its like plaque, artists and album, the seek bar, the transport, the
+/// stop-after-current chip and volume, and the queue below. Everything is read
+/// from `env.playback`; with nothing loaded it shows an honest empty state.
+///
+/// The like plaque sits beside the title and appears only when the current
+/// track's provider keeps likes and the reader is signed in to it (SoundCloud,
+/// TIDAL or YouTube Music). Tapping it toggles the like at once and asks
+/// `provider.rate(trackID:rating:)`; a success raises the "Liked" or "Removed
+/// from liked" placard, a failure puts the heart back and explains why.
 struct NowPlayingView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
+
+    /// Likes toggled in this session, keyed by track id. A value here wins
+    /// over the track's own rating, which may be `.none` (providers do not
+    /// always send one) or stale in a queued entry; keeping the override lets
+    /// an unlike stick and lets a failed call restore exactly what was there.
+    @State private var likeOverrides: [String: Bool] = [:]
+
+    /// Tracks whose `rate` call is in flight: their heart is disabled and
+    /// wears a small working seal until the provider answers.
+    @State private var ratingTrackIDs: Set<String> = []
+
+    /// Now Playing is a full-screen cover above RootView and outside its
+    /// overlay centre, so its placards and dialogs are drawn here with the
+    /// same Lithic views instead of through RootView's environment.
+    @State private var overlays = LithicOverlayCenter()
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -31,8 +53,14 @@ struct NowPlayingView: View {
                             .lithicPlateTicks(color: theme.colors.edge)
                             .padding(.top, 6)
 
-                        NowPlayingInfo(track: track)
-                            .padding(.top, LithicMetrics.slabInset)
+                        NowPlayingInfo(
+                            track: track,
+                            canRate: canRate(track),
+                            isLiked: isLiked(track),
+                            isRating: ratingTrackIDs.contains(track.id),
+                            onToggleLike: { toggleLike(track) }
+                        )
+                        .padding(.top, LithicMetrics.slabInset)
 
                         NowPlayingSeek(track: track)
                             .padding(.top, LithicMetrics.sectionTitleGap)
@@ -55,6 +83,83 @@ struct NowPlayingView: View {
                 }
             } else {
                 emptyState
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let placard = overlays.placard {
+                LithicPlacardView(model: placard, onDismiss: { overlays.dismissPlacard() })
+                    .id(placard.id)
+                    .padding(.horizontal, LithicMetrics.contentInsetCompact)
+                    .padding(.bottom, LithicMetrics.placardBottom)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .overlay {
+            if let dialog = overlays.dialog {
+                LithicDialogView(model: dialog, onDismiss: { overlays.dismissDialog() })
+                    .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : LithicMotion.placardInAnimation, value: overlays.placard?.id)
+        .animation(reduceMotion ? nil : LithicMotion.dialogInAnimation, value: overlays.dialog?.id)
+    }
+
+    // MARK: - Like
+
+    /// A like plaque is shown only for the providers whose accounts keep
+    /// likes, and only while that account is signed in. Local files, radio
+    /// and signed-out providers show no heart at all.
+    private func canRate(_ track: Track) -> Bool {
+        switch track.source {
+        case .soundcloud: return env.soundCloudAuth.isSignedIn
+        case .tidal: return env.tidalAuth.isSignedIn
+        case .youtube: return env.youtubeAuth.isSignedIn
+        case .spotify, .local, .radio: return false
+        }
+    }
+
+    private func isLiked(_ track: Track) -> Bool {
+        if let override = likeOverrides[track.id] {
+            return override
+        }
+        return track.rating == .liked
+    }
+
+    @MainActor
+    private func toggleLike(_ track: Track) {
+        let trackID = track.id
+        guard !ratingTrackIDs.contains(trackID) else { return }
+        guard let provider = env.providers.provider(forTrack: track) else {
+            overlays.present(LithicDialogModel(
+                title: "Could not update the like",
+                message: "\(BrowseCopy.providerName(track.source)) is not available on this iPhone.",
+                actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+            ))
+            return
+        }
+
+        let nextLiked = !isLiked(track)
+        let previousOverride = likeOverrides[trackID]
+        likeOverrides[trackID] = nextLiked
+        ratingTrackIDs.insert(trackID)
+        LithicHaptics.select()
+
+        let overlayCenter = overlays
+        let title = track.title
+        let source = track.source
+        Task { @MainActor in
+            defer { _ = ratingTrackIDs.remove(trackID) }
+            do {
+                try await provider.rate(trackID: trackID, rating: nextLiked ? .liked : .none)
+                overlayCenter.showPlacard(nextLiked ? "Liked" : "Removed from liked")
+            } catch {
+                if error is CancellationError { return }
+                likeOverrides[trackID] = previousOverride
+                overlayCenter.present(LithicDialogModel(
+                    title: nextLiked ? "Could not like “\(title)”" : "Could not remove the like from “\(title)”",
+                    message: BrowseCopy.errorMessage(for: error, provider: source),
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
             }
         }
     }
@@ -126,23 +231,72 @@ private struct NowPlayingTopBar: View {
 
 // MARK: - Track info
 
+/// The title, artists and album, with the like plaque beside the title when
+/// the track's provider can take a like. The plaque keeps its 44 pt target
+/// and rests at the title's top edge so the words keep the rest of the width.
 private struct NowPlayingInfo: View {
     let track: Track
+    let canRate: Bool
+    let isLiked: Bool
+    let isRating: Bool
+    let onToggleLike: () -> Void
 
     @Environment(\.lithicTheme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            LithicText(track.title, role: .hero, color: theme.colors.fg, lineLimit: 2)
-                .accessibilityAddTraits(.isHeader)
-            LithicText(track.artistLine, role: .row, color: theme.colors.fg2, lineLimit: 1)
-                .padding(.top, 4)
-            if !track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                LithicText(track.album, role: .detail, color: theme.colors.fg3, lineLimit: 1)
-                    .padding(.top, 2)
+        HStack(alignment: .top, spacing: LithicMetrics.sectionTitleGap) {
+            VStack(alignment: .leading, spacing: 0) {
+                LithicText(track.title, role: .hero, color: theme.colors.fg, lineLimit: 2)
+                    .accessibilityAddTraits(.isHeader)
+                LithicText(track.artistLine, role: .row, color: theme.colors.fg2, lineLimit: 1)
+                    .padding(.top, 4)
+                if !track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    LithicText(track.album, role: .detail, color: theme.colors.fg3, lineLimit: 1)
+                        .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if canRate {
+                NowPlayingLikeButton(isLiked: isLiked, isBusy: isRating, onToggle: onToggleLike)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - Like plaque
+
+/// The like toggle: a quiet outline heart that becomes a solid `sel` plaque
+/// with a filled heart when the track is liked, the same on-state the shuffle
+/// and repeat buttons wear. While the provider call is in flight the heart is
+/// replaced by a small working seal (lapis on the quiet heart, `onSel` on the
+/// liked plane) and the button is disabled.
+private struct NowPlayingLikeButton: View {
+    let isLiked: Bool
+    let isBusy: Bool
+    let onToggle: () -> Void
+
+    @Environment(\.lithicTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: onToggle) {
+            if isBusy {
+                // On a liked track the plane is `sel`, so the seal takes
+                // `onSel` ink; on a quiet track it takes lapis.
+                WorkingSeal(size: 16, color: isLiked ? theme.colors.onSel : theme.colors.lapis)
+            } else {
+                Image(systemName: isLiked ? "heart.fill" : "heart")
+                    .contentTransition(.opacity)
+            }
+        }
+        .buttonStyle(LithicIconButtonStyle(tier: isLiked ? .on : .quiet, side: 44, glyphSize: 19))
+        .disabled(isBusy)
+        .animation(reduceMotion ? nil : LithicCurve.chisel.animation(duration: LithicMotion.navigate), value: isLiked)
+        .accessibilityLabel(Text(isLiked ? "Unlike" : "Like"))
+        .accessibilityAddTraits(isLiked ? AccessibilityTraits.isSelected : AccessibilityTraits())
+        .accessibilityHint(Text(isLiked ? "Removes this track from your likes" : "Adds this track to your likes"))
     }
 }
 

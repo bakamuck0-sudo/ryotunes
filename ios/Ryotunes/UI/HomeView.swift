@@ -17,11 +17,13 @@ private enum HomeFetchOutcome: Sendable {
     case cancelled
 }
 
-/// The Home cover (00 表紙): what is playing, the shelves SoundCloud and
-/// YouTube Music have for today, and what lives on this iPhone. Both providers
-/// are asked at once; each keeps its own loading, error and retry state so one
-/// failing never hides the other. Shelves push playlist and artist pages inside
-/// the place's own NavigationStack; song cards resolve their track and play.
+/// The Home cover (00 表紙): what is playing, the shelves SoundCloud,
+/// YouTube Music and TIDAL have for today, and what lives on this iPhone.
+/// Each provider is asked at once; each keeps its own loading, error and
+/// retry state so one failing never hides another. TIDAL's block appears
+/// only when signed in with shelves to show (signed out → no block, no
+/// error). Shelves push playlist and artist pages inside the place's own
+/// NavigationStack; song cards resolve their track and play.
 struct HomeView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(LithicOverlayCenter.self) private var overlays
@@ -31,10 +33,15 @@ struct HomeView: View {
     let onOpenNowPlaying: () -> Void
     let onOpenLibrary: () -> Void
 
+    /// Providers Home counts as sources and asks for shelves: the catalogue
+    /// providers plus TIDAL (signed-out TIDAL answers with no shelves).
+    private static let homeProviders: [ProviderID] = BrowseCopy.catalogProviders + [.tidal]
+
     @State private var path: [BrowseRoute] = []
     @State private var providerStates: [ProviderID: ProviderHomeState] = [
         .soundcloud: .loading,
-        .youtube: .loading
+        .youtube: .loading,
+        .tidal: .loading
     ]
     @State private var hasStartedLoad = false
     @State private var loadGeneration = 0
@@ -60,7 +67,7 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
                     title: "Ryotunes",
-                    lead: "Now playing, shelves from SoundCloud and YouTube Music, and what lives on this iPhone.",
+                    lead: "Now playing, shelves from SoundCloud, YouTube Music and TIDAL, and what lives on this iPhone.",
                     facts: [
                         SpecFact(label: "Songs", value: TimeFormat.count(env.library.tracks.count)),
                         SpecFact(label: "Queue", value: TimeFormat.count(env.playback.queue.count)),
@@ -83,7 +90,7 @@ struct HomeView: View {
                     EmptyState(
                         systemImage: "square.grid.2x2",
                         title: "Nothing to browse yet",
-                        message: "SoundCloud and YouTube Music have no shelves to show right now. Your library still plays on this iPhone."
+                        message: "SoundCloud, YouTube Music and TIDAL have no shelves to show right now. Your library still plays on this iPhone."
                     ) {
                         LithicPlaqueButton(
                             title: "Open library",
@@ -123,12 +130,12 @@ struct HomeView: View {
     // MARK: Sections
 
     private var sourceCount: Int {
-        1 + BrowseCopy.catalogProviders.filter { env.providers.provider(for: $0) != nil }.count
+        1 + Self.homeProviders.filter { env.providers.provider(for: $0) != nil }.count
     }
 
     private var sourceSummary: String {
         var names = ["Local files"]
-        for id in BrowseCopy.catalogProviders where env.providers.provider(for: id) != nil {
+        for id in Self.homeProviders where env.providers.provider(for: id) != nil {
             names.append(BrowseCopy.providerName(id))
         }
         return names.joined(separator: ", ")
@@ -163,9 +170,24 @@ struct HomeView: View {
 
     private var providerBlocks: some View {
         VStack(alignment: .leading, spacing: LithicSpace.s4) {
-            ForEach(BrowseCopy.catalogProviders, id: \.self) { provider in
+            ForEach(visibleProviders, id: \.self) { provider in
                 providerBlock(for: provider)
             }
+        }
+    }
+
+    /// Providers whose block is rendered. TIDAL is shown only when signed in
+    /// and it has shelves to show (signed out or empty → skipped quietly, no
+    /// block and no empty/error slab); the other providers keep their own
+    /// loading, empty and error states.
+    private var visibleProviders: [ProviderID] {
+        Self.homeProviders.filter { provider in
+            guard provider == .tidal else { return true }
+            guard env.tidalAuth.isSignedIn else { return false }
+            if case .loaded(let shelves) = state(for: provider), shelves.isEmpty {
+                return false
+            }
+            return true
         }
     }
 
@@ -236,7 +258,7 @@ struct HomeView: View {
     /// then every shelf of the providers before it.
     private func shelfStartIndex(for provider: ProviderID) -> Int {
         var index = 2
-        for id in BrowseCopy.catalogProviders {
+        for id in visibleProviders {
             if id == provider { break }
             if case .loaded(let shelves) = state(for: id) {
                 index += shelves.count
@@ -246,7 +268,7 @@ struct HomeView: View {
     }
 
     private var totalShelfCount: Int {
-        BrowseCopy.catalogProviders.reduce(0) { partial, id in
+        visibleProviders.reduce(0) { partial, id in
             if case .loaded(let shelves) = state(for: id) {
                 return partial + shelves.count
             }
@@ -260,14 +282,14 @@ struct HomeView: View {
     }
 
     private var hasAnyShelves: Bool {
-        BrowseCopy.catalogProviders.contains { id in
+        visibleProviders.contains { id in
             if case .loaded(let shelves) = state(for: id), !shelves.isEmpty { return true }
             return false
         }
     }
 
     private var isLoadingAnyProvider: Bool {
-        BrowseCopy.catalogProviders.contains { state(for: $0) == .loading }
+        visibleProviders.contains { state(for: $0) == .loading }
     }
 
     private var showsNothingToBrowse: Bool {
@@ -352,8 +374,9 @@ struct HomeView: View {
         let gen = loadGeneration
         let registry = env.providers
         if markLoading {
-            providerStates[.soundcloud] = .loading
-            providerStates[.youtube] = .loading
+            for provider in Self.homeProviders {
+                providerStates[provider] = .loading
+            }
         }
         loadTask?.cancel()
         loadTask = Task { @MainActor in
@@ -375,10 +398,12 @@ struct HomeView: View {
     private func runLoad(registry: ProviderRegistry, generation gen: Int) async {
         async let soundCloud = HomeView.fetchHome(providerID: .soundcloud, registry: registry)
         async let youtube = HomeView.fetchHome(providerID: .youtube, registry: registry)
-        let (soundCloudOutcome, youtubeOutcome) = await (soundCloud, youtube)
+        async let tidal = HomeView.fetchHome(providerID: .tidal, registry: registry)
+        let (soundCloudOutcome, youtubeOutcome, tidalOutcome) = await (soundCloud, youtube, tidal)
         guard !Task.isCancelled, gen == loadGeneration else { return }
         apply(soundCloudOutcome, to: .soundcloud)
         apply(youtubeOutcome, to: .youtube)
+        apply(tidalOutcome, to: .tidal)
     }
 
     @MainActor

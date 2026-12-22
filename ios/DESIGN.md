@@ -28,6 +28,15 @@ role (`Design/LithicTypography.swift`), `BrowseCopy.libraryProviders`
 (`Design/LithicBrowse.swift`) and `BrowseDestinationView`
 (`UI/BrowseRoute.swift`); sections 1, 2, 4 and 6 record them.
 
+Pass 5 replaces the Radio placeholder with the real directory page over the
+Radio Browser provider and adds a like toggle beside the Now Playing title for
+signed-in SoundCloud, TIDAL and YouTube Music accounts. Nothing new was added
+to `Design/`: Radio reuses the page head, search field, slabs, section heads,
+empty states, browse copy and overlays, with a private `StationRow` in
+`RadioView.swift`; Now Playing's like plaque is a private `NowPlayingLikeButton`
+in `NowPlayingView.swift`. Sections 4 and 6 record the screens, their states
+and the risks.
+
 ## 1. What was ported and from where
 
 ### Tokens (`Design/LithicTokens.swift`)
@@ -480,14 +489,17 @@ Library, Settings, Search and Radio.
       a 44 pt target.
 - **Now Playing** (`NowPlayingView.swift`), full-screen cover: cover backdrop,
   351 pt artwork (capped at 440 in landscape) with plate registration ticks,
-  title in `hero`, artists, album, `SeekBar` (elapsed + remaining), transport
+  title in `hero` with the like plaque beside it when the track's provider is
+  signed in (see "Now Playing like toggle (pass 5)" below), artists, album,
+  `SeekBar` (elapsed + remaining), transport
   (shuffle, previous, gold play/pause 64, next, repeat cycling off → all →
   one), hairline, stop-after-current chip, volume slider bound with
   `@Bindable`, then "Up next" with every queue row numbered, the current row
   highlighted and animated bars, tap calls `playQueueEntry(at:)`, long press
   on a later row removes it via `removeFromQueue(at:)`. Close chevron in the
   top bar; empty state ("Nothing playing" / "Choose a track to see it here.")
-  when `env.playback.current == nil`.
+  when `env.playback.current == nil`. Its placards and dialogs are drawn inside
+  the cover (see the pass 5 subsection).
 - **PlaylistDetailView** (`PlaylistDetailView.swift`, new in pass 3): a
   playlist or album page pushed inside Home's stack. Inputs: `providerID`,
   `playlistID`, `fallbackTitle`, `fallbackThumbnail` and `isAlbum` (default
@@ -633,10 +645,14 @@ Library, Settings, Search and Radio.
   the results as a queue and page in more at the end. States, copy and
   behaviour are under "Search over SoundCloud (pass 2)" and "Search source
   switch (pass 3)" below.
-- **Radio** (`RadioView.swift`): honest placeholder: page head ("Radio",
-  "Stations, when they arrive."), empty state ("No stations yet" /
-  "Stations are not available yet. Until then, the shelves on Home and the
-  music you imported play as usual."), quiet "Open library" plaque.
+- **Radio** (`RadioView.swift`, real in pass 5): page head ("Radio", "Live
+  stations from the Radio Browser directory.", facts `Stations NN` and
+  `Source Radio Browser`), an enabled `LithicSearchField` ("Search stations"),
+  a top-stations slab of station rows from `provider(.radio).home()`, and a
+  search over the directory once the field holds two characters. Tapping a
+  station resolves it to a track (top list) or uses the search result's track,
+  then plays it. States, rows, copy and actions are under "Radio (pass 5)"
+  below.
 
 ### Search over SoundCloud (pass 2)
 
@@ -742,6 +758,148 @@ the active provider).
   Check your connection and try again.". The paging footer, debounce, cancel
   and re-search behaviour are unchanged from pass 2.
 
+### Radio (pass 5)
+
+Pass 5 makes the Radio place real over `RadioProvider` (radio-browser.info).
+The page keeps `RadioView(onOpenLibrary:)` and lives directly in RootView's
+content column, so it keeps relying on RootView's registration sheet (no
+`NavigationStack`, no `lithicPaperBackground`).
+
+- **Page head.** "Radio", lead "Live stations from the Radio Browser
+  directory.", facts `Stations NN` and `Source Radio Browser` (dropped when no
+  radio provider is registered, like Search drops `Source`). `Stations` counts
+  the station rows on the page: the top list while the field is quiet, the
+  results once a search has landed. The page blocks keep the Reveal order
+  (head 0, field 1).
+- **Field.** `LithicSearchField` bound to `@State query`, prompt and VoiceOver
+  label "Search stations", `.submitLabel(.search)`, clear button; disabled
+  when no radio provider is registered. The scroll uses
+  `.scrollDismissesKeyboard(.immediately)`.
+- **Search threshold and debounce.** The trimmed query is the measure. Fewer
+  than two characters shows the top stations; one character shows the hint
+  "Type one more character to search stations." in the reserved line under the
+  field. At two or more characters the search runs: every change cancels the
+  previous task, bumps a generation counter and starts a
+  `Task { @MainActor in ... }` that sleeps 300 ms (skipped on the keyboard's
+  Search key and on "Try again"), then calls
+  `provider.search(trimmed, kind: .tracks, offset: 0, limit: 20)`. An answer is
+  applied only when the task was not cancelled, its generation is current and
+  the trimmed field still matches the query that was sent. Clearing the field
+  cancels pending work and returns to the top stations. There is no pagination
+  (radio-browser has no continuation token; `searchMore` is unsupported).
+- **States (top list).** Loading: `LithicLoadSlab` "Loading stations" /
+  "Asking Radio Browser for the most voted stations." Failure:
+  `LithicErrorSlab` "Could not load stations" with
+  `BrowseCopy.errorMessage(for:provider:.radio)` and a "Try again" plaque.
+  Unavailable provider: `EmptyState` "Radio directory is not available" /
+  "This iPhone has no radio source to ask. Your library still plays on this
+  iPhone." with a quiet "Open library" plaque. Loaded with nothing:
+  `EmptyState` "No stations right now" / "Radio Browser has no stations to
+  show right now. Pull down to ask again, or open your library." with the same
+  plaque.
+- **States (search).** Nothing to keep on screen yet: `LithicLoadSlab`
+  "Searching stations…" / "Looking for “query” in the Radio Browser
+  directory." Earlier results stay put while the next query is debounced or in
+  flight and a small lapis seal with "Searching stations…" appears in the
+  reserved 18 pt line under the field. Empty results: `EmptyState` "No
+  stations found for “query”" / "Nothing in the Radio Browser directory
+  matches. Try another name or a shorter search." Failure: `LithicErrorSlab`
+  "Could not search stations" with the provider message and a "Try again"
+  plaque that repeats the query at once.
+- **Station rows.** Both the top list and the search results are slabs of
+  private `StationRow`s (the same shape as `LithicTrackRow`): ordinal in mono
+  (or animated now-playing bars on the current station), a 44 pt favicon in an
+  `ArtworkView` cut 6 (the Lithic empty cover stands in when a station has no
+  favicon), the station name in `row` over its facts in `detail`, and a small
+  `sel` "Live" chip at the far edge (a 5 pt `sel` cut square, "Live" in
+  `monoSm` capitals, on the `container` wash with a faint `sel` hairline).
+  Top-list subtitles come from the provider ("Canada · indie · AAC 192 kbps");
+  search results read "Live Radio" from the track's artist line. The current
+  station wears the selection wash and animated bars; the row that is
+  resolving shows a `sel` working seal in place of the Live chip. Rows are 60 pt
+  minimum with the full width tappable.
+- **Top stations.** `home()` returns one shelf ("Top stations", 36 stations);
+  each non-empty shelf becomes a numbered section (`LithicSectionHead` with
+  `LithicOrdinal.mark(n, of: total)`, "01 / 01" for the single shelf) over a
+  `LithicSlab(inset: 0)` of rows. Search results are one section, "Stations",
+  marked `01 / 01`.
+- **Playing.** A search result already is a `Track`: tapping it calls
+  `env.playback.play(tracks: [track], startingAt: 0)` at once. A top-list row
+  is a `BrowseItem`: tapping it sets `pendingStationID`, shows the seal on
+  that row, calls `provider.track(id:)` in a `Task { @MainActor in ... }`, then
+  plays the resolved track; other rows wait while one resolves. A failure
+  raises a Lithic dialog "Could not play “Title”" with
+  `BrowseCopy.errorMessage(for:provider:.radio)`.
+- **Context menu.** Play, Play next and Add to queue on every station row.
+  Search results queue at once (`playNext` / `addToQueue`) with a placard
+  "Playing next “Title”" or "Added “Title” to the queue". Top-list rows resolve
+  their track first (seal on the row, one at a time), then queue with the same
+  placards; a failure raises "Could not queue “Title”" with the provider
+  message.
+- **Loading and refresh.** `.task` calls `startLoadIfNeeded()` once
+  (`hasStartedLoad`), awaiting `nonisolated static fetchHome` and applying the
+  outcome only when the generation is current. `.refreshable` awaits
+  `refresh()`: it re-asks `home()` without flashing the loading slab, then
+  repeats the active search (if the trimmed query is two characters or more)
+  and awaits that too, so the spinner covers both. Retry from the error slab
+  bumps the same generation.
+- **Motion and accessibility.** State swaps and the searching line animate on
+  the quick curve unless `accessibilityReduceMotion` is on; the seal and bars
+  hold still under reduced motion. Rows carry "Name, Station, facts", the value
+  "Now playing" / "Paused" / "Loading station" and the hint "Plays this station
+  now"; the Live chip is decorative and read through the row label; controls
+  keep 44 pt targets and text uses the Lithic roles with their Dynamic Type
+  caps.
+
+### Now Playing like toggle (pass 5)
+
+The like plaque sits beside the title block (top trailing of `NowPlayingInfo`),
+not in the top bar: the top bar keeps its close chevron, masthead line and
+`P 07/07`, and the heart stays next to the track it rates. When the heart is
+absent the title block is unchanged.
+
+- **When it shows.** Only when the current track's provider keeps likes and
+  that account is signed in: `.soundcloud` with `env.soundCloudAuth.isSignedIn`,
+  `.tidal` with `env.tidalAuth.isSignedIn`, `.youtube` with
+  `env.youtubeAuth.isSignedIn`. Local files, radio, Spotify and signed-out
+  providers show no heart at all.
+- **Look.** `LithicIconButtonStyle` at 44 pt with a 19 pt glyph: unliked is
+  the quiet outline `heart` in `fg2`; liked is the solid `sel` plaque with an
+  `onSel` `heart.fill` (the same on-state shuffle and repeat wear). The
+  glyph crossfades on chisel over 200 ms unless motion is reduced. VoiceOver
+  reads "Like" or "Unlike", with `.isSelected` when liked and the hint "Adds
+  this track to your likes" / "Removes this track from your likes".
+- **State.** `@State likeOverrides: [String: Bool]` keyed by track id; a
+  value there wins over `track.rating == .liked`. This replaces seeding a
+  liked-id set from the rating: providers often send `.none`, and a queued
+  `Track` keeps a stale rating after an unlike, so an OR with
+  `track.rating == .liked` could never be turned off. With the override, the
+  first look at a track is `track.rating == .liked`, an unlike sticks when the
+  track comes round again, and a failure restores the exact previous value
+  (removing the override when there was none).
+- **Tapping.** The tap toggles the override at once (selection haptic), adds
+  the track id to `ratingTrackIDs` (the button is disabled and its heart is
+  replaced by a 16 pt `WorkingSeal`, lapis on the quiet heart and `onSel` on the
+  liked `sel` plane, dimmed to the disabled alpha), and
+  runs `Task { @MainActor in try await provider.rate(trackID: track.id,
+  rating: nextLiked ? .liked : .none) }` against
+  `env.providers.provider(forTrack:)`. Success shows the placard "Liked" or
+  "Removed from liked". Failure puts the previous override back and raises a
+  Lithic dialog: "Could not like “Title”" or "Could not remove the like from
+  “Title”" with `BrowseCopy.errorMessage(for:provider:)` (so a rejected session
+  reads "Sign in to your account to do that." and the auth controller's
+  rejection callback hides the heart on the next render). `CancellationError`
+  is silent. A missing provider raises "Could not update the like".
+- **Notices inside the cover.** RootView presents Now Playing as a
+  full-screen cover above the shell and does not inject its overlay centre
+  into it, so `NowPlayingView` owns a local `@State overlays =
+  LithicOverlayCenter()` and draws `LithicPlacardView` (bottom, 8 pt above the
+  safe area, 13 pt side inset) and `LithicDialogView` (centred, scrim over the
+  whole cover) with RootView's paddings, transitions and animations. The
+  shared `LithicOverlayCenter` class and overlay views are unchanged.
+- **Untouched.** The cover backdrop, artwork, seek bar, transport, chip,
+  volume, queue, empty state and close chevron behave exactly as before.
+
 ### Copy
 
 All strings are English, sentence case, second person, no em dashes, no
@@ -777,11 +935,11 @@ ios/Ryotunes/UI/
   PlaylistDetailView.swift  PlaylistDetailView (playlist and album pages)
   ArtistDetailView.swift    ArtistDetailView (top songs, album and playlist shelves)
   LibraryView.swift         LibraryView (local music, SoundCloud and TIDAL library sections, NavigationStack), import/delete flows
-  NowPlayingView.swift      NowPlayingView and its private sections
+  NowPlayingView.swift      NowPlayingView and its private sections (like plaque, pass 5)
   MiniPlayerBar.swift       MiniPlayerBar
   SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsSoundCloudSection, SettingsTidalSection, TidalDeviceCodePanel
   SearchView.swift          SearchView (source chips), SearchSpecStrip
-  RadioView.swift           RadioView
+  RadioView.swift           RadioView (top stations, station search, StationRow; pass 5)
 ios/DESIGN.md               this file
 ```
 
@@ -1018,3 +1176,96 @@ third-party packages. Points to watch on the first macOS build:
   "Open TIDAL" and "Cancel") are expected in iOS 17; a missing name renders
   an empty glyph rather than failing the build. `person.crop.circle` and
   `rectangle.portrait.and.arrow.right` are the ones SoundCloud already uses.
+
+### Pass 5 risks (written without a compiler)
+
+- **Parallel-lane APIs.** The pass 5 UI was written against the contract in
+  `ios/ARCHITECTURE.md` and then checked against the landed radio and
+  YouTube-auth files (`Core/Providers/Radio/RadioProvider.swift`,
+  `RadioModels.swift`, `YouTubeAuth.swift`, `App/AppEnvironment.swift`):
+  `env.youtubeAuth.isSignedIn`, `env.providers.provider(for: .radio)`,
+  `home()` (one "Top stations" shelf, empty array when there is nothing),
+  `search(_:kind:.tracks,offset:limit:)` (tracks with `next == nil`),
+  `track(id:)` (cache, then `/json/stations/byuuid/<uuid>`), `rate` throwing
+  `.unsupported` for radio, `BrowseCopy.errorMessage(for:provider:)` and
+  `ProviderError.userMessage` all match. Any rename in `Core/Providers/**` or
+  `AppEnvironment` must be mirrored in `RadioView` and `NowPlayingView`.
+- **Now Playing's own overlay centre.** RootView presents Now Playing in a
+  `.fullScreenCover` that receives only `env` and the theme; its
+  `LithicOverlayCenter` is not injected there and its dialog/placard are drawn
+  in the shell underneath the cover. `NowPlayingView` therefore owns a local
+  `@State overlays = LithicOverlayCenter()` and draws `LithicPlacardView` and
+  `LithicDialogView` itself with the same transitions. Confirm in the simulator
+  that (1) the placard sits above the home indicator and does not cover the
+  queue row the reader is about to tap for long, (2) the dialog scrim covers
+  the top bar and artwork, and (3) dismissing the cover clears both (they are
+  local state, so they do not leak into RootView). If RootView later starts
+  injecting its centre into the cover, this local one can be removed in favour
+  of `@Environment(LithicOverlayCenter.self)` plus an overlay inside the cover.
+- **Like state.** `likeOverrides` is keyed by track id and wins over
+  `track.rating == .liked`; it is not seeded into a liked-id set on track
+  change, because a queued `Track` keeps its old `rating` after an unlike and
+  an OR with `track.rating == .liked` would make the heart impossible to turn
+  off. Check in the simulator: (1) liking a track whose rating is `.none`
+  fills the heart, shows "Liked", and the unlike path shows "Removed from
+  liked"; (2) a track whose rating arrives `.liked` starts filled and can be
+  unliked; (3) skipping tracks while a rate call is in flight leaves the other
+  track's heart usable (`ratingTrackIDs` is per track); (4) a failed call
+  restores the previous look exactly and raises the dialog. The rate calls run
+  against `env.providers.provider(forTrack:)`; a 401/403 makes the provider
+  call `onAuthRejected`, which clears the auth controller, so the heart
+  disappears on the next render. YouTube's `.disliked` is not used here.
+- **Like plaque placement.** The heart is the trailing item of the title
+  `HStack` at 44 pt, aligned to the title's top edge; the title keeps
+  `lineLimit(2)`. Check on device that the heart's optical centre sits well
+  beside the first title line (it is 5 pt lower than the line's centre at the
+  default size) and that long titles at accessibility sizes still read well
+  beside it. The top bar was left as it was so its masthead line does not have
+  to shrink.
+- **Radio search lifecycle.** `beginSearch` mirrors SearchView's debounce and
+  generation checks; `refresh()` runs the search inline (awaiting
+  `fetchSearch`) instead of through `searchTask`, and bumps the same
+  generation, so a refresh and an in-flight debounce cannot both apply. Check
+  in the simulator that (1) typing a second character swaps the top list for
+  the searching slab at once, (2) a third character keeps the old results
+  under "Searching stations…" until the new page lands, (3) deleting back to
+  one character restores the top list without a flash, and (4) pulling to
+  refresh while results are showing updates both the count and the rows.
+  `fetchSearch` and `deduped` are `nonisolated static` helpers so they can run
+  off the main actor like Home's and Library's fetch helpers.
+- **Radio rows and Dynamic Type.** `StationRow` allows two lines for the name
+  and one for the facts, beside a trailing "Live" chip; the chip is a `sel`
+  label on the `container` wash, the same `sel` ink the masthead and lit facts
+  use. At accessibility sizes the chip widens (monoSm is capped at xLarge) and
+  the name column narrows; check that long station names still wrap to two
+  lines without pushing the chip off the row, and that the working seal in the
+  chip's place does not make the row jump. The favicon is drawn with
+  `ArtworkView` (`scaledToFill`), so a non-square favicon is centre-cropped;
+  stations without one show the Lithic empty cover with its note glyph.
+- **Radio actions.** Top-list rows resolve with `provider.track(id:)` one at a
+  time (`pendingStationID`, seal in place of the Live chip) and ignore other
+  taps meanwhile; search results play and queue immediately because the
+  provider already returned `Track`s. `track(id:)` is answered from the
+  provider's station cache for stations that just came from `home()` or
+  `search()`, and falls back to `/json/stations/byuuid/<uuid>` when the cache
+  has evicted them, so a tap can take a network round trip. Confirm the dialog
+  "Could not play “Title”" / "Could not queue “Title”" and the placards
+  "Playing next “Title”" / "Added “Title” to the queue" read well with long
+  station names, and that queuing into an empty queue (the controller makes
+  the station current, paused) still makes sense with the placard.
+- **Current-station highlight.** Rows match `env.playback.current?.id` against
+  the `RYOTUNES_RADIO:<uuid>` id, which is the same id for a `BrowseItem` and
+  its `Track`, so a station stays highlighted when it is reached from the
+  search list or the top list. A station that plays through `playNext` or
+  `addToQueue` becomes current only when it is actually played, as in the rest
+  of the app.
+- **Radio placeholder copy is gone.** CI launches the app on Home and Search
+  (`-uiPlace search`), not Radio; the old "No stations yet" strings no longer
+  exist in `RadioView.swift`. Home's `.station` card dialog ("Stations are not
+  ready yet") was left untouched because Home only asks SoundCloud and YouTube
+  Music for shelves; no provider returns station items there.
+- **SF Symbols added in pass 5.** `heart` and `heart.fill` (iOS 13+) are the
+  only new names; `dot.radiowaves.left.and.right`, `magnifyingglass`,
+  `music.note.list`, `exclamationmark.triangle` and the context-menu symbols
+  are already used elsewhere. A missing name renders an empty glyph rather
+  than failing the build.

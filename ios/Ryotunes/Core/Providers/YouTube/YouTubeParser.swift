@@ -545,6 +545,35 @@ enum YouTubeParser {
         SearchPage(tracks: tracks(from: root), next: continuation(from: root))
     }
 
+    // MARK: - Account menu
+
+    /// `activeAccountHeaderRenderer` of an `account/account_menu` response
+    /// (mirrors Go `fetchAccountMenu`): account name, handle, email and the
+    /// `UC…` channel browse id. Tolerant: missing or empty fields become nil
+    /// and a non-`UC` browse id is dropped.
+    static func accountMenu(from root: Any?) -> YouTubeAccountMenu {
+        var header: [String: Any]?
+        YTWalk.ordered(root) { map in
+            if header == nil, let found = map["activeAccountHeaderRenderer"] as? [String: Any] {
+                header = found
+            }
+        }
+        guard let header else { return YouTubeAccountMenu() }
+        let browseID = findString(header, keys: ["browseId"])
+        let channelID = browseID?.hasPrefix("UC") == true ? browseID : nil
+        return YouTubeAccountMenu(
+            accountName: nonEmptyText(header["accountName"]),
+            email: nonEmptyText(header["email"]),
+            channelHandle: nonEmptyText(header["channelHandle"]),
+            channelID: channelID
+        )
+    }
+
+    private static func nonEmptyText(_ value: Any?) -> String? {
+        let text = deepText(value).trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
     // MARK: - Playlist / album page
 
     static func playlistRows(in root: [String: Any]) -> [YTTrackRow] {

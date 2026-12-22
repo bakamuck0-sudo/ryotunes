@@ -318,7 +318,7 @@ struct LibraryView: View {
         } else {
             LithicSlab(inset: 0) {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(tracks.enumerated()), id: \.element.id) { pair in
+                    ForEach(Array(tracks.enumerated()), id: \.offset) { pair in
                         LithicTrackRow(
                             track: pair.element,
                             index: pair.offset,

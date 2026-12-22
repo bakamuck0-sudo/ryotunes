@@ -143,17 +143,37 @@ actor TidalClient {
         _ = try await perform(method: "DELETE", path: path, query: [:], form: nil)
     }
 
-    /// `GET /tracks/{id}/playbackinfopostpaywall` with the pass-4 query
-    /// (`audioquality=LOSSLESS&playbackmode=STREAM&assetpresentation=FULL&
-    /// immersiveaudio=false`; `countryCode` is added by the request loop).
-    func playbackInfo(trackID: UInt64, quality: String = "LOSSLESS") async throws -> TidalPlaybackInfo {
+    /// `GET /tracks/{id}/playbackinfopostpaywall` with the pass-4 query:
+    /// `audioquality` is `HI_RES_LOSSLESS` when the signed-in auth carries
+    /// the `hires` entitlement and `LOSSLESS` otherwise (Go `qualityFor` with
+    /// the entitlement ceiling); the rest is
+    /// `playbackmode=STREAM&assetpresentation=FULL&immersiveaudio=false`
+    /// (`countryCode` is added by the request loop).
+    ///
+    /// A 401 that is not a token sub-status (e.g. 4005 "Asset is not ready
+    /// for playback") maps to `.unavailable` so the queue skips the track
+    /// instead of pausing on an error; token sub-status 401s still refresh
+    /// and retry inside `perform`.
+    func playbackInfo(trackID: UInt64) async throws -> TidalPlaybackInfo {
+        let auth = try await validAuth()
         let query = [
-            "audioquality": quality,
+            "audioquality": Self.playbackQuality(forEntitlement: auth.entitlement),
             "playbackmode": "STREAM",
             "assetpresentation": "FULL",
             "immersiveaudio": "false"
         ]
-        return try await get("/tracks/\(trackID)/playbackinfopostpaywall", query: query)
+        do {
+            return try await get("/tracks/\(trackID)/playbackinfopostpaywall", query: query)
+        } catch let error as ProviderError where error == .http(401) {
+            throw ProviderError.unavailable
+        }
+    }
+
+    /// `audioquality` requested for an entitlement (Go `ceilingForEntitlement`
+    /// + `qualityFor` with an automatic request): `hires` asks for
+    /// `HI_RES_LOSSLESS`, every other entitlement for `LOSSLESS`.
+    static func playbackQuality(forEntitlement entitlement: String) -> String {
+        entitlement.caseInsensitiveCompare("hires") == .orderedSame ? "HI_RES_LOSSLESS" : "LOSSLESS"
     }
 
     /// Whether a reusable auth is available (used by `home()` to decide
@@ -166,22 +186,35 @@ actor TidalClient {
     // MARK: - Library and rating
 
     /// The signed-in user's favorites and playlists, all pages (`limit=100`):
-    /// `/users/{uid}/favorites/tracks`, `/favorites/albums`,
-    /// `/favorites/artists` (each `{created, item}` envelopes) and
-    /// `/users/{uid}/playlists` (plain items).
+    /// `/users/{uid}/favorites/tracks` (required — its failure fails the
+    /// snapshot), then `/favorites/albums`, `/favorites/artists` (each
+    /// `{created, item}` envelopes) and `/users/{uid}/playlists` (plain
+    /// items), each best-effort: a failing optional section degrades to an
+    /// empty list so it never discards the likes that did load. In particular
+    /// `/favorites/artists` is not called by Go and must not fail the page.
     func library() async throws -> LibrarySnapshot {
         let auth = try await validAuth()
         let uid = auth.userID
         let trackFavorites: [TidalFavorite<TidalTrack>] = try await collectPages("/users/\(uid)/favorites/tracks")
-        let albumFavorites: [TidalFavorite<TidalAlbum>] = try await collectPages("/users/\(uid)/favorites/albums")
-        let artistFavorites: [TidalFavorite<TidalArtist>] = try await collectPages("/users/\(uid)/favorites/artists")
-        let playlists: [TidalPlaylist] = try await collectPages("/users/\(uid)/playlists")
+        let albumFavorites: [TidalFavorite<TidalAlbum>] = await bestEffortPages("/users/\(uid)/favorites/albums")
+        let artistFavorites: [TidalFavorite<TidalArtist>] = await bestEffortPages("/users/\(uid)/favorites/artists")
+        let playlists: [TidalPlaylist] = await bestEffortPages("/users/\(uid)/playlists")
         return LibrarySnapshot(
             likedTracks: trackFavorites.map { $0.item.toTrack() },
             playlists: playlists.map { $0.toBrowseItem() },
             albums: albumFavorites.map { $0.item.toBrowseItem() },
             artists: artistFavorites.map { $0.item.toBrowseItem() }
         )
+    }
+
+    /// Collects every page of an optional library section; any failure
+    /// (HTTP, transport, decode) degrades to an empty list.
+    private func bestEffortPages<Item: Decodable & Sendable>(_ path: String) async -> [Item] {
+        do {
+            return try await collectPages(path)
+        } catch {
+            return []
+        }
     }
 
     /// `.liked` POSTs `trackIds=<id>` to `/users/{uid}/favorites/tracks`,

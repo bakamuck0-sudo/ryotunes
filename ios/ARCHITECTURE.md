@@ -683,3 +683,186 @@ mapping.
   App/AppEnvironment.swift
 - design (@designer): UI/**, Design/**, ios/DESIGN.md
 - PERSISTENCE.md `tidal_auth` key + GRDB migration notes: orchestrator.
+
+## Pass 5 contract — YouTube sign-in + Radio + like affordance
+
+Scope: YouTube Music account sign-in (WKWebView cookies + SAPISIDHASH → library,
+rate, personal home), Radio provider (radio-browser directory, live stream
+resolve) + real RadioView, and a like toggle in Now Playing for signed-in
+providers. Go references: `internal/provider/youtube/{auth.go,transport.go,browse.go,write.go}`,
+`internal/provider/radio/radio.go`.
+
+### YouTube auth (ios/Ryotunes/Core/Providers/YouTube/YouTubeAuth.swift)
+
+```swift
+struct YouTubeAuth: Codable, Equatable, Sendable {
+    struct Cookie: Codable, Equatable, Sendable {
+        let name: String
+        let value: String
+        let domain: String
+        let path: String
+        let expiresAt: Date?
+        let secure: Bool
+    }
+    let cookies: [Cookie]        // youtube.com / google.com cookies from the WKWebView session
+    let accountName: String?     // activeAccountHeaderRenderer.accountName / channelHandle
+    let email: String?
+    let channelID: String?       // browseId (UC…)
+    let updatedAt: Date
+    var sapisid: String? { ... } // SAPISID or __Secure-3PAPISID cookie value
+    func cookieHeader() -> String // non-expired cookies for youtube.com/.music.youtube.com, sorted, most-specific host wins
+}
+```
+Stored as JSON in settings key `youtube_auth`. `YouTubeAuthController`
+(`@MainActor @Observable`, same pattern as SoundCloudAuthController):
+- `private(set) var auth: YouTubeAuth?`, `isSignedIn`, `displayName` (`accountName ?? email`)
+- `init(settings: SettingsStore, session: URLSession = .shared)`
+- `func currentAuth() -> YouTubeAuth?` (nil if expired? cookies carry own expiry; return stored auth)
+- `func signIn() async throws` — presents a `UIViewController` hosting a `WKWebView`
+  (default data store) loading `https://music.youtube.com/` (if not signed in the page
+  offers Sign in → accounts.google.com; alternatively load
+  `https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F`);
+  poll `WKWebsiteDataStore.default().httpCookieStore.getAllCookies()` every ~1 s and on
+  navigation finish until cookies include `SAPISID` or `__Secure-3PAPISID` (domain
+  contains `youtube.com` or `google.com`); also look for `SID`/`HSID`/`SSID`/`APISID`
+  cookies; once found, snapshot all youtube.com/google.com cookies, call
+  `account/account_menu` (via `YouTubeClient`/URLSession with SAPISIDHASH headers) to
+  get `accountName`/`email`/`channelHandle`/`browseId`; adopt + persist; dismiss.
+  User cancel / dismiss → `CancellationError`; 5 min timeout → `ProviderError.offline`;
+  missing presenter → `.unavailable`. Clear stale youtube/google cookies before
+  presenting (same fix as SoundCloud sign-in). Visible Cancel control.
+- `func signOut()` — clears settings key + state and deletes youtube.com/google.com cookies
+  from the WKWebsiteDataStore (async, chained task like SoundCloud).
+- `func handleRejected()` — clears settings key + state (401/403 on an authenticated call).
+- `func persist(_ auth: YouTubeAuth)` / `func adopt(_ auth: YouTubeAuth)` (test seam).
+- Pure testable helpers: `static func cookieHeader(from cookies: [Cookie], now: Date) -> String`,
+  `static func sapisidHash(sapisid: String, origin: String, now: Date) -> String`
+  (epoch + "_" + hex(sha1("<epoch> <SAPISID> https://music.youtube.com")) — use CryptoKit),
+  `static func auth(from cookies: [HTTPCookie], account: ...)`.
+
+`YouTubeClient` changes:
+- `init(settings:session:apiBase:retryDelays:visitorCooldown:now:auth:onAuthRejected:)` with
+  `auth: (@Sendable () async -> YouTubeAuth?)? = nil`, `onAuthRejected: (@Sendable () async -> Void)? = nil`.
+- Authenticated requests (when auth present with sapisid): add `Cookie: <cookieHeader>`,
+  `Authorization: SAPISIDHASH <epoch>_<sha1hex>`, `X-Origin`/`Origin`/`Referer` as today;
+  add `context.user.onBehalfOfUser` only if `dataSync` available (optional; skip if not parsed).
+- `post(_:body:client:authenticated: Bool = false)`: when authenticated and no valid auth →
+  throw `.signInRequired`; 401/403 with auth → try `onAuthRejected`? Only on definite auth
+  rejection (e.g. 401); for 403 bot-gate keep existing mapping.
+- `accountMenu()` helper: POST `account/account_menu` with authenticated WEB_REMIX client →
+  parse `activeAccountHeaderRenderer.{accountName, email, channelHandle, browseId}`.
+- `browse` continuation helper: `browseMore(token:)` (POST `browse?ctoken=<token>&continuation=<token>&type=next`
+  with empty body — mirror Go `browseMore`).
+
+`YouTubeProvider` changes:
+- `init(settings:session:auth:onAuthRejected:)` convenience (defaults keep existing call sites).
+- `library()`: requires auth else `.signInRequired`: `browse VLLM` → liked tracks (parseTracks,
+  first page + continuation up to 20 pages via browseMore) → `LibrarySnapshot.likedTracks`;
+  grids `FEmusic_liked_playlists`, `FEmusic_liked_albums`,
+  `FEmusic_library_corpus_track_artists` (each with continuation up to 20 pages) →
+  playlists/albums/artists BrowseItems.
+- `rate(trackID:rating:)`: requires auth else `.signInRequired`: `.liked` → POST `like/like`,
+  `.disliked` → POST `like/dislike`, `.none` → POST `like/removelike`, body
+  `{"target": {"videoId": "<videoId>"}}` (strip any prefix; ids are raw videoIds), authenticated.
+- `home()`: same `FEmusic_home` browse, now authenticated when signed in (personal shelves
+  appear automatically).
+
+`AppEnvironment`: add `let youtubeAuth: YouTubeAuthController`; construct
+`YouTubeAuthController(settings: settings)`; build `YouTubeProvider(settings: settings,
+auth: { await MainActor.run { youtubeAuth.currentAuth() } },
+onAuthRejected: { await MainActor.run { youtubeAuth.handleRejected() } })`.
+
+### Radio (ios/Ryotunes/Core/Providers/Radio/RadioProvider.swift)
+
+Go reference `internal/provider/radio/radio.go`: Radio Browser API, servers
+`https://de1.api.radio-browser.info`, `https://nl1.api.radio-browser.info`,
+`https://at1.api.radio-browser.info` (fallback list; optional discovery via
+`https://all.api.radio-browser.info/json/servers` — keep fallback list simple),
+UA `Ryotunes/1.0.0 (iOS)`.
+```swift
+struct RadioStation: Codable, Equatable, Sendable {
+    let uuid: String            // stationuuid
+    let name: String
+    let url: String             // url_resolved (preferred) or url, https preferred
+    let favicon: String?
+    let codec: String?
+    let bitrate: Int
+    let country: String?
+    let tags: String?
+    let votes: Int?
+}
+```
+- `normalize`: require valid UUID (`8-4-4-4-12` hex), non-empty name, non-empty http(s)
+  url (prefer `url_resolved`, fallback `url`); skip otherwise.
+- Station → `Track`: `id = "RYOTUNES_RADIO:<uuid>"`, `title = name`,
+  `artists = ["Live Radio"]`, `album = "Internet Radio"`,
+  `thumbnailURL = favicon` (if non-empty), `source = .radio`, `duration = 0`.
+- Station → `BrowseItem`: `id = "RYOTUNES_RADIO:<uuid>"`, `kind = .station`,
+  `title = name`, `subtitle = [country, tags?, codec/bitrate].compact()` (short),
+  `thumbnailURL = favicon`, `provider = .radio`.
+- `final class RadioProvider: MusicProvider, Sendable`, `id = .radio`,
+  `init(settings: SettingsStore? = nil, session: URLSession? = nil)` (+ injectable client/base URLs for tests).
+  - `home()`: GET `/json/stations/topvote?limit=36&hidebroken=true` → one shelf
+    `Shelf(id: "radio:top", title: "Top stations", items: …)`.
+  - `search(_:kind:offset:limit:)`: query trimmed, max 128 chars (else `.unsupported` or
+    `.decoding` — use `.unsupported`? throw `ProviderError.decoding("Radio search is limited to 128 characters.")`?
+    Use `.unsupported` with message? keep `.unavailable`? — simplest: clamp/return empty;
+    contract: query empty → top stations; non-empty → GET `/json/stations/search?name=<q>&order=votes&reverse=true&limit=<limit>&offset=<offset>&hidebroken=true`)
+    → `SearchPage(tracks: stations.map(Track.init), next: nil)`; other kinds → empty page.
+  - `searchMore(_:)` → throw `.unsupported`.
+  - `track(id:)`: parse uuid from `RYOTUNES_RADIO:<uuid>` (invalid → `.notFound`); lookup:
+    in-memory bounded cache → GET `/json/stations/byuuid/<uuid>` → first valid station
+    with matching uuid → `Track`; none → `.notFound`.
+  - `playlist/artist/related` → throw `.unsupported`; `library()` → `.empty`; `rate` → `.unsupported`.
+  - `resolveStream(_:)`: uuid from track.id (invalid → `.notFound`); Station(uuid) →
+    `StreamInfo(url: station.url, headers: [:], codec: station.codec, expiresAt: nil)`.
+  - Server fallback: on transport error/5xx try the next base URL (de1 → nl1 → at1);
+    404 → `.notFound`; other errors → `.offline`.
+- `AppEnvironment`: register `RadioProvider(settings: settings)` after tidal
+  (registry order soundcloud, youtube, tidal, radio).
+
+### UI (ios/Ryotunes/UI/)
+
+- **RadioView** (replace placeholder): Lithic page head (Radio, gloss 放送, ordinal 02);
+  search field (reuse `LithicSearchField`, debounced ~300 ms, min 2 chars, clear button)
+  + top stations list/shelf from `provider(.radio).home()` (shelf cards or list of
+  station rows: favicon ArtworkView, name, country/tags subtitle, "LIVE" chip);
+  search results replace the top list while the query is non-empty (stations as
+  rows); tap station → play: `provider.track(id: item.id)` → `env.playback.play(tracks: [track], startingAt: 0)`
+  (show working seal on the tapped card, Lithic dialog on failure); currently playing
+  station highlighted (match `env.playback.current?.id`); context menu Play / Play next /
+  Add to queue; loading seal ("Loading stations"), error slab with retry, empty states
+  ("No stations found for “…”", "Radio directory is not available"). Pull-to-refresh.
+- **NowPlayingView**: like toggle for the current track when its provider supports rating
+  and is signed in (SoundCloud via `env.soundCloudAuth.isSignedIn`, TIDAL via
+  `env.tidalAuth.isSignedIn`, YouTube via `env.youtubeAuth.isSignedIn`): a Lithic icon
+  plaque (heart) next to the title/transport that calls
+  `provider.rate(trackID: track.id, rating: liked ? .none : .liked)`; local `@State`
+  liked set keyed by track id (initial: `track.rating == .liked`), optimistic toggle,
+  revert + error dialog on failure, placard "Liked"/"Removed from liked"; disabled/hidden
+  for local/radio/unsigned providers. (Keep it modest; no fake counts.)
+- Update `ios/DESIGN.md`.
+
+### Tests
+
+- `YouTubeTests.swift` additions: SAPISIDHASH vector (fixed epoch + sapisid → expected
+  hex via CryptoKit), cookieHeader filtering/sorting/expiry/host precedence, auth JSON
+  round-trip, account_menu parse, library (VLLM tracks + grids with continuation pages
+  cap), rate endpoints (like/like, like/dislike, like/removelike body target.videoId),
+  authenticated request headers (Cookie + Authorization), signed-out library/rate →
+  `.signInRequired`, 401 with auth → onAuthRejected + `.signInRequired`.
+- `RadioTests.swift` (new, offline URLProtocol stub, own stub class name): station JSON
+  decode/normalize (url_resolved preferred, invalid uuid/url skipped, favicon, codec,
+  bitrate), Track/BrowseItem mapping, provider home shelves, search query/limit/offset,
+  track by uuid (cache + byuuid endpoint), resolveStream returns station URL/codec,
+  server fallback de1→nl1 on 5xx/transport error, 404 → `.notFound`, invalid ids →
+  `.notFound`, unsupported methods.
+- `AppEnvironment` test not needed.
+
+### Pass 5 lanes (disjoint scopes)
+
+- youtube-auth (@fixer): Core/Providers/YouTube/** (add YouTubeAuth.swift), App/AppEnvironment.swift,
+  RyotunesTests/YouTubeTests.swift
+- radio (@fixer): Core/Providers/Radio/**, RyotunesTests/RadioTests.swift
+- design (@designer): UI/RadioView.swift, UI/NowPlayingView.swift, Design/** (if needed), ios/DESIGN.md
+- PERSISTENCE.md `youtube_auth` key: orchestrator.

@@ -296,3 +296,11 @@ Pass 3 adds no new tables and no new GRDB migration.
 | `tidal_auth` | JSON object (snake_case, Go-compatible): `{"access_token": String, "refresh_token": String?, "expires_at": Int (unix s), "user_id": UInt64, "country_code": String, "entitlement": "standard"\|"hires", "username": String?, "profile_name": String?}` | `TidalAuthController` (`Core/Providers/Tidal/TidalAuth.swift`) | Written after the device-code sign-in completes and on every token refresh (rotated refresh token persisted before use); read on launch; cleared by `signOut()` or `handleRejected()` (`invalid_grant` / `access_denied`). A stored blob without a non-empty `refresh_token` is treated as signed out and deleted. Mirrors Go's `tidal_auth` (`internal/provider/tidal/auth.go`). |
 
 Pass 4 adds no new tables and no new GRDB migration.
+
+## Pass 5 settings keys
+
+| Key | Type / values | Written by | Notes |
+|---|---|---|---|
+| `youtube_auth` | JSON object (`YouTubeAuth`): `{"cookies": [{"name","value","domain","path","expiresAt"?,"secure"}], "accountName"?, "email"?, "channelID"?, "updatedAt"}` | `YouTubeAuthController` (`Core/Providers/YouTube/YouTubeAuth.swift`) | Snapshot of youtube.com/google.com cookies from the WKWebView sign-in (needs `SAPISID` or `__Secure-3PAPISID` for `SAPISIDHASH`). Cleared by `signOut()` or `handleRejected()`. Not a GRDB table. |
+
+Pass 5 adds no new tables and no new GRDB migration.

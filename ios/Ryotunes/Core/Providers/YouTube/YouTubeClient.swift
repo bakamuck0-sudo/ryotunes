@@ -155,15 +155,23 @@ extension YTClientConfig {
 
 // MARK: - Client
 
-/// Guest (signed-out) YouTube Music InnerTube client.
+/// YouTube Music InnerTube client (guest or signed-in session).
 ///
-/// Mirrors the guest subset of Go `internal/provider/youtube/transport.go`:
+/// Mirrors Go `internal/provider/youtube/transport.go`:
 /// `POST https://music.youtube.com/youtubei/v1/<endpoint>?prettyPrint=false`
 /// with a WEB_REMIX (or injected player client) context, a cached
 /// `visitorData` from `GET https://music.youtube.com/sw.js_data`, bounded
 /// retries on 429/5xx/transport failures and SoundCloud-style error mapping
 /// (404 → `.notFound`, 429 after retries → `.http(429)`, 5xx/transport →
 /// `.offline`).
+///
+/// When an auth provider returns a session with a `SAPISID` cookie, every
+/// request carries `Cookie: <cookieHeader>` and `Authorization: SAPISIDHASH
+/// <epoch>_<sha1>` (personalized home, personal writes). `authenticated: true`
+/// calls throw `.signInRequired` without hitting the network when signed out;
+/// a 401 on a request that carried a session reports the rejection through
+/// `onAuthRejected` and throws `.signInRequired` (403 stays `.http(403)`:
+/// YouTube also answers 403 for its bot gate).
 actor YouTubeClient {
 
     /// Settings key holding the cached visitorData string (documented in
@@ -182,6 +190,8 @@ actor YouTubeClient {
     private let retryDelays: [TimeInterval]
     private let visitorCooldown: TimeInterval
     private let now: @Sendable () -> Date
+    private let auth: (@Sendable () async -> YouTubeAuth?)?
+    private let onAuthRejected: (@Sendable () async -> Void)?
 
     private var visitor: String?
     private var lastVisitorRefresh: Date?
@@ -199,13 +209,19 @@ actor YouTubeClient {
     ///   - visitorCooldown: Minimum interval between visitorData refreshes
     ///     (Go `RefreshVisitorData` 5-minute cooldown).
     ///   - now: Clock used for the cooldown (injectable for tests).
+    ///   - auth: Resolves the current YouTube session (nil when signed out).
+    ///     Defaults to nil (guest-only client).
+    ///   - onAuthRejected: Called before throwing `.signInRequired` when a
+    ///     request that carried a session gets 401. Defaults to nil.
     init(
         settings: SettingsStore? = nil,
         session: URLSession? = nil,
         apiBase: URL = YouTubeClient.defaultAPIBase,
         retryDelays: [TimeInterval] = [0.5, 1.0],
         visitorCooldown: TimeInterval = 300,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        auth: (@Sendable () async -> YouTubeAuth?)? = nil,
+        onAuthRejected: (@Sendable () async -> Void)? = nil
     ) {
         self.settings = settings
         self.session = session ?? YouTubeClient.makeDefaultSession()
@@ -213,6 +229,8 @@ actor YouTubeClient {
         self.retryDelays = retryDelays
         self.visitorCooldown = visitorCooldown
         self.now = now
+        self.auth = auth
+        self.onAuthRejected = onAuthRejected
     }
 
     /// Ephemeral session with a 30 s timeout.
@@ -318,13 +336,33 @@ actor YouTubeClient {
     /// POSTs a JSON body to `youtubei/v1/<endpoint>` and returns the decoded
     /// JSON object. Adds `context` (client identity, visitorData, request,
     /// user.lockedSafetyMode=false) and the browser/InnerTube headers.
+    ///
+    /// When a signed-in session with a `SAPISID` cookie exists, the request
+    /// carries `Cookie` + `Authorization: SAPISIDHASH …` (even when
+    /// `authenticated` is false, so home/search personalize like Go). With
+    /// `authenticated: true` a missing session throws `.signInRequired`
+    /// without touching the network. A 401 on a request that carried a
+    /// session calls `onAuthRejected` and throws `.signInRequired`; 403 keeps
+    /// the plain `.http(403)` mapping (YouTube also uses 403 for its bot gate).
     func post(
         _ endpoint: String,
         body: [String: Any] = [:],
-        client: YTClientConfig = .webRemix
+        client: YTClientConfig = .webRemix,
+        authenticated: Bool = false
     ) async throws -> [String: Any] {
         guard let url = endpointURL(endpoint) else {
             throw ProviderError.decoding("Invalid YouTube endpoint: \(endpoint)")
+        }
+        let currentAuth = await auth?()
+        let resolvedAt = now()
+        var usableAuth: YouTubeAuth?
+        if let currentAuth,
+           let sapisid = YouTubeAuth.sapisidValue(from: currentAuth.cookies, now: resolvedAt),
+           !sapisid.isEmpty {
+            usableAuth = currentAuth
+        }
+        if authenticated && usableAuth == nil {
+            throw ProviderError.signInRequired
         }
         let visitorData = await currentVisitorData()
         var payload = body
@@ -355,7 +393,13 @@ actor YouTubeClient {
             request.httpMethod = "POST"
             request.timeoutInterval = 30
             request.httpBody = encoded
-            applyHeaders(to: &request, client: client, visitorData: visitorData)
+            Self.applyHeaders(
+                to: &request,
+                client: client,
+                visitorData: visitorData,
+                auth: usableAuth,
+                now: now()
+            )
 
             let data: Data
             let http: HTTPURLResponse
@@ -388,6 +432,10 @@ actor YouTubeClient {
                 }
                 return dictionary
             case 401, 403:
+                if http.statusCode == 401, usableAuth != nil {
+                    await onAuthRejected?()
+                    throw ProviderError.signInRequired
+                }
                 throw ProviderError.http(http.statusCode)
             case 404:
                 throw ProviderError.notFound
@@ -404,6 +452,29 @@ actor YouTubeClient {
         throw lastError
     }
 
+    // MARK: - Account / continuations (pass 5)
+
+    /// `account/account_menu` for the signed-in session: the active account
+    /// header (`accountName`, `email`, `channelHandle`, `browseId`).
+    func accountMenu() async throws -> YouTubeAccountMenu {
+        let root = try await post(
+            YouTubeAuthDefaults.accountMenuEndpoint,
+            body: [:],
+            client: .webRemix,
+            authenticated: true
+        )
+        return YouTubeParser.accountMenu(from: root)
+    }
+
+    /// Continues a browse shelf (`browse?ctoken=<token>&continuation=<token>&type=next`
+    /// with an empty body, mirroring Go `browseMore`). Requires a signed-in
+    /// session: library shelves and grids only exist for an account.
+    func browseMore(_ token: String) async throws -> [String: Any] {
+        let encoded = YTStreamURL.percentEncode(token)
+        let endpoint = "browse?ctoken=\(encoded)&continuation=\(encoded)&type=next"
+        return try await post(endpoint, body: [:], client: .webRemix, authenticated: true)
+    }
+
     // MARK: - Request building
 
     private func endpointURL(_ endpoint: String) -> URL? {
@@ -412,7 +483,16 @@ actor YouTubeClient {
         return URL(string: base + endpoint + separator + "prettyPrint=false")
     }
 
-    private func applyHeaders(to request: inout URLRequest, client: YTClientConfig, visitorData: String?) {
+    /// Applies the InnerTube headers for `client` (Go `setHeaders`) and, when
+    /// `auth` carries a `SAPISID` cookie, the `Cookie` and
+    /// `Authorization: SAPISIDHASH …` headers.
+    static func applyHeaders(
+        to request: inout URLRequest,
+        client: YTClientConfig,
+        visitorData: String?,
+        auth: YouTubeAuth? = nil,
+        now: Date = Date()
+    ) {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
@@ -425,6 +505,18 @@ actor YouTubeClient {
         request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         if let visitorData, !visitorData.isEmpty {
             request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
+        if let auth {
+            let cookieHeader = auth.cookieHeader(now: now)
+            if !cookieHeader.isEmpty {
+                request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            }
+            if let sapisid = YouTubeAuth.sapisidValue(from: auth.cookies, now: now), !sapisid.isEmpty {
+                request.setValue(
+                    YouTubeAuth.sapisidHash(sapisid: sapisid, origin: Self.musicOrigin, now: now),
+                    forHTTPHeaderField: "Authorization"
+                )
+            }
         }
     }
 }

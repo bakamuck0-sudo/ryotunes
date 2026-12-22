@@ -67,23 +67,28 @@ enum TidalID {
 enum TidalURL {
     /// Joins `base` and `path` without dropping the base's path component
     /// (`https://api.tidal.com/v1` + `/tracks/1` → `…/v1/tracks/1`).
+    ///
+    /// `path` is an already percent-encoded URL path (build variable
+    /// segments with `percentEncode`): the encoded path is assigned directly
+    /// so a `%2F` inside a segment is not double-encoded.
     static func endpoint(base: URL, path: String) -> URL {
         guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
             return base
         }
-        var joined = components.path
+        var joined = components.percentEncodedPath
         if joined.hasSuffix("/") {
             joined.removeLast()
         }
         if !path.isEmpty {
             joined += path.hasPrefix("/") ? path : "/" + path
         }
-        components.path = joined
+        components.percentEncodedPath = joined
         return components.url ?? base
     }
 
     /// RFC 3986 unreserved characters only (`A-Z a-z 0-9 - . _ ~`); everything
-    /// else is UTF-8 percent-encoded (spaces become `%20`, never `+`).
+    /// else is UTF-8 percent-encoded (spaces become `%20`, never `+`). Used
+    /// for query/form values and single path segments (`url.PathEscape`).
     static func percentEncode(_ value: String) -> String {
         let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value

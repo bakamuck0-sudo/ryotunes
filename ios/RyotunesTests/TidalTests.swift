@@ -1202,6 +1202,26 @@ final class TidalTests: XCTestCase {
         XCTAssertEqual(log.count(), 1)
     }
 
+    func testPlaybackInfoNonToken401MapsToUnavailable() async throws {
+        let tokenCalls = TidalCounter()
+        let log = TidalRequestLog()
+        TidalStubURLProtocol.handler = { request in
+            log.record(request)
+            if request.url?.path == "/v1/oauth2/token" {
+                tokenCalls.next()
+                return self.stub(body: #"{"access_token":"access-new","refresh_token":"refresh-new","expires_in":3600}"#)
+            }
+            return self.stub(status: 401, body: #"{"status":401,"subStatus":4005,"userMessage":"Asset is not ready for playback"}"#)
+        }
+        let auth = makeAuth(accessToken: "access-old", expiresIn: 3600)
+        let client = TidalClient(auth: { auth }, session: makeStubbedSession(), retryDelays: [])
+        await expectProviderError(.unavailable) {
+            _ = try await client.playbackInfo(trackID: 123)
+        }
+        XCTAssertEqual(tokenCalls.count(), 0)
+        XCTAssertEqual(log.count(), 1)
+    }
+
     func testAPI401SecondUnauthorizedAfterRefreshIsHTTP401AndNotRepeated() async throws {
         let currentAuth = TidalBox<TidalAuth?>(makeAuth(
             accessToken: "access-old",
@@ -1433,6 +1453,16 @@ final class TidalTests: XCTestCase {
             TidalURL.formEncode(["b": "r_usr w_usr", "a": "x+y=z"]),
             "a=x%2By%3Dz&b=r_usr%20w_usr"
         )
+
+        // Path segments built with percentEncode survive endpoint joining
+        // without being double-encoded.
+        let escaped = TidalURL.apiURL(
+            base: URL(string: "https://api.tidal.com/v1")!,
+            path: "/playlists/" + TidalURL.percentEncode("a/b c"),
+            query: [:],
+            countryCode: "US"
+        )
+        XCTAssertEqual(escaped.absoluteString, "https://api.tidal.com/v1/playlists/a%2Fb%20c?countryCode=US")
     }
 
     func testIDAndCoverURLMapping() throws {
@@ -1774,6 +1804,44 @@ final class TidalTests: XCTestCase {
         await expectProviderError(.notFound) { _ = try await provider.playlist(id: "sc:playlist:abc") }
     }
 
+    func testPlaylistAndMixIDsArePathEscaped() async throws {
+        let log = TidalRequestLog()
+        TidalStubURLProtocol.handler = { request in
+            log.record(request)
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/v1/playlists/a%2Fb%20c/tracks") {
+                return self.stub(body: self.jsonString(self.pageDict(items: [], total: 0)))
+            }
+            if url.contains("/v1/playlists/a%2Fb%20c?") {
+                return self.stub(body: self.jsonString([
+                    "uuid": "a/b c",
+                    "title": "Escaped Playlist",
+                    "numberOfTracks": 0
+                ]))
+            }
+            if url.contains("/v1/mixes/m%231/items") {
+                return self.stub(body: self.jsonString(self.pageDict(items: [], total: 0)))
+            }
+            if url.contains("/v1/mixes/m%231?") {
+                return self.stub(body: self.jsonString(["title": "Escaped Mix"]))
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let provider = makeProvider(auth: makeAuth())
+
+        let playlist = try await provider.playlist(id: "tidal:playlist:a/b c")
+        XCTAssertEqual(playlist.title, "Escaped Playlist")
+        let mix = try await provider.playlist(id: "tidal:mix:m#1")
+        XCTAssertEqual(mix.title, "Escaped Mix")
+
+        let urls = log.urls().map { $0.absoluteString }
+        XCTAssertEqual(urls.count, 4)
+        XCTAssertTrue(urls[0].contains("/v1/playlists/a%2Fb%20c?"), urls[0])
+        XCTAssertTrue(urls[1].contains("/v1/playlists/a%2Fb%20c/tracks?"), urls[1])
+        XCTAssertTrue(urls[2].contains("/v1/mixes/m%231?"), urls[2])
+        XCTAssertTrue(urls[3].contains("/v1/mixes/m%231/items?"), urls[3])
+    }
+
     // MARK: - Artist and radio
 
     func testArtistPageMapping() async throws {
@@ -1937,6 +2005,78 @@ final class TidalTests: XCTestCase {
         }
     }
 
+    func testLibraryOptionalSectionFailuresKeepLikedTracks() async throws {
+        // `/favorites/artists` is not called by Go and can answer 500; likes,
+        // albums and playlists must still come back. A failing albums or
+        // playlists call degrades to [] instead of failing the snapshot.
+        let artistsFail = TidalBox<Bool>(true)
+        let albumsFail = TidalBox<Bool>(true)
+        let log = TidalRequestLog()
+        TidalStubURLProtocol.handler = { request in
+            log.record(request)
+            let path = request.url?.path ?? ""
+            switch path {
+            case "/v1/users/42/favorites/tracks":
+                return self.stub(body: self.jsonString(self.pageDict(
+                    items: [self.favoriteEnvelope(self.trackDict(id: 10))],
+                    total: 1
+                )))
+            case "/v1/users/42/favorites/albums":
+                if albumsFail.get() {
+                    return self.stub(status: 500, body: "down")
+                }
+                return self.stub(body: self.jsonString(self.pageDict(
+                    items: [self.favoriteEnvelope(self.albumDict(id: 55))],
+                    total: 1
+                )))
+            case "/v1/users/42/favorites/artists":
+                if artistsFail.get() {
+                    return self.stub(status: 500, body: "down")
+                }
+                return self.stub(body: self.jsonString(self.pageDict(
+                    items: [self.favoriteEnvelope(["id": 7, "name": "Neon Artist"])],
+                    total: 1
+                )))
+            case "/v1/users/42/playlists":
+                return self.stub(body: self.jsonString(self.pageDict(
+                    items: [["uuid": "pl-1", "title": "My List", "numberOfTracks": 2]],
+                    total: 1
+                )))
+            default:
+                return self.stub(status: 404, body: "{}")
+            }
+        }
+        let provider = makeProvider(auth: makeAuth())
+
+        let degraded = try await provider.library()
+        XCTAssertEqual(degraded.likedTracks.map { $0.id }, ["tidal:track:10"])
+        XCTAssertEqual(degraded.playlists.map { $0.id }, ["tidal:playlist:pl-1"])
+        XCTAssertTrue(degraded.albums.isEmpty)
+        XCTAssertTrue(degraded.artists.isEmpty)
+
+        // Only the artists endpoint fails: likes, albums and playlists all load.
+        artistsFail.set(false)
+        albumsFail.set(false)
+        let healthy = try await provider.library()
+        XCTAssertEqual(healthy.likedTracks.map { $0.id }, ["tidal:track:10"])
+        XCTAssertEqual(healthy.albums.map { $0.id }, ["tidal:album:55"])
+        XCTAssertEqual(healthy.artists.map { $0.id }, ["tidal:artist:7"])
+        XCTAssertEqual(healthy.playlists.map { $0.id }, ["tidal:playlist:pl-1"])
+
+        // Every section is still requested, in the same order, both times.
+        let paths = log.snapshot().map { $0.request.url?.path ?? "" }
+        XCTAssertEqual(paths, [
+            "/v1/users/42/favorites/tracks",
+            "/v1/users/42/favorites/albums",
+            "/v1/users/42/favorites/artists",
+            "/v1/users/42/playlists",
+            "/v1/users/42/favorites/tracks",
+            "/v1/users/42/favorites/albums",
+            "/v1/users/42/favorites/artists",
+            "/v1/users/42/playlists"
+        ])
+    }
+
     func testRateLikedPostsNoneDeletesDislikedUnsupported() async throws {
         let log = TidalRequestLog()
         TidalStubURLProtocol.handler = { request in
@@ -2011,6 +2151,35 @@ final class TidalTests: XCTestCase {
             try await provider.rate(trackID: "tidal:track:123", rating: .liked)
         }
         XCTAssertEqual(log.count(), 0)
+    }
+
+    func testProviderSettingsFallbackAndAuthClosurePriority() async throws {
+        let settings = try makeSettings()
+        let stored = makeAuth(accessToken: "access-stored", refreshToken: "refresh-stored")
+        let storedJSON = String(data: try JSONEncoder().encode(stored), encoding: .utf8)!
+        try settings.set(storedJSON, for: "tidal_auth")
+
+        let log = TidalRequestLog()
+        TidalStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: self.jsonString(self.trackDict(id: 123)))
+        }
+
+        // No auth closure: the provider reads the stored `tidal_auth` blob.
+        let fromSettings = TidalProvider(settings: settings, session: makeStubbedSession())
+        let track = try await fromSettings.track(id: "tidal:track:123")
+        XCTAssertEqual(track.id, "tidal:track:123")
+        XCTAssertEqual(log.last()?.request.value(forHTTPHeaderField: "Authorization"), "Bearer access-stored")
+
+        // An explicit auth closure takes priority over the stored blob.
+        let closureAuth = makeAuth(accessToken: "access-closure", refreshToken: "refresh-closure")
+        let fromClosure = TidalProvider(
+            settings: settings,
+            session: makeStubbedSession(),
+            auth: { closureAuth }
+        )
+        _ = try await fromClosure.track(id: "tidal:track:123")
+        XCTAssertEqual(log.last()?.request.value(forHTTPHeaderField: "Authorization"), "Bearer access-closure")
     }
 
     // MARK: - Home
@@ -2311,5 +2480,34 @@ final class TidalTests: XCTestCase {
         await expectProviderError(.notFound) {
             _ = try await provider.resolveStream(Track(id: "tidal:album:123", title: "x", source: .tidal))
         }
+    }
+
+    func testProviderResolveStreamRequestsHiResForHiresEntitlement() async throws {
+        let log = TidalRequestLog()
+        let manifest = base64(#"{"urls":["https://audio.example/hires.flac"],"codecs":"flac","encryptionType":"NONE"}"#)
+        let body = jsonString([
+            "manifestMimeType": "application/vnd.tidal.bts",
+            "manifest": manifest,
+            "audioQuality": "HI_RES_LOSSLESS",
+            "assetPresentation": "FULL"
+        ])
+        TidalStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: body)
+        }
+        let provider = makeProvider(auth: makeAuth(entitlement: "hires"))
+        let track = Track(id: "tidal:track:123", title: "Hi-Res", source: .tidal)
+        let stream = try await provider.resolveStream(track)
+        XCTAssertEqual(stream.url.absoluteString, "https://audio.example/hires.flac")
+        let query = queryItems(of: log.last()?.request)
+        XCTAssertEqual(query["audioquality"], "HI_RES_LOSSLESS")
+        XCTAssertEqual(query["assetpresentation"], "FULL")
+        XCTAssertEqual(query["playbackmode"], "STREAM")
+        XCTAssertEqual(query["immersiveaudio"], "false")
+
+        XCTAssertEqual(TidalClient.playbackQuality(forEntitlement: "hires"), "HI_RES_LOSSLESS")
+        XCTAssertEqual(TidalClient.playbackQuality(forEntitlement: "HIRES"), "HI_RES_LOSSLESS")
+        XCTAssertEqual(TidalClient.playbackQuality(forEntitlement: "standard"), "LOSSLESS")
+        XCTAssertEqual(TidalClient.playbackQuality(forEntitlement: ""), "LOSSLESS")
     }
 }

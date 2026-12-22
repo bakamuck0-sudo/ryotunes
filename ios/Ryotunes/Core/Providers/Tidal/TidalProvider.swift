@@ -31,13 +31,16 @@ final class TidalProvider: MusicProvider, Sendable {
     /// Production initializer.
     ///
     /// - Parameters:
-    ///   - settings: Accepted for symmetry with the other providers; the auth
-    ///     blob itself lives under `tidal_auth`, owned by
-    ///     `TidalAuthController`.
+    ///   - settings: Backing settings for the persisted `tidal_auth` blob.
+    ///     When `auth` is nil, the provider resolves its session from
+    ///     `settings` (`TidalAuthController.loadAuth(from:)`) on every call,
+    ///     so a provider built with only `settings:` is not permanently
+    ///     signed out.
     ///   - session: Injectable `URLSession` (tests); defaults to an ephemeral
     ///     60 s session.
     ///   - auth: Resolves the current `TidalAuth`, e.g.
-    ///     `TidalAuthController.currentAuth()`.
+    ///     `TidalAuthController.currentAuth()`; takes priority over
+    ///     `settings`.
     ///   - onAuthRejected: Called when TIDAL rejects the refresh token
     ///     (`invalid_grant`/`access_denied`), e.g. `handleRejected()`.
     ///   - onPersist: Called with the rotated auth after a refresh, e.g.
@@ -49,10 +52,11 @@ final class TidalProvider: MusicProvider, Sendable {
         onAuthRejected: (@Sendable () async -> Void)? = nil,
         onPersist: (@Sendable (TidalAuth) async -> Void)? = nil
     ) {
-        _ = settings
         let resolveAuth: @Sendable () async -> TidalAuth?
         if let auth {
             resolveAuth = auth
+        } else if let settings {
+            resolveAuth = { TidalAuthController.loadAuth(from: settings) }
         } else {
             resolveAuth = { nil }
         }
@@ -244,8 +248,10 @@ final class TidalProvider: MusicProvider, Sendable {
     }
 
     private func playlistPage(_ uuid: String) async throws -> PlaylistPage {
-        let list: TidalPlaylist = try await client.get("/playlists/\(uuid)")
-        let rawTracks = try await allTracks("/playlists/\(uuid)/tracks")
+        // Percent-encode the uuid as one path segment (Go `url.PathEscape`).
+        let segment = TidalURL.percentEncode(uuid)
+        let list: TidalPlaylist = try await client.get("/playlists/\(segment)")
+        let rawTracks = try await allTracks("/playlists/\(segment)/tracks")
         return PlaylistPage(
             id: TidalID.playlist(uuid),
             title: list.title,
@@ -256,8 +262,10 @@ final class TidalProvider: MusicProvider, Sendable {
     }
 
     private func mixPage(_ id: String) async throws -> PlaylistPage {
-        let metadata: TidalMix = try await client.get("/mixes/\(id)")
-        let rawTracks = try await allTracks("/mixes/\(id)/items")
+        // Percent-encode the mix id as one path segment (Go `url.PathEscape`).
+        let segment = TidalURL.percentEncode(id)
+        let metadata: TidalMix = try await client.get("/mixes/\(segment)")
+        let rawTracks = try await allTracks("/mixes/\(segment)/items")
         return PlaylistPage(
             id: TidalID.mix(id),
             title: metadata.title,

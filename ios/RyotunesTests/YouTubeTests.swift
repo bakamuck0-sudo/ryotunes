@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import Ryotunes
@@ -664,6 +665,247 @@ private enum YTFIxture {
       }
     }
     """
+
+    // MARK: Pass 5 fixtures (auth / library / rate)
+
+    static let accountMenuResponse = """
+    {
+      "contents": {
+        "singleColumnBrowseResultsRenderer": {
+          "tabs": [
+            {
+              "tabRenderer": {
+                "content": {
+                  "sectionListRenderer": {
+                    "contents": [
+                      {
+                        "musicAccountMenuRenderer": {
+                          "header": {
+                            "activeAccountHeaderRenderer": {
+                              "accountName": {"runs": [{"text": "Neon Listener"}]},
+                              "email": {"runs": [{"text": "neon@example.com"}]},
+                              "channelHandle": {"runs": [{"text": "@neon"}]},
+                              "browseId": "UCchannel1"
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+
+    static let likedPage1 = """
+    {
+      "contents": {
+        "singleColumnBrowseResultsRenderer": {
+          "tabs": [
+            {
+              "tabRenderer": {
+                "content": {
+                  "sectionListRenderer": {
+                    "contents": [
+                      {
+                        "musicShelfRenderer": {
+                          "contents": [
+                            {
+                              "musicResponsiveListItemRenderer": {
+                                "playlistItemData": {"videoId": "liked1"},
+                                "flexColumns": [
+                                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Liked One"}]}}},
+                                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                                    {"text": "Neon Artist", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCartist1"}}},
+                                    {"text": " • "},
+                                    {"text": "3:00"}
+                                  ]}}}
+                                ]
+                              }
+                            }
+                          ],
+                          "continuations": [
+                            {"nextContinuationData": {"continuation": "LIKED_MORE"}}
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+
+    static let likedPage2 = """
+    {
+      "contents": {
+        "musicShelfRenderer": {
+          "contents": [
+            {
+              "musicResponsiveListItemRenderer": {
+                "playlistItemData": {"videoId": "liked2"},
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Liked Two"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                    {"text": "Neon Artist", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCartist1"}}},
+                    {"text": " • "},
+                    {"text": "2:30"}
+                  ]}}}
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+
+    /// First liked-tracks page whose continuation token repeats forever; the
+    /// provider must stop after one repeat instead of looping.
+    static let likedLoopFirstPage = """
+    {
+      "contents": {
+        "musicShelfRenderer": {
+          "contents": [
+            {
+              "musicResponsiveListItemRenderer": {
+                "playlistItemData": {"videoId": "loop1"},
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Loop One"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "3:00"}]}}}
+                ]
+              }
+            }
+          ],
+          "continuations": [
+            {"nextContinuationData": {"continuation": "LOOP"}}
+          ]
+        }
+      }
+    }
+    """
+
+    static let likedLoopMorePage = """
+    {
+      "contents": {
+        "musicShelfRenderer": {
+          "contents": [
+            {
+              "musicResponsiveListItemRenderer": {
+                "playlistItemData": {"videoId": "loop2"},
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Loop Two"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "2:00"}]}}}
+                ]
+              }
+            }
+          ],
+          "continuations": [
+            {"nextContinuationData": {"continuation": "LOOP"}}
+          ]
+        }
+      }
+    }
+    """
+
+    static let playlistsGridPage = """
+    {
+      "contents": {
+        "singleColumnBrowseResultsRenderer": {
+          "tabs": [
+            {
+              "tabRenderer": {
+                "content": {
+                  "sectionListRenderer": {
+                    "contents": [
+                      {
+                        "musicShelfRenderer": {
+                          "contents": [
+                            {
+                              "musicTwoRowItemRenderer": {
+                                "title": {"runs": [{"text": "Liked Mix"}]},
+                                "subtitle": {"runs": [{"text": "Playlist"}]},
+                                "navigationEndpoint": {"browseEndpoint": {"browseId": "VLPLliked1"}}
+                              }
+                            }
+                          ],
+                          "continuations": [
+                            {"nextContinuationData": {"continuation": "PL_MORE"}}
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+
+    static let playlistsMorePage = """
+    {
+      "contents": {
+        "musicShelfRenderer": {
+          "contents": [
+            {
+              "musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": "Second Mix"}]},
+                "subtitle": {"runs": [{"text": "Playlist"}]},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "VLPLliked2"}}
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+
+    static let albumsGridPage = """
+    {
+      "contents": {
+        "musicShelfRenderer": {
+          "contents": [
+            {
+              "musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": "Saved Album"}]},
+                "subtitle": {"runs": [{"text": "Album • Neon Artist"}]},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_saved"}}
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+
+    static let artistsGridPage = """
+    {
+      "contents": {
+        "musicShelfRenderer": {
+          "contents": [
+            {
+              "musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": "Neon Artist"}]},
+                "subtitle": {"runs": [{"text": "Artist"}]},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "UCartist1"}}
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
 }
 
 // MARK: - Tests
@@ -769,11 +1011,79 @@ final class YouTubeTests: XCTestCase {
         settings: SettingsStore,
         session: URLSession,
         cipher: YouTubeCipherSolver? = nil,
-        retryDelays: [TimeInterval] = []
+        retryDelays: [TimeInterval] = [],
+        auth: (@Sendable () async -> YouTubeAuth?)? = nil,
+        onAuthRejected: (@Sendable () async -> Void)? = nil
     ) throws -> YouTubeProvider {
-        let client = YouTubeClient(settings: settings, session: session, retryDelays: retryDelays)
+        let client = YouTubeClient(
+            settings: settings,
+            session: session,
+            retryDelays: retryDelays,
+            auth: auth,
+            onAuthRejected: onAuthRejected
+        )
         let solver = try cipher ?? makeCipher(session: session)
         return YouTubeProvider(client: client, cipher: solver, playlistRetryDelays: [0, 0, 0])
+    }
+
+    /// A signed-in YouTube session whose SAPISID expires far in the future,
+    /// so tests that run against the real clock treat it as valid.
+    private func makeTestAuth(
+        sapisid: String = "TEST_SAPISID",
+        accountName: String? = "Neon Listener",
+        email: String? = "neon@example.com",
+        channelID: String? = "UCchannel1"
+    ) -> YouTubeAuth {
+        YouTubeAuth(
+            cookies: [
+                YouTubeAuth.Cookie(
+                    name: "SAPISID",
+                    value: sapisid,
+                    domain: ".youtube.com",
+                    path: "/",
+                    expiresAt: Date(timeIntervalSince1970: 4_000_000_000),
+                    secure: true
+                ),
+                YouTubeAuth.Cookie(
+                    name: "PREF",
+                    value: "f1=1",
+                    domain: ".youtube.com",
+                    path: "/",
+                    expiresAt: nil,
+                    secure: false
+                ),
+                YouTubeAuth.Cookie(
+                    name: "SID",
+                    value: "google-sid",
+                    domain: ".google.com",
+                    path: "/",
+                    expiresAt: nil,
+                    secure: true
+                )
+            ],
+            accountName: accountName,
+            email: email,
+            channelID: channelID,
+            updatedAt: Date()
+        )
+    }
+
+    private func makeHTTPCookie(
+        name: String,
+        value: String,
+        domain: String,
+        expires: Date? = nil,
+        secure: Bool = false
+    ) throws -> HTTPCookie {
+        var properties: [HTTPCookiePropertyKey: Any] = [
+            .name: name,
+            .value: value,
+            .domain: domain,
+            .path: "/"
+        ]
+        if let expires { properties[.expires] = expires }
+        if secure { properties[.secure] = "TRUE" }
+        return try XCTUnwrap(HTTPCookie(properties: properties))
     }
 
     // MARK: - Parser: search
@@ -1892,5 +2202,674 @@ final class YouTubeTests: XCTestCase {
         }
         XCTAssertEqual(log.snapshot().filter { $0.url?.path == "/youtubei/v1/player" }.count, 15)
         XCTAssertEqual(swCount.current(), 2)
+    }
+
+    // MARK: - Auth: SAPISIDHASH / cookie header
+
+    func testSAPISIDHashKnownVector() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let hash = YouTubeAuth.sapisidHash(
+            sapisid: "TEST_SAPISID",
+            origin: "https://music.youtube.com",
+            now: now
+        )
+        // sha1("1700000000 TEST_SAPISID https://music.youtube.com")
+        XCTAssertEqual(hash, "SAPISIDHASH 1700000000_71310cf19f96316399a5d529250337b88ddb02c4")
+
+        // Cross-check against CryptoKit directly.
+        let digest = Insecure.SHA1.hash(data: Data("1700000000 TEST_SAPISID https://music.youtube.com".utf8))
+        let hex = digest.map { String(format: "%02x", Int($0)) }.joined()
+        XCTAssertEqual(hash, "SAPISIDHASH 1700000000_" + hex)
+
+        // The origin participates in the digest.
+        let otherOrigin = YouTubeAuth.sapisidHash(sapisid: "TEST_SAPISID", origin: "https://www.youtube.com", now: now)
+        XCTAssertTrue(otherOrigin.hasPrefix("SAPISIDHASH 1700000000_"))
+        XCTAssertNotEqual(otherOrigin, hash)
+    }
+
+    func testCookieHeaderFilteringSortingAndHostPrecedence() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let future = now.addingTimeInterval(3600)
+        let cookies: [YouTubeAuth.Cookie] = [
+            YouTubeAuth.Cookie(name: "SAPISID", value: "root-sapisid", domain: ".youtube.com", path: "/", expiresAt: future.addingTimeInterval(3600), secure: true),
+            YouTubeAuth.Cookie(name: "SAPISID", value: "music-sapisid", domain: ".music.youtube.com", path: "/", expiresAt: future, secure: true),
+            YouTubeAuth.Cookie(name: "PREF", value: "f1=1", domain: ".youtube.com", path: "/", expiresAt: nil, secure: false),
+            YouTubeAuth.Cookie(name: "EXPIRED", value: "gone", domain: ".youtube.com", path: "/", expiresAt: now.addingTimeInterval(-1), secure: true),
+            YouTubeAuth.Cookie(name: "SID", value: "google-sid", domain: ".google.com", path: "/", expiresAt: future, secure: true),
+            YouTubeAuth.Cookie(name: "OTHER", value: "x", domain: "notyoutube.com", path: "/", expiresAt: future, secure: true),
+            YouTubeAuth.Cookie(name: "HSID", value: "hsid-youtube", domain: "youtube.com", path: "/", expiresAt: nil, secure: true)
+        ]
+
+        // Expired and non-youtube cookies are dropped; the most-specific host
+        // wins for duplicate names; output is sorted by cookie name.
+        XCTAssertEqual(
+            YouTubeAuth.cookieHeader(from: cookies, now: now),
+            "HSID=hsid-youtube; PREF=f1=1; SAPISID=music-sapisid"
+        )
+        XCTAssertEqual(YouTubeAuth.sapisidValue(from: cookies, now: now), "music-sapisid")
+
+        // Once the music host cookie expires the root domain cookie wins.
+        let later = future.addingTimeInterval(1)
+        XCTAssertEqual(
+            YouTubeAuth.cookieHeader(from: cookies, now: later),
+            "HSID=hsid-youtube; PREF=f1=1; SAPISID=root-sapisid"
+        )
+        XCTAssertEqual(YouTubeAuth.sapisidValue(from: cookies, now: later), "root-sapisid")
+
+        // Once every SAPISID expired only the session cookies remain and
+        // there is no sapisid to sign requests with.
+        let afterAll = future.addingTimeInterval(3601)
+        XCTAssertEqual(YouTubeAuth.cookieHeader(from: cookies, now: afterAll), "HSID=hsid-youtube; PREF=f1=1")
+        XCTAssertNil(YouTubeAuth.sapisidValue(from: cookies, now: afterAll))
+
+        // __Secure-3PAPISID is the fallback when SAPISID is absent or expired.
+        let fallback: [YouTubeAuth.Cookie] = [
+            YouTubeAuth.Cookie(name: "__Secure-3PAPISID", value: "papisid", domain: ".youtube.com", path: "/", expiresAt: future, secure: true),
+            YouTubeAuth.Cookie(name: "SAPISID", value: "expired", domain: ".youtube.com", path: "/", expiresAt: now.addingTimeInterval(-1), secure: true)
+        ]
+        XCTAssertEqual(YouTubeAuth.sapisidValue(from: fallback, now: now), "papisid")
+        XCTAssertEqual(YouTubeAuth.cookieHeader(from: fallback, now: now), "__Secure-3PAPISID=papisid")
+
+        // A google.com-only SAPISID is never sent to YouTube.
+        let googleOnly: [YouTubeAuth.Cookie] = [
+            YouTubeAuth.Cookie(name: "SAPISID", value: "google-sapisid", domain: ".google.com", path: "/", expiresAt: future, secure: true)
+        ]
+        XCTAssertNil(YouTubeAuth.sapisidValue(from: googleOnly, now: now))
+        XCTAssertEqual(YouTubeAuth.cookieHeader(from: googleOnly, now: now), "")
+
+        // The instance helpers use the stored cookies (session cookies never
+        // expire, so this stays valid against the real clock).
+        let auth = YouTubeAuth(
+            cookies: [
+                YouTubeAuth.Cookie(name: "SAPISID", value: "live-sapisid", domain: ".youtube.com", path: "/", expiresAt: nil, secure: true),
+                YouTubeAuth.Cookie(name: "PREF", value: "f6=400", domain: ".youtube.com", path: "/", expiresAt: nil, secure: false)
+            ],
+            updatedAt: now
+        )
+        XCTAssertEqual(auth.sapisid, "live-sapisid")
+        XCTAssertEqual(auth.cookieHeader(), "PREF=f6=400; SAPISID=live-sapisid")
+    }
+
+    func testAuthJSONRoundTripAndHTTPCookieSnapshot() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let expiry = Date(timeIntervalSince1970: 4_000_000_000)
+        let auth = YouTubeAuth(
+            cookies: [
+                YouTubeAuth.Cookie(name: "SAPISID", value: "sapisid-value", domain: ".youtube.com", path: "/", expiresAt: expiry, secure: true),
+                YouTubeAuth.Cookie(name: "NID", value: "nid-value", domain: ".google.com", path: "/", expiresAt: nil, secure: false)
+            ],
+            accountName: "Neon Listener",
+            email: "neon@example.com",
+            channelID: "UCchannel1",
+            updatedAt: now
+        )
+
+        let data = try JSONEncoder().encode(auth)
+        let decoded = try JSONDecoder().decode(YouTubeAuth.self, from: data)
+        XCTAssertEqual(decoded, auth)
+        XCTAssertEqual(decoded.sapisid, "sapisid-value")
+        XCTAssertEqual(decoded.cookieHeader(now: now.addingTimeInterval(10)), "SAPISID=sapisid-value")
+        // google.com cookies stay in the snapshot but are never sent to YouTube.
+        XCTAssertEqual(decoded.cookies.count, 2)
+
+        // HTTPCookie → YouTubeAuth snapshot.
+        let sapisid = try makeHTTPCookie(name: "SAPISID", value: "http-sapisid", domain: ".youtube.com", expires: expiry, secure: true)
+        let google = try makeHTTPCookie(name: "SID", value: "google-sid", domain: ".google.com")
+        let other = try makeHTTPCookie(name: "tracker", value: "x", domain: ".example.com")
+        let account = YouTubeAccountMenu(
+            accountName: "Neon Listener",
+            email: "neon@example.com",
+            channelHandle: "@neon",
+            channelID: "UCchannel1"
+        )
+        let snapshot = YouTubeAuth.auth(from: [other, google, sapisid], account: account, now: now)
+        XCTAssertEqual(snapshot.cookies.map { $0.name }, ["SID", "SAPISID"])
+        XCTAssertEqual(snapshot.cookies.map { $0.domain }, [".google.com", ".youtube.com"])
+        XCTAssertEqual(snapshot.cookies.first(where: { $0.name == "SAPISID" })?.secure, true)
+        let storedExpiry = try XCTUnwrap(snapshot.cookies.first(where: { $0.name == "SAPISID" })?.expiresAt)
+        XCTAssertEqual(storedExpiry.timeIntervalSince1970, expiry.timeIntervalSince1970, accuracy: 1)
+        XCTAssertNil(snapshot.cookies.first(where: { $0.name == "SID" })?.expiresAt)
+        XCTAssertEqual(snapshot.accountName, "Neon Listener")
+        XCTAssertEqual(snapshot.email, "neon@example.com")
+        XCTAssertEqual(snapshot.channelID, "UCchannel1")
+        XCTAssertEqual(snapshot.updatedAt, now)
+        XCTAssertEqual(YouTubeAuth.sapisidValue(from: snapshot.cookies, now: now), "http-sapisid")
+        XCTAssertEqual(snapshot.cookieHeader(now: now), "SAPISID=http-sapisid")
+
+        // Missing account name falls back to the channel handle; a missing
+        // account leaves all account fields nil.
+        let handleOnly = YouTubeAuth.auth(from: [sapisid], account: YouTubeAccountMenu(channelHandle: "@neon"), now: now)
+        XCTAssertEqual(handleOnly.accountName, "@neon")
+        XCTAssertNil(handleOnly.email)
+        XCTAssertNil(handleOnly.channelID)
+        let noAccount = YouTubeAuth.auth(from: [sapisid], account: nil, now: now)
+        XCTAssertNil(noAccount.accountName)
+        XCTAssertNil(noAccount.email)
+        XCTAssertNil(noAccount.channelID)
+        XCTAssertEqual(noAccount.cookies.count, 1)
+    }
+
+    // MARK: - Auth: account menu
+
+    func testAccountMenuParsing() throws {
+        let root = try parseJSON(YTFIxture.accountMenuResponse)
+        let menu = YouTubeParser.accountMenu(from: root)
+        XCTAssertEqual(menu.accountName, "Neon Listener")
+        XCTAssertEqual(menu.email, "neon@example.com")
+        XCTAssertEqual(menu.channelHandle, "@neon")
+        XCTAssertEqual(menu.channelID, "UCchannel1")
+
+        // Tolerant: empty response yields an empty menu.
+        XCTAssertEqual(YouTubeParser.accountMenu(from: [String: Any]()), YouTubeAccountMenu())
+
+        // simpleText fields parse; a non-UC browseId is not a channel id.
+        let partial = try parseJSON(#"{"activeAccountHeaderRenderer": {"accountName": {"simpleText": "Only Name"}, "browseId": "MPREb_album"}}"#)
+        let tolerant = YouTubeParser.accountMenu(from: partial)
+        XCTAssertEqual(tolerant.accountName, "Only Name")
+        XCTAssertNil(tolerant.channelID)
+        XCTAssertNil(tolerant.email)
+        XCTAssertNil(tolerant.channelHandle)
+
+        // A blank name is treated as missing.
+        let blank = try parseJSON(#"{"activeAccountHeaderRenderer": {"accountName": {"simpleText": "   "}}}"#)
+        XCTAssertNil(YouTubeParser.accountMenu(from: blank).accountName)
+    }
+
+    // MARK: - Auth: client headers and rejection
+
+    func testAuthenticatedPostSendsCookieAuthorizationAndVisitorID() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings, "CgtSeededVisitor")
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: #"{"ok": true}"#)
+        }
+        let clock = YTClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let expiry = clock.now.addingTimeInterval(86_400)
+        let auth = YouTubeAuth(
+            cookies: [
+                YouTubeAuth.Cookie(name: "SAPISID", value: "TEST_SAPISID", domain: ".youtube.com", path: "/", expiresAt: expiry, secure: true),
+                YouTubeAuth.Cookie(name: "PREF", value: "f1=1", domain: ".youtube.com", path: "/", expiresAt: nil, secure: false),
+                YouTubeAuth.Cookie(name: "SID", value: "google-sid", domain: ".google.com", path: "/", expiresAt: nil, secure: true)
+            ],
+            accountName: "Neon Listener",
+            email: "neon@example.com",
+            channelID: "UCchannel1",
+            updatedAt: clock.now
+        )
+        let client = YouTubeClient(
+            settings: settings,
+            session: makeStubbedSession(),
+            retryDelays: [],
+            now: { clock.now },
+            auth: { auth }
+        )
+        let root = try await client.post("browse", body: ["browseId": "VLLM"], client: .webRemix, authenticated: true)
+        XCTAssertEqual(root["ok"] as? Bool, true)
+
+        let request = try XCTUnwrap(log.snapshot().first)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+        XCTAssertEqual(
+            request.value(forHTTPHeaderField: "Authorization"),
+            "SAPISIDHASH 1700000000_71310cf19f96316399a5d529250337b88ddb02c4"
+        )
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Goog-Visitor-Id"), "CgtSeededVisitor")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-YouTube-Client-Name"), "67")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Origin"), "https://music.youtube.com")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "https://music.youtube.com")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Referer"), "https://music.youtube.com/")
+
+        // Non-authenticated calls carry the session too (personalized home).
+        log.reset()
+        _ = try await client.post("browse", body: ["browseId": "FEmusic_home"])
+        let publicRequest = try XCTUnwrap(log.snapshot().first)
+        XCTAssertEqual(publicRequest.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+        XCTAssertEqual(
+            publicRequest.value(forHTTPHeaderField: "Authorization"),
+            "SAPISIDHASH 1700000000_71310cf19f96316399a5d529250337b88ddb02c4"
+        )
+    }
+
+    func testAuthenticatedPostWithoutSessionThrowsSignInRequiredWithoutNetwork() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: "{}")
+        }
+
+        // No auth closure at all.
+        let guest = YouTubeClient(settings: settings, session: makeStubbedSession(), retryDelays: [])
+        await expectProviderError(.signInRequired) {
+            _ = try await guest.post("browse", body: ["browseId": "VLLM"], client: .webRemix, authenticated: true)
+        }
+
+        // Auth without a SAPISID cookie is not a usable session.
+        let noSapisid = YouTubeAuth(
+            cookies: [
+                YouTubeAuth.Cookie(name: "PREF", value: "f1=1", domain: ".youtube.com", path: "/", expiresAt: nil, secure: false)
+            ],
+            updatedAt: Date()
+        )
+        let broken = YouTubeClient(settings: settings, session: makeStubbedSession(), retryDelays: [], auth: { noSapisid })
+        await expectProviderError(.signInRequired) {
+            _ = try await broken.post("like/like", body: [:], client: .webRemix, authenticated: true)
+        }
+
+        // An expired SAPISID is ignored as well.
+        let expired = YouTubeAuth(
+            cookies: [
+                YouTubeAuth.Cookie(
+                    name: "SAPISID",
+                    value: "old",
+                    domain: ".youtube.com",
+                    path: "/",
+                    expiresAt: Date().addingTimeInterval(-60),
+                    secure: true
+                )
+            ],
+            updatedAt: Date()
+        )
+        let stale = YouTubeClient(settings: settings, session: makeStubbedSession(), retryDelays: [], auth: { expired })
+        await expectProviderError(.signInRequired) {
+            _ = try await stale.post("like/like", body: [:], client: .webRemix, authenticated: true)
+        }
+        XCTAssertEqual(log.count(), 0)
+
+        // A non-authenticated call without a session still works as guest.
+        _ = try await guest.post("browse", body: ["browseId": "FEmusic_home"])
+        XCTAssertEqual(log.count(), 1)
+        XCTAssertNil(log.snapshot().first?.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertNil(log.snapshot().first?.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    func testAuthenticated401CallsOnAuthRejectedAndThrowsSignInRequired() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 401, body: "{}")
+        }
+        let counter = YTCounter()
+        let auth = makeTestAuth()
+        let client = YouTubeClient(
+            settings: settings,
+            session: makeStubbedSession(),
+            retryDelays: [],
+            auth: { auth },
+            onAuthRejected: { _ = counter.next() }
+        )
+        await expectProviderError(.signInRequired) {
+            _ = try await client.post("browse", body: ["browseId": "VLLM"], client: .webRemix, authenticated: true)
+        }
+        XCTAssertEqual(counter.current(), 1)
+
+        // 401 without a session keeps the plain HTTP mapping.
+        let guest = YouTubeClient(settings: settings, session: makeStubbedSession(), retryDelays: [])
+        await expectProviderError(.http(401)) {
+            _ = try await guest.post("browse", body: ["browseId": "x"], client: .webRemix)
+        }
+        XCTAssertEqual(counter.current(), 1)
+
+        // 403 is also YouTube's bot-gate answer: not treated as a rejected
+        // session, mapped to .http(403).
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 403, body: "{}")
+        }
+        await expectProviderError(.http(403)) {
+            _ = try await client.post("browse", body: ["browseId": "VLLM"], client: .webRemix, authenticated: true)
+        }
+        XCTAssertEqual(counter.current(), 1)
+    }
+
+    func testClientAccountMenuAndBrowseMore() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.path == "/youtubei/v1/account/account_menu" {
+                return self.stub(body: YTFIxture.accountMenuResponse)
+            }
+            return self.stub(body: #"{"ok": true}"#)
+        }
+        let auth = makeTestAuth()
+        let client = YouTubeClient(
+            settings: settings,
+            session: makeStubbedSession(),
+            retryDelays: [],
+            auth: { auth }
+        )
+
+        let menu = try await client.accountMenu()
+        XCTAssertEqual(menu.accountName, "Neon Listener")
+        XCTAssertEqual(menu.email, "neon@example.com")
+        XCTAssertEqual(menu.channelHandle, "@neon")
+        XCTAssertEqual(menu.channelID, "UCchannel1")
+        let menuIndex = log.count() - 1
+        let menuRequest = try XCTUnwrap(log.snapshot().last)
+        XCTAssertEqual(menuRequest.url?.path, "/youtubei/v1/account/account_menu")
+        XCTAssertEqual(queryItems(of: menuRequest.url)["prettyPrint"], "false")
+        XCTAssertEqual(menuRequest.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+        XCTAssertTrue((menuRequest.value(forHTTPHeaderField: "Authorization") ?? "").hasPrefix("SAPISIDHASH "))
+        XCTAssertEqual(clientContext(log.bodyObject(at: menuIndex))["clientName"] as? String, "WEB_REMIX")
+
+        let root = try await client.browseMore("TOK+EN/1=")
+        XCTAssertEqual(root["ok"] as? Bool, true)
+        let moreRequest = try XCTUnwrap(log.snapshot().last)
+        XCTAssertEqual(moreRequest.url?.path, "/youtubei/v1/browse")
+        XCTAssertEqual(moreRequest.httpMethod, "POST")
+        let moreQuery = queryItems(of: moreRequest.url)
+        XCTAssertEqual(moreQuery["ctoken"], "TOK+EN/1=")
+        XCTAssertEqual(moreQuery["continuation"], "TOK+EN/1=")
+        XCTAssertEqual(moreQuery["type"], "next")
+        XCTAssertEqual(moreQuery["prettyPrint"], "false")
+        XCTAssertTrue(moreRequest.url?.absoluteString.contains("ctoken=TOK%2BEN%2F1%3D") == true)
+        let moreBody = log.bodyObject(at: log.count() - 1)
+        XCTAssertNil(moreBody["browseId"])
+        XCTAssertNotNil(moreBody["context"])
+        XCTAssertEqual(moreRequest.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+    }
+
+    // MARK: - Provider: library / rate / personalized home
+
+    func testProviderLibrarySignedInFollowsContinuationsAndGrids() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            guard url.path == "/youtubei/v1/browse" else { return self.stub(status: 404, body: "{}") }
+            if let ctoken = self.queryItems(of: url)["ctoken"] {
+                switch ctoken {
+                case "LIKED_MORE": return self.stub(body: YTFIxture.likedPage2)
+                case "PL_MORE": return self.stub(body: YTFIxture.playlistsMorePage)
+                default: return self.stub(status: 404, body: "{}")
+                }
+            }
+            let browseID = log.lastBodyObject()["browseId"] as? String ?? ""
+            switch browseID {
+            case "VLLM": return self.stub(body: YTFIxture.likedPage1)
+            case "FEmusic_liked_playlists": return self.stub(body: YTFIxture.playlistsGridPage)
+            case "FEmusic_liked_albums": return self.stub(body: YTFIxture.albumsGridPage)
+            case "FEmusic_library_corpus_track_artists": return self.stub(body: YTFIxture.artistsGridPage)
+            default: return self.stub(status: 404, body: "{}")
+            }
+        }
+        let auth = makeTestAuth()
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+        let snapshot = try await provider.library()
+
+        XCTAssertEqual(snapshot.likedTracks.map { $0.id }, ["liked1", "liked2"])
+        XCTAssertEqual(snapshot.likedTracks.map { $0.title }, ["Liked One", "Liked Two"])
+        XCTAssertEqual(snapshot.likedTracks.first?.artists ?? [], ["Neon Artist"])
+        XCTAssertEqual(snapshot.likedTracks.first?.artistID, "UCartist1")
+        XCTAssertEqual(snapshot.likedTracks.first?.duration ?? 0, 180, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.likedTracks.first?.source, .youtube)
+        XCTAssertEqual(snapshot.playlists.map { $0.id }, ["VLPLliked1", "VLPLliked2"])
+        XCTAssertEqual(snapshot.playlists.first?.kind, .playlist)
+        XCTAssertEqual(snapshot.playlists.first?.title, "Liked Mix")
+        XCTAssertEqual(snapshot.albums.map { $0.id }, ["MPREb_saved"])
+        XCTAssertEqual(snapshot.albums.first?.kind, .album)
+        XCTAssertEqual(snapshot.albums.first?.title, "Saved Album")
+        XCTAssertEqual(snapshot.artists.map { $0.id }, ["UCartist1"])
+        XCTAssertEqual(snapshot.artists.first?.kind, .artist)
+        XCTAssertEqual(snapshot.artists.first?.title, "Neon Artist")
+
+        let requests = log.snapshot()
+        // VLLM + liked continuation + 3 grids + playlists continuation.
+        XCTAssertEqual(requests.count, 6)
+        for (index, request) in requests.enumerated() {
+            XCTAssertEqual(request.url?.path, "/youtubei/v1/browse")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+            XCTAssertTrue((request.value(forHTTPHeaderField: "Authorization") ?? "").hasPrefix("SAPISIDHASH "))
+            XCTAssertEqual(clientContext(log.bodyObject(at: index))["clientName"] as? String, "WEB_REMIX")
+        }
+        XCTAssertEqual(log.bodyObject(at: 0)["browseId"] as? String, "VLLM")
+        let likedMoreQuery = queryItems(of: requests[1].url)
+        XCTAssertEqual(likedMoreQuery["ctoken"], "LIKED_MORE")
+        XCTAssertEqual(likedMoreQuery["continuation"], "LIKED_MORE")
+        XCTAssertEqual(likedMoreQuery["type"], "next")
+        XCTAssertNil(log.bodyObject(at: 1)["browseId"])
+        XCTAssertEqual(log.bodyObject(at: 2)["browseId"] as? String, "FEmusic_liked_playlists")
+        XCTAssertEqual(queryItems(of: requests[3].url)["ctoken"], "PL_MORE")
+        XCTAssertNil(log.bodyObject(at: 3)["browseId"])
+        XCTAssertEqual(log.bodyObject(at: 4)["browseId"] as? String, "FEmusic_liked_albums")
+        XCTAssertEqual(log.bodyObject(at: 5)["browseId"] as? String, "FEmusic_library_corpus_track_artists")
+    }
+
+    func testProviderLibraryGridFailureAbortsSnapshot() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            guard url.path == "/youtubei/v1/browse" else { return self.stub(status: 404, body: "{}") }
+            let browseID = log.lastBodyObject()["browseId"] as? String ?? ""
+            switch browseID {
+            case "VLLM": return self.stub(body: YTFIxture.likedPage2)
+            case "FEmusic_liked_playlists": return self.stub(body: YTFIxture.playlistsMorePage)
+            default: return self.stub(status: 500, body: "boom")
+            }
+        }
+        let auth = makeTestAuth()
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+        // The albums grid fails (500 → .offline) while its list is empty, so
+        // the whole library call throws like Go `Library`.
+        await expectProviderError(.offline) {
+            _ = try await provider.library()
+        }
+        let browseIDs = (0..<log.count()).map { log.bodyObject(at: $0)["browseId"] as? String ?? "" }
+        XCTAssertEqual(browseIDs, ["VLLM", "FEmusic_liked_playlists", "FEmusic_liked_albums"])
+    }
+
+    func testProviderLibraryStopsOnRepeatedContinuationToken() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            guard url.path == "/youtubei/v1/browse" else { return self.stub(status: 404, body: "{}") }
+            if self.queryItems(of: url)["ctoken"] == "LOOP" {
+                return self.stub(body: YTFIxture.likedLoopMorePage)
+            }
+            switch log.lastBodyObject()["browseId"] as? String ?? "" {
+            case "VLLM": return self.stub(body: YTFIxture.likedLoopFirstPage)
+            default: return self.stub(body: "{}")
+            }
+        }
+        let auth = makeTestAuth()
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+        let snapshot = try await provider.library()
+
+        XCTAssertEqual(snapshot.likedTracks.map { $0.id }, ["loop1", "loop2"])
+        XCTAssertTrue(snapshot.playlists.isEmpty)
+        XCTAssertTrue(snapshot.albums.isEmpty)
+        XCTAssertTrue(snapshot.artists.isEmpty)
+        // VLLM + one LOOP continuation + three empty grids.
+        XCTAssertEqual(log.count(), 5)
+        let requests = log.snapshot()
+        let tokens = requests.map { self.queryItems(of: $0.url)["ctoken"] ?? "" }
+        XCTAssertEqual(tokens, ["", "LOOP", "", "", ""])
+    }
+
+    func testProviderRateSendsLikeEndpointsWithVideoTarget() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: "{}")
+        }
+        let auth = makeTestAuth()
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+
+        try await provider.rate(trackID: "vid123", rating: .liked)
+        try await provider.rate(trackID: "vid123", rating: .disliked)
+        try await provider.rate(trackID: "vid123", rating: .none)
+
+        XCTAssertEqual(log.urls().map { $0.path }, [
+            "/youtubei/v1/like/like",
+            "/youtubei/v1/like/dislike",
+            "/youtubei/v1/like/removelike"
+        ])
+        let requests = log.snapshot()
+        for index in 0..<requests.count {
+            let request = requests[index]
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(queryItems(of: request.url)["prettyPrint"], "false")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+            XCTAssertTrue((request.value(forHTTPHeaderField: "Authorization") ?? "").hasPrefix("SAPISIDHASH "))
+            let body = log.bodyObject(at: index)
+            let target = try XCTUnwrap(body["target"] as? [String: Any])
+            XCTAssertEqual(target["videoId"] as? String, "vid123")
+            XCTAssertEqual(target.count, 1)
+            XCTAssertEqual(clientContext(body)["clientName"] as? String, "WEB_REMIX")
+        }
+    }
+
+    func testProviderHomeSignedInSendsSessionCookies() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: YTFIxture.homeResponse)
+        }
+        let auth = makeTestAuth()
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+        let shelves = try await provider.home()
+        XCTAssertEqual(shelves.map { $0.title }, ["Quick picks", "Recommended albums"])
+
+        let request = try XCTUnwrap(log.snapshot().first)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+        XCTAssertTrue((request.value(forHTTPHeaderField: "Authorization") ?? "").hasPrefix("SAPISIDHASH "))
+        XCTAssertEqual(clientContext(log.bodyObject(at: 0))["clientName"] as? String, "WEB_REMIX")
+        XCTAssertEqual(log.bodyObject(at: 0)["browseId"] as? String, "FEmusic_home")
+    }
+
+    // MARK: - Auth: cookie detection and controller
+
+    func testSapisidCookieSelectionAndDomainPredicates() throws {
+        let now = Date()
+        let future = now.addingTimeInterval(3600)
+        let sapisid = try makeHTTPCookie(name: "SAPISID", value: "yt-sapisid", domain: ".youtube.com", expires: future)
+        let newerSapisid = try makeHTTPCookie(
+            name: "SAPISID",
+            value: "newer-sapisid",
+            domain: ".youtube.com",
+            expires: future.addingTimeInterval(3600)
+        )
+        let papisid = try makeHTTPCookie(name: "__Secure-3PAPISID", value: "yt-papisid", domain: ".youtube.com", expires: future)
+        let googleOnly = try makeHTTPCookie(name: "SAPISID", value: "google-sapisid", domain: ".google.com", expires: future)
+        let other = try makeHTTPCookie(name: "SAPISID", value: "other-sapisid", domain: ".example.com", expires: future)
+
+        // SAPISID beats __Secure-3PAPISID regardless of order.
+        XCTAssertEqual(YouTubeAuthController.sapisidCookie(from: [papisid, sapisid], now: now)?.value, "yt-sapisid")
+        XCTAssertEqual(YouTubeAuthController.sapisidCookie(from: [sapisid, papisid], now: now)?.value, "yt-sapisid")
+        // __Secure-3PAPISID is adopted when SAPISID is absent.
+        XCTAssertEqual(YouTubeAuthController.sapisidCookie(from: [papisid], now: now)?.value, "yt-papisid")
+        // Same name: the later expiry wins.
+        XCTAssertEqual(YouTubeAuthController.sapisidCookie(from: [sapisid, newerSapisid], now: now)?.value, "newer-sapisid")
+        XCTAssertEqual(YouTubeAuthController.sapisidCookie(from: [newerSapisid, sapisid], now: now)?.value, "newer-sapisid")
+        // Only youtube.com cookies count; google.com alone is not enough.
+        XCTAssertNil(YouTubeAuthController.sapisidCookie(from: [googleOnly, other], now: now))
+        // Expired cookies are ignored at the check time.
+        XCTAssertNil(YouTubeAuthController.sapisidCookie(from: [sapisid, papisid], now: now.addingTimeInterval(7200)))
+
+        XCTAssertTrue(YouTubeAuthController.isYouTubeCookieDomain(".youtube.com"))
+        XCTAssertTrue(YouTubeAuthController.isYouTubeCookieDomain("music.youtube.com"))
+        XCTAssertFalse(YouTubeAuthController.isYouTubeCookieDomain("notyoutube.com"))
+        XCTAssertTrue(YouTubeAuthController.isGoogleCookieDomain(".google.com"))
+        XCTAssertTrue(YouTubeAuthController.isGoogleCookieDomain("accounts.google.com"))
+        XCTAssertFalse(YouTubeAuthController.isGoogleCookieDomain("google.example.com"))
+    }
+
+    func testYouTubeAuthControllerAdoptPersistSignOutAndHandleRejected() async throws {
+        let settings = try makeSettings()
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let auth = YouTubeAuth(
+            cookies: [
+                YouTubeAuth.Cookie(
+                    name: "SAPISID",
+                    value: "TEST_SAPISID",
+                    domain: ".youtube.com",
+                    path: "/",
+                    expiresAt: Date(timeIntervalSince1970: 4_000_000_000),
+                    secure: true
+                )
+            ],
+            accountName: "Neon Listener",
+            email: "neon@example.com",
+            channelID: "UCchannel1",
+            updatedAt: now
+        )
+        let emailOnly = YouTubeAuth(
+            cookies: auth.cookies,
+            accountName: nil,
+            email: "only@example.com",
+            channelID: nil,
+            updatedAt: now
+        )
+
+        // Missing / non-JSON rows load as signed out.
+        XCTAssertNil(YouTubeAuthController.loadAuth(from: settings))
+        try settings.set("not-json", for: "youtube_auth")
+        XCTAssertNil(YouTubeAuthController.loadAuth(from: settings))
+        try settings.set(nil, for: "youtube_auth")
+        XCTAssertEqual(YouTubeAuthController.settingsKey, "youtube_auth")
+
+        await MainActor.run {
+            let controller = YouTubeAuthController(settings: settings)
+            XCTAssertNil(controller.auth)
+            XCTAssertFalse(controller.isSignedIn)
+            XCTAssertNil(controller.displayName)
+            XCTAssertNil(controller.currentAuth())
+
+            controller.adopt(auth)
+            XCTAssertEqual(controller.auth, auth)
+            XCTAssertTrue(controller.isSignedIn)
+            XCTAssertEqual(controller.displayName, "Neon Listener")
+            XCTAssertEqual(controller.currentAuth(), auth)
+            XCTAssertNotNil(settings.string("youtube_auth"))
+
+            // A fresh controller restores the persisted blob.
+            let restored = YouTubeAuthController(settings: settings)
+            XCTAssertEqual(restored.auth, auth)
+            XCTAssertEqual(restored.currentAuth(), auth)
+            XCTAssertEqual(restored.displayName, "Neon Listener")
+
+            // persist writes through and updates state; displayName falls back
+            // to email when there is no account name.
+            restored.persist(emailOnly)
+            XCTAssertEqual(restored.auth, emailOnly)
+            XCTAssertEqual(restored.displayName, "only@example.com")
+            XCTAssertEqual(YouTubeAuthController(settings: settings).auth, emailOnly)
+
+            // handleRejected clears state and the settings row.
+            restored.handleRejected()
+            XCTAssertNil(restored.auth)
+            XCTAssertFalse(restored.isSignedIn)
+            XCTAssertNil(restored.displayName)
+            XCTAssertNil(settings.string("youtube_auth"))
+            XCTAssertNil(YouTubeAuthController(settings: settings).auth)
+
+            // signOut also clears state and the settings row.
+            restored.adopt(auth)
+            restored.signOut()
+            XCTAssertNil(restored.auth)
+            XCTAssertFalse(restored.isSignedIn)
+            XCTAssertNil(settings.string("youtube_auth"))
+            XCTAssertNil(YouTubeAuthController(settings: settings).auth)
+        }
     }
 }

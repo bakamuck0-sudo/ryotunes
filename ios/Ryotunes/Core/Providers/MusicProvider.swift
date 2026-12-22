@@ -195,9 +195,9 @@ final class ProviderRegistry: Sendable {
         return try await provider.resolveStream(track)
     }
 
-    /// Registered providers in stable display order: soundcloud, youtube, tidal.
+    /// Registered providers in stable display order: soundcloud, youtube, tidal, radio.
     var available: [any MusicProvider] {
-        let order: [ProviderID] = [.soundcloud, .youtube, .tidal]
+        let order: [ProviderID] = [.soundcloud, .youtube, .tidal, .radio]
         return order.compactMap { (id: ProviderID) -> (any MusicProvider)? in providers[id] }
     }
 }
