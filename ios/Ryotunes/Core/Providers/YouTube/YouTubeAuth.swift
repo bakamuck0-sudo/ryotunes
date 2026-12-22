@@ -77,9 +77,11 @@ enum YouTubeAuthDefaults {
     static let signInTimeout: TimeInterval = 5 * 60
     /// Cookie poll interval while the sign-in sheet is up.
     static let pollInterval: TimeInterval = 1
-    /// YouTube Music home; signed out it offers the Sign in link that hands
-    /// off to `accounts.google.com`.
-    static let signInURL = URL(string: "https://music.youtube.com/")!
+    /// Google's sign-in page for YouTube, continuing to YouTube Music after
+    /// login. Loading `music.youtube.com` directly just opens the web app in
+    /// guest mode (no visible login form in the embedded web view), so the
+    /// sheet starts on the account chooser instead.
+    static let signInURL = URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F&hl=en")!
     /// Origin bound into the SAPISIDHASH digest (Go `musicOrigin`).
     static let sapisidOrigin = "https://music.youtube.com"
     /// Signed-in account menu endpoint (relative to the InnerTube base).
@@ -645,6 +647,10 @@ private final class YouTubeSignInSheet: NSObject, WKNavigationDelegate, WKUIDele
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        // A full mobile Safari UA: Google's account page refuses sign-in from
+        // embedded web views whose UA lacks the Safari token ("This browser or
+        // app may not be secure").
+        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
         webView.translatesAutoresizingMaskIntoConstraints = false
         self.webView = webView
 
