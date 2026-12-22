@@ -279,10 +279,13 @@ enum LyricsParser {
         var start = stamp.start
         var pos = raw.startIndex
         let endIndex = raw.endIndex
+        // A line without any `<mm:ss>` boundary is plain LRC, not enhanced:
+        // do not wrap its whole text into a single word.
+        var sawBoundary = false
 
         func appendTail(_ tail: String) {
             plain += tail
-            if !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if sawBoundary, !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 var end = start
                 if let stampEnd = stamp.end, stampEnd > start { end = stampEnd }
                 words.append(LyricsWord(text: tail, startMS: start, endMS: end))
@@ -304,6 +307,7 @@ enum LyricsParser {
                 pos = raw.index(after: close)
                 continue
             }
+            sawBoundary = true
             let text = String(raw[pos..<open])
             plain += text
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -312,7 +316,7 @@ enum LyricsParser {
             start = boundary
             pos = raw.index(after: close)
         }
-        if words.isEmpty { return nil }
+        if !sawBoundary || words.isEmpty { return nil }
         return (words, plain.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 

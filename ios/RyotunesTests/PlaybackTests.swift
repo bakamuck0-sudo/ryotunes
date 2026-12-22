@@ -1110,7 +1110,10 @@ final class PlaybackControllerTests: XCTestCase {
         XCTAssertNil(env.settings.string("volume"))
 
         // The trailing debounce writes the final value after ~250 ms idle.
+        // Poll briefly: a headless simulator can stall the main actor in
+        // AVFoundation for a while, delaying the debounce task.
         try await Task.sleep(nanoseconds: 600_000_000)
+        await waitUntil(timeout: 10.0) { env.settings.string("volume") == "50" }
         XCTAssertEqual(env.settings.string("volume"), "50")
 
         // A flush point (clearing the queue resets the player) writes at once.
