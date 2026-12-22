@@ -304,3 +304,26 @@ Pass 4 adds no new tables and no new GRDB migration.
 | `youtube_auth` | JSON object (`YouTubeAuth`): `{"cookies": [{"name","value","domain","path","expiresAt"?,"secure"}], "accountName"?, "email"?, "channelID"?, "updatedAt"}` | `YouTubeAuthController` (`Core/Providers/YouTube/YouTubeAuth.swift`) | Snapshot of youtube.com/google.com cookies from the WKWebView sign-in (needs `SAPISID` or `__Secure-3PAPISID` for `SAPISIDHASH`). Cleared by `signOut()` or `handleRejected()`. Not a GRDB table. |
 
 Pass 5 adds no new tables and no new GRDB migration.
+
+## Pass 6 — migration v2, lyrics cache, history, local playlists
+
+Additive GRDB migration `"v2"` (after `"v1"`, idempotent):
+
+```sql
+CREATE TABLE lyrics_cache (
+    track_id TEXT PRIMARY KEY,     -- "m2:" + Track.id (matcher version prefix)
+    lyrics_json TEXT,              -- NULL = negative (not found) cache, 24 h TTL
+    fetched_at INTEGER NOT NULL    -- unix seconds
+);
+```
+
+- `lyrics_cache`: positive rows (`lyrics_json` = `Lyrics` JSON) never expire; rows
+  with NULL `lyrics_json` expire after 24 h. Written by `LyricsService`
+  (`Core/Lyrics/LyricsService.swift`); keys with other prefixes are ignored.
+- `plays` (from v1): now written by `HistoryStore.record` when playback reaches
+  `min(duration/2, 30)` s on a queue entry; rows older than 30 days are pruned.
+  Smart playlist ids (not rows): `RYOTUNES_ON_REPEAT`, `RYOTUNES_RECENTLY_PLAYED`,
+  `RYOTUNES_REDISCOVER`.
+- `local_playlists` / `local_playlist_tracks` (from v1): now used by
+  `PlaylistStore`; playlist ids `RYOTUNES_LOCAL_PLAYLIST:` + 24 hex chars;
+  positions rewritten 0..n-1 on remove/reorder; `updated_at` touched on change.

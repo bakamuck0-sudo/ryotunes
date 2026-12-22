@@ -866,3 +866,183 @@ struct RadioStation: Codable, Equatable, Sendable {
 - radio (@fixer): Core/Providers/Radio/**, RyotunesTests/RadioTests.swift
 - design (@designer): UI/RadioView.swift, UI/NowPlayingView.swift, Design/** (if needed), ios/DESIGN.md
 - PERSISTENCE.md `youtube_auth` key: orchestrator.
+
+## Pass 6 contract — Lyrics + history + local playlists
+
+Scope: lyrics service (LRCLIB + lrc.red, LRC/TTML/plain parsing, matching, GRDB v2
+lyrics cache) with a Now Playing lyrics panel; play history (plays table) with
+"Recently played" / smart playlists; local playlists (local_playlists /
+local_playlist_tracks) with CRUD + reorder + add-to-playlist UI.
+Go references: `internal/lyrics/{service,providers,lrcred,parse,match,clean}.go`,
+`internal/store/{plays,local,playlists}.go`, `internal/queue/events.go`.
+
+### GRDB migration v2 (Core/Store/AppDatabase.swift)
+
+Additive migration `"v2"` (idempotent, runs after `"v1"`):
+```sql
+CREATE TABLE lyrics_cache (
+    track_id TEXT PRIMARY KEY,     -- "m2:" + Track.id (matcher version prefix)
+    lyrics_json TEXT,              -- NULL = negative (not found) cache
+    fetched_at INTEGER NOT NULL    -- unix seconds
+);
+```
+Positive rows never expire; negative rows expire after 24 h. Document in
+`ios/PERSISTENCE.md` (v2 migration section). Existing `plays`,
+`local_playlists`, `local_playlist_tracks` tables from v1 are now used.
+
+### Lyrics (ios/Ryotunes/Core/Lyrics/)
+
+```swift
+struct LyricsWord: Codable, Equatable, Sendable { let text: String; let startMS: Int?; let endMS: Int? }
+struct LyricsLine: Codable, Equatable, Sendable {
+    let timeMS: Int?; let endTimeMS: Int?; let text: String; let words: [LyricsWord]
+}
+struct Lyrics: Codable, Equatable, Sendable {
+    let source: String            // "LRCLIB", "lrc.red", "Local file"
+    let synced: Bool
+    let instrumental: Bool
+    let lines: [LyricsLine]
+}
+```
+- `LyricsParser` (enum, pure static):
+  - `parseLRC(_:)` — `[mm:ss]`, `[mm:ss.x]`, `[mm:ss.xx]`, `[mm:ss.xxx]`
+    (fraction digits 1→×100, 2→×10, 3→ms), multiple stamps per line, `[offset:±ms]`
+    global shift, metadata tags `[ar:…]` skipped, empty-text cues kept, stable sort
+    by time; enhanced LRC `<mm:ss.xx>` word boundaries → `words`;
+  - `parseTTML(_:)` — XML scan: `<p begin end>` line, `<span begin end>` word,
+    `<br>` newline, `<body dur>` duration; times as `ms`, seconds, `hh:mm:ss(.f)`
+    or LRC `mm:ss.xx`;
+  - `parsePlain(_:)` — split lines, trim right, `synced=false`;
+  - `parseInstrumental()` helper if needed; `synced` = any line has timeMS.
+- `LyricsMatcher` (enum, pure static): `normalize(_:)` (lowercase → NFKD
+  (`decomposedStringWithCompatibilityMapping`) → drop combining marks → keep
+  letters/digits, collapse others to single space); `cleanTitle(_:)` (strip
+  ` - Topic`/`VEVO`, bracketed decoration `()[]【】`, trailing ` - `/` | ` decoration,
+  `feat.`/`ft.` tails, tempo words slowed/reverb/nightcore/daycore/8d/sped up →
+  variant); `artistsOverlap(_:_:)`; `durationTolerance = 5` s; `variantRatio`
+  0.6…1.5 (retime lines/words by ratio or drop timing if out of range);
+  `diceSimilarity(_:_:)` for lrc.red titles (≥ 0.72).
+- `LyricsService` (actor): `init(db: AppDatabase, session: URLSession = .shared, now: @escaping @Sendable () -> Date = { Date() })`;
+  `func lyrics(for track: Track) async -> Lyrics?`:
+  1. Local track (`.local`): read `<base>.lrc` then `<base>.txt` beside the audio
+     file under `LocalPaths.musicRoot` (size cap 512 KiB); parse (LRC if it has
+     timestamps, else plain); source "Local file".
+  2. Cache: `lyrics_cache` key `"m2:" + track.id`; positive → decode; negative
+     within 24 h → nil.
+  3. Remote tier 1 (4 s budget, concurrent race via task group): LRCLIB
+     `GET https://lrclib.net/api/get?track_name=<title>&artist_name=<first artist>[&album_name=<album>][&duration=<int>]`
+     (404 = no result; JSON `{instrumental, plainLyrics, syncedLyrics}`; UA
+     `Ryotunes/1.0.0 (iOS)`; honor 429 `Retry-After` via shared backoff date) and
+     lrc.red `GET https://lrc.red/search.json?q=<title firstArtist>` →
+     `{hits:[{isrc,title,artist,album,duration}]}` → pick best (ISRC `^[A-Z0-9]{12}$`,
+     artist overlap, variant-word match, dice ≥ 0.72, duration slack 4 s, prefer
+     exact title / non-byModel / album match) → top 2 → `GET /s/{isrc}.ttml` else
+     `/s/{isrc}.lrc`; first synced or instrumental result wins and cancels peers;
+     plain results kept as fallback.
+  4. Tier 2: LRCLIB `GET /api/search?track_name&artist_name` fuzzy (synced
+     candidates first, then plain).
+  5. Store definitive results in `lyrics_cache` (positive; negative only when every
+     source definitively found nothing). Overall budget ~12 s; network errors → nil.
+  - No Boidu (401 in 2026), no NetEase/QQ/Kugou, no YouTube lyrics in pass 6.
+- Tests `LyricsTests.swift` (offline URLProtocol stub, own stub class name):
+  parsers (LRC variants/multi-stamp/offset/metadata/sort/enhanced words, TTML
+  p/span/br/dur/time formats, plain), matcher (normalize/clean/variant/dice/
+  overlap/duration), service (LRCLIB hit parsed+cached; 404 + lrc.red TTML hit;
+  race with LRCLIB synced wins over slow lrc.red plain; fuzzy search fallback;
+  local .lrc beside track; cache hit avoids network; negative cache 24 h TTL;
+  no result → nil; 429 backoff respected).
+
+### History (ios/Ryotunes/Core/Store/HistoryStore.swift)
+
+```swift
+final class HistoryStore: Sendable {
+    init(db: AppDatabase)
+    func record(_ track: Track)                       // INSERT plays(track_id, played_at, song_json); prune > 30 days
+    func recentUnique(since: Date, limit: Int) -> [Track]     // newest first, dedup by track_id
+    func topPlays(since: Date, limit: Int) -> [Track]         // count desc, latest play desc
+    func rediscover(olderThan: Date, newerThan: Date, limit: Int) -> [Track] // latest play in window, oldest first
+    func clear()
+}
+```
+- `record` skips empty ids and radio tracks (`RYOTUNES_RADIO:` prefix / `.radio`).
+- Smart playlist ids: `RYOTUNES_ON_REPEAT` (topPlays 30 d, 100),
+  `RYOTUNES_RECENTLY_PLAYED` (recentUnique 7 d, 100), `RYOTUNES_REDISCOVER`
+  (rediscover window 14 d…7 d ago, 100) — constants in `HistoryStore`.
+- `PlaybackController`: add `var onTrackPlayed: ((Track) -> Void)?` (called on
+  MainActor); fire **once per queue entry load** when playback position reaches
+  `min(duration / 2, 30)` seconds (30 s when duration unknown) while playing;
+  reset the per-entry flag in `loadCurrentEntry`; expose pure
+  `nonisolated static func playedThreshold(duration: Double) -> Double` for tests.
+- `AppEnvironment`: `let history: HistoryStore`; wire
+  `playback.onTrackPlayed = { [history] track in history.record(track) }`.
+
+### Local playlists (ios/Ryotunes/Core/Store/PlaylistStore.swift)
+
+```swift
+struct DevicePlaylist: Identifiable, Equatable, Sendable {
+    let id: String; var title: String; let createdAt: Date; var updatedAt: Date; var trackCount: Int
+}
+final class PlaylistStore: Sendable {
+    init(db: AppDatabase)
+    func playlists() -> [DevicePlaylist]               // updated_at DESC, title NOCASE
+    func create(title: String) throws -> DevicePlaylist   // id "RYOTUNES_LOCAL_PLAYLIST:" + 24 hex; title trimmed ≤ 150 chars, non-empty
+    func rename(id: String, title: String) throws
+    func delete(id: String) throws
+    func tracks(in id: String) -> [Track]              // ORDER BY position, decode song_json
+    func add(_ track: Track, to id: String) throws     // INSERT OR IGNORE, position = MAX+1, touch updated_at
+    func remove(trackID: String, from id: String) throws  // compact positions
+    func reorder(id: String, from: Int, to: Int) throws   // rewrite positions 0..n-1 in a tx, touch updated_at
+}
+```
+- `AppEnvironment`: `let playlists: PlaylistStore`.
+- Tests `HistoryTests.swift`: migration v2 creates `lyrics_cache` (and v1→v2 on
+  existing DB); history record/prune/skip radio/recentUnique dedupe+order+limit/
+  topPlays/rediscover/clear; playlist create/rename/delete/add dedupe/remove
+  compaction/reorder/order/updated_at/trackCount; `playedThreshold` values.
+
+### UI (ios/Ryotunes/UI/, Design/)
+
+- **NowPlayingView lyrics panel**: a Lithic "Lyrics" plaque/icon button (near the
+  like button / transport). Opens a lyrics sheet (full-screen cover or expandable
+  panel, designer's call): loading seal ("Looking for lyrics…"); synced view —
+  `ScrollViewReader` list of lines, active line = last with `timeMS <= position*1000`,
+  active line highlighted in accent/ink, auto-scroll to active line when index
+  changes (no animation under reduce motion), tap line → `env.playback.seek(to:)`;
+  unsynced — centered plain text + caption "Not synced"; instrumental — "Instrumental";
+  no result — "No lyrics found for “Title”"; source caption ("LRCLIB" / "lrc.red" /
+  "Local file"); close control. Load via `env.lyrics.lyrics(for:)` on track change
+  (`.task(id: track.id)`), cache result in @State; update highlight from
+  `env.playback.position` without heavy work per tick.
+- **LibraryView**: add sections above/below local music (keep existing local +
+  provider library sections):
+  * "Recently played" (from `env.history.recentUnique(since: now-7d, limit: 10)`):
+    rows (LithicTrackRow) when non-empty, tap plays from index; hidden when empty.
+  * "Playlists": device playlists as browse cards (→ `LocalPlaylistDetailView`),
+    smart playlists cards ("On Repeat", "Recently Played", "Rediscover" →
+    `SmartPlaylistView`), plus "New playlist" plaque (title dialog → create →
+    open/refresh).
+  * Local track context menu: add "Add to playlist…" → sheet/dialog listing device
+    playlists + "New playlist…" → `playlists.add(track, to:)` → placard.
+- **LocalPlaylistDetailView** (new, pushed via NavigationStack + BrowseRoute or its
+  own route): header (title, count, "Play all"), LithicTrackRow list (tap plays
+  from index; context menu Play next / Add to queue / Remove from playlist),
+  Edit/reorder (`.onMove` → `reorder`), rename (dialog), delete (confirm dialog →
+  delete + pop), empty state ("This playlist is empty — add songs from your library
+  or Now Playing."). Loading not needed (local DB sync).
+- **SmartPlaylistView** (new): loads tracks via `env.history` for the chosen smart id
+  (topPlays / recentUnique / rediscover), same layout as playlist detail (no
+  rename/delete/reorder).
+- **NowPlayingView**: add "Add to playlist" affordance (e.g. in a menu/plaque near
+  like/lyrics) for local tracks (or all tracks: device playlists can hold any Track
+  — allow adding any current track).
+- Update `ios/DESIGN.md`.
+
+### Pass 6 lanes (disjoint scopes)
+
+- lyrics (@fixer): Core/Lyrics/**, Core/Store/AppDatabase.swift (migration v2),
+  RyotunesTests/LyricsTests.swift
+- history (@fixer): Core/Store/HistoryStore.swift, Core/Store/PlaylistStore.swift,
+  Core/Playback/PlaybackController.swift (onTrackPlayed hook + playedThreshold),
+  App/AppEnvironment.swift, RyotunesTests/HistoryTests.swift
+- design (@designer): UI/**, Design/** (if needed), ios/DESIGN.md
+- PERSISTENCE.md v2 migration + tables: orchestrator.
