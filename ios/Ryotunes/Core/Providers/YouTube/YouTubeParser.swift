@@ -566,11 +566,20 @@ enum YouTubeParser {
     }
 
     /// Prepends `VL` to playlist ids when missing. Album browse ids (`MPRE…`)
-    /// are complete on their own and are browsed without `VL`.
+    /// are complete on their own and are browsed without `VL`; `OLAK…` album
+    /// ids are browsed as `VLOLAK…` (see `isAlbumBrowseID`).
     static func normalizePlaylistID(_ id: String) -> String {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("VL") || trimmed.hasPrefix("MPRE") { return trimmed }
         return "VL" + trimmed
+    }
+
+    /// True for album browse ids: `MPRE…` and `OLAK…`, ignoring an optional
+    /// leading `VL` (`normalizePlaylistID` turns `OLAK…` into `VLOLAK…`).
+    static func isAlbumBrowseID(_ id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.hasPrefix("VL") ? String(trimmed.dropFirst(2)) : trimmed
+        return base.hasPrefix("MPRE") || base.hasPrefix("OLAK")
     }
 
     /// Parses a playlist/album browse response. Returns nil for a blank page
@@ -586,7 +595,7 @@ enum YouTubeParser {
         if title.isEmpty && cover == nil && tracks.isEmpty && (token ?? "").isEmpty {
             return nil
         }
-        if id.hasPrefix("MPRE") {
+        if isAlbumBrowseID(id) {
             applyAlbumHeader(to: &tracks, root: root, cover: cover, title: title)
         }
         return PlaylistPage(

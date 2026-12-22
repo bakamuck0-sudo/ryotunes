@@ -77,6 +77,10 @@ final class SoundCloudAuthController {
     private let settings: SettingsStore
     private let session: URLSession
 
+    /// Background `soundcloud.com` cookie deletion started by `signOut()` or
+    /// `handleRejected()`; `signIn()` awaits it before presenting the sheet.
+    @ObservationIgnored private var cookieClearingTask: Task<Void, Never>?
+
     /// Loads the persisted `soundcloud_auth` blob, if any.
     /// - Parameters:
     ///   - settings: Settings store used to read/write `soundcloud_auth`.
@@ -103,16 +107,30 @@ final class SoundCloudAuthController {
     }
 
     /// Clears the stored authorization and removes `soundcloud.com` cookies
-    /// from the default website data store.
+    /// from the default website data store. State and the settings key are
+    /// cleared synchronously; cookie deletion runs in the background and the
+    /// next `signIn()` awaits it before presenting the sheet.
     func signOut() {
         clearState()
-        Task { await Self.clearSoundCloudCookies() }
+        scheduleCookieClear()
     }
 
     /// SoundCloud refused the stored token (401/403 on a personal request):
-    /// drop it so the UI flips back to signed out.
+    /// drop it so the UI flips back to signed out, and clear the browser
+    /// cookies so a stale `oauth_token` cannot trap the next sign-in.
     func handleRejected() {
         clearState()
+        scheduleCookieClear()
+    }
+
+    /// Starts deleting `soundcloud.com` cookies, chained after any clear
+    /// already in flight, and stores the task for the next `signIn()`.
+    private func scheduleCookieClear() {
+        let previous = cookieClearingTask
+        cookieClearingTask = Task {
+            if let previous { await previous.value }
+            await Self.clearSoundCloudCookies()
+        }
     }
 
     private func clearState() {
@@ -142,16 +160,19 @@ final class SoundCloudAuthController {
     ///
     /// Decodes the middle base64url segment (padded as needed) and reads
     /// `exp` (seconds since 1970), `client_id`/`azp` and `sub`. Returns `nil`
-    /// for malformed tokens, missing `exp`, or tokens already expired at
-    /// `now`. The username is left empty and the user id falls back to `sub`;
-    /// `signIn()` fills both from `GET /me`.
+    /// for malformed tokens, missing `exp`, or tokens that expire within the
+    /// 30 s expiry margin at `now` (so a nearly-expired cookie is ignored and
+    /// polling continues for a fresh one). The username is left empty and the
+    /// user id falls back to `sub`; `signIn()` fills both from `GET /me`.
     nonisolated static func auth(
         fromOAuthToken token: String,
         clientID: String,
         now: Date = Date()
     ) -> SoundCloudAuth? {
         guard let claims = decodeTokenClaims(token) else { return nil }
-        guard claims.expiresAt > now else { return nil }
+        guard claims.expiresAt > now.addingTimeInterval(SoundCloudAuthDefaults.expiryMargin) else {
+            return nil
+        }
         // Mirror Go `subjectUserID`: only a numeric `sub` is a user id.
         let numericSubject = claims.subject.flatMap { subject -> String? in
             guard !subject.isEmpty,
@@ -234,6 +255,14 @@ final class SoundCloudAuthController {
     ///   5 minutes or the proving request cannot reach SoundCloud; other
     ///   `ProviderError`s mapped from the `GET /me` response.
     func signIn() async throws {
+        // A stale `oauth_token` cookie from an earlier session must never be
+        // presented to the sign-in page: await any pending sign-out cleanup
+        // and clear `soundcloud.com` cookies before showing the sheet.
+        let pendingClear = cookieClearingTask
+        cookieClearingTask = nil
+        if let pendingClear { await pendingClear.value }
+        await Self.clearSoundCloudCookies()
+
         guard let presenter = Self.topViewController(), presenter.view.window != nil else {
             throw ProviderError.unavailable
         }
@@ -273,9 +302,13 @@ final class SoundCloudAuthController {
                     adopt(resolved)
                     return
                 case .rejected:
-                    // A stale cookie from an earlier session: keep waiting for
-                    // the browser to replace it with a fresh token.
+                    // A stale cookie from an earlier session: remember the
+                    // refused token, delete the SoundCloud cookies so the
+                    // same value cannot be picked again, and reload the
+                    // sign-in page so the login form is actually shown.
                     rejectedTokens.insert(token)
+                    await Self.clearSoundCloudCookies()
+                    sheet.reloadSignInPage()
                 }
             }
 
@@ -372,19 +405,31 @@ final class SoundCloudAuthController {
         domain.lowercased().contains("soundcloud.com")
     }
 
-    /// The most recent non-empty `oauth_token` cookie for `soundcloud.com`.
-    static func oauthToken(from cookies: [HTTPCookie]) -> String? {
-        for cookie in cookies.reversed() where cookie.name == "oauth_token" {
+    /// The non-empty `oauth_token` cookie for `soundcloud.com` with the latest
+    /// `expiresDate`. `getAllCookies` order is unspecified, so the expiry is
+    /// compared explicitly; a session cookie (no `expiresDate`) never shadows
+    /// a dated cookie but is still adopted when it is the only candidate.
+    nonisolated static func oauthToken(from cookies: [HTTPCookie]) -> String? {
+        var best: (value: String, expires: Date)?
+        for cookie in cookies where cookie.name == "oauth_token" {
             guard isSoundCloudCookieDomain(cookie.domain) else { continue }
             let value = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty {
-                return cookie.value
+            guard !value.isEmpty else { continue }
+            let expires = cookie.expiresDate ?? .distantPast
+            if let current = best {
+                if expires > current.expires {
+                    best = (cookie.value, expires)
+                }
+            } else {
+                best = (cookie.value, expires)
             }
         }
-        return nil
+        return best?.value
     }
 
-    private static func clearSoundCloudCookies() async {
+    /// Deletes every `soundcloud.com` cookie from the default (persistent)
+    /// website data store shared with the sign-in `WKWebView`.
+    static func clearSoundCloudCookies() async {
         let store = WKWebsiteDataStore.default().httpCookieStore
         let cookies = await allCookies()
         for cookie in cookies where isSoundCloudCookieDomain(cookie.domain) {
@@ -481,6 +526,13 @@ private final class SoundCloudSignInSheet: NSObject, WKNavigationDelegate, UIAda
     func currentOAuthToken() async -> String? {
         let cookies = await SoundCloudAuthController.allCookies()
         return SoundCloudAuthController.oauthToken(from: cookies)
+    }
+
+    /// Reloads the sign-in page after a rejected cookie was deleted, so the
+    /// login form is shown instead of the stale authenticated session.
+    func reloadSignInPage() {
+        guard !isClosed else { return }
+        webView?.load(URLRequest(url: SoundCloudAuthDefaults.signInURL))
     }
 
     /// Dismisses the sheet and wakes any waiter. Idempotent.

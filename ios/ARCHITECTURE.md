@@ -513,3 +513,173 @@ Guest only (sign-in deferred to pass 4): `library()` throws `.signInRequired`,
 - youtube (@fixer): Core/Providers/YouTube/**, RyotunesTests/YouTubeTests.swift (+ Fixtures)
 - design (@designer): UI/**, Design/**, ios/DESIGN.md
 - PERSISTENCE.md: keys `soundcloud_auth`, `youtube_visitor_data` documented by the orchestrator.
+
+## Pass 4 contract — TIDAL provider + library UI
+
+Scope: TIDAL provider (device-code OAuth, search/browse, BTS FLAC playback,
+library, rate, home), TIDAL sign-in UI in Settings, and provider library
+sections in the Library place (SoundCloud likes/playlists, TIDAL favorites).
+Go reference: `internal/provider/tidal/{auth.go,tidal.go,stream.go,models.go}`.
+
+### Auth (ios/Ryotunes/Core/Providers/Tidal/TidalAuth.swift)
+
+```swift
+struct TidalAuth: Codable, Equatable, Sendable {
+    // snake_case CodingKeys matching Go's tidal_auth JSON blob
+    let accessToken: String        // access_token
+    let refreshToken: String?      // refresh_token
+    let expiresAt: Int64           // expires_at (unix seconds)
+    let userID: UInt64             // user_id
+    let countryCode: String        // country_code (default "US")
+    let entitlement: String        // "standard" | "hires"
+    let username: String?          // username
+    let profileName: String?       // profile_name
+    var isExpired: Bool { ... }    // expiresAt <= now + 60
+}
+
+struct TidalDeviceCode: Equatable, Sendable {
+    let deviceCode: String
+    let userCode: String
+    let verificationURI: String          // "https://..." (prefixed if bare)
+    let verificationURIComplete: String? // preferred link for the UI
+    let expiresIn: Int                   // seconds (default 300)
+    let interval: Int                    // polling interval (>= 1 s)
+}
+```
+Stored as JSON in settings key `tidal_auth`. A stored auth without a non-empty
+`refresh_token` is not signed in (drop it on load).
+
+```swift
+@MainActor @Observable final class TidalAuthController {
+    private(set) var auth: TidalAuth?
+    private(set) var pendingCode: TidalDeviceCode?
+    private(set) var isSigningIn: Bool
+    var isSignedIn: Bool { auth != nil }
+    var displayName: String? { auth?.profileName ?? auth?.username }
+    init(settings: SettingsStore, session: URLSession = .shared)
+    func currentAuth() -> TidalAuth?          // stored auth (may be near expiry; client refreshes)
+    func startSignIn() async throws           // POST device_authorization → sets pendingCode
+    func pollForToken() async throws          // polls token endpoint every interval until expiresIn
+    func cancelSignIn()                       // stops polling, clears pendingCode
+    func signOut()                            // clears tidal_auth + state
+    func handleRejected()                     // invalid_grant/access_denied → clear
+    func persist(_ auth: TidalAuth)           // adopt/refresh write-through
+    // test seam: adopt(_ auth: TidalAuth), pure token-response decoding helpers
+}
+```
+Device flow (Go `auth.go:200-278`): device client `fX2JxdmntZWK0ixT` / secret
+`1Nn9AfDAjxrgJFJbKNWLeAyKGVGmINuXPPLHVXAvxAg=`, scope `r_usr w_usr`,
+`POST https://auth.tidal.com/v1/oauth2/device_authorization` (form client_id, scope)
+→ deviceCode/userCode/verificationUri/verificationUriComplete/expiresIn/interval;
+`POST https://auth.tidal.com/v1/oauth2/token` (form client_id, client_secret,
+device_code, grant_type=urn:ietf:params:oauth:grant-type:device_code, scope) →
+`authorization_pending` / `slow_down` keep polling (respect interval, add delay on
+slow_down), `expired_token` → stop with error, success → `access_token`,
+`refresh_token?`, `expires_in?` (default 3600), `user{userId,countryCode,username}`
+→ `adopt` (expiresAt = now + expires_in, countryCode default "US", entitlement
+"standard"), then GET `/users/{uid}?countryCode=` for `profileName`, persist.
+Cancel → `CancellationError`; timeout → error. Polling must stop if `cancelSignIn()`
+or `signOut()` is called.
+
+### Client (ios/Ryotunes/Core/Providers/Tidal/TidalClient.swift)
+
+Actor; base `https://api.tidal.com/v1`; every request: `Authorization: Bearer
+<access_token>`, `User-Agent` (e.g. `Ryotunes/1.0.0 (iOS)`), query
+`countryCode=<auth.countryCode>`; `get`, `postForm`, `delete`.
+- Token refresh single-flight when `expiresAt <= now + 60` (or on 401): POST token
+  form `grant_type=refresh_token`, `refresh_token`, `scope`, `client_id`,
+  `client_secret`; persist rotated token before use; missing refresh_token in
+  response keeps the old one; `invalid_grant`/`access_denied` → `onRejected()` +
+  `.signInRequired`; `invalid_client`/`unauthorized_client` → keep token, `.http(status)`;
+  transient 5xx/URLError → `.offline` (do not sign out).
+- 401: parse body `subStatus`; refresh + retry once only for `11001, 11002, 11003,
+  11101, 6001` or missing subStatus; second 401 → `.signInRequired` (if refresh
+  failed) or `.http(401)`; other subStatus (e.g. 4005) → `.http(status)`/`.unavailable`.
+- 404 → `.notFound`; 429 → bounded retry then `.http(429)`; 5xx/URLError → `.offline`.
+- Signed out → catalogue calls throw `.signInRequired` (Go requires auth for search too).
+- `init(clientID:auth:onAuthRejected:onPersist:session:apiBase:authBase:)` with
+  `auth: @Sendable () async -> TidalAuth?`, `onAuthRejected: @Sendable () async -> Void`,
+  `onPersist: @Sendable (TidalAuth) async -> Void` (defaults for tests).
+
+### Provider (ios/Ryotunes/Core/Providers/Tidal/TidalProvider.swift)
+
+`final class TidalProvider: MusicProvider, Sendable`, `id = .tidal`,
+`init(settings:session:auth:onAuthRejected:onPersist:)` convenience + `init(client:)`
+for tests. IDs: `tidal:track:<n>`, `tidal:artist:<n>`, `tidal:album:<n>`,
+`tidal:playlist:<uuid>`, `tidal:mix:<id>`. Track mapping: artists = names,
+artistID = `tidal:artist:<first.id>`, album/albumID from `album{id,title}`,
+duration = seconds, thumbnail = cover 320, source `.tidal`; cover URL
+`https://resources.tidal.com/images/<cover with "-"→"/">/<size>x<size>.jpg`
+(320 cards/rows, 1280 page headers).
+- `search(_:kind:offset:limit:)`: GET `/search?query=&limit=&offset=` → tracks;
+  `next` token (e.g. base64url JSON `{query, offset}`) when `offset+count < total`;
+  `searchMore(token)`; other kinds → empty SearchPage.
+- `track(id:)`: GET `/tracks/{n}`.
+- `playlist(id:)` dispatch: `tidal:album:<n>` → GET `/albums/{n}` + `/albums/{n}/tracks`
+  (all pages, limit=100) → PlaylistPage (subtitle "Artist · Album · YYYY", cover 1280);
+  `tidal:playlist:<uuid>` → `/playlists/{uuid}` + `/playlists/{uuid}/tracks`;
+  `tidal:mix:<id>` → `/mixes/{id}` + `/mixes/{id}/items`.
+- `artist(id:)`: `/artists/{n}` + `/artists/{n}/toptracks?limit=20` +
+  `/artists/{n}/albums?limit=50` → ArtistPage (albums as `.album` BrowseItems).
+- `related(trackID:)`: GET `/tracks/{n}/radio?limit=20` (exclude seed).
+- `home()`: signed out → `[]`; signed in → shelves from `library()` ("Your playlists",
+  "Your tracks" as `.song` cards, "Your albums") + "Mixes for you" from
+  `/pages/home?deviceType=BROWSER` (walk JSON for mix entries).
+- `resolveStream(_:)`: GET `/tracks/{n}/playbackinfopostpaywall?audioquality=LOSSLESS&
+  playbackmode=STREAM&assetpresentation=FULL&immersiveaudio=false&countryCode=XX`;
+  reject `assetPresentation` present and ≠ FULL; base64-decode `manifest`:
+  - `application/vnd.tidal.bts`: JSON `{urls, codecs, encryptionType, keyId}`; reject
+    `.unavailable` if encryptionType non-empty/≠"NONE" or keyId non-empty; return
+    `StreamInfo(url: first non-empty url, headers: [:], codec: codecs ?? "flac", expiresAt: nil)`.
+  - `application/dash+xml`: reject `.unavailable` in pass 4 (DASH→HLS custom-scheme
+    shim deferred; document in code). Reject ContentProtection manifests.
+  - missing/unknown mime or no url → `.unavailable`.
+- `library()`: requires auth else `.signInRequired`: `/users/{uid}/favorites/tracks`,
+  `/favorites/albums`, `/users/{uid}/favorites/artists`, `/users/{uid}/playlists`
+  (all pages limit=100; favorites items are `{created, item}` envelopes).
+- `rate(trackID:rating:)`: `.liked` → POST `/users/{uid}/favorites/tracks` form
+  `trackIds=<n>`; `.none` → DELETE `/users/{uid}/favorites/tracks/<n>`; `.disliked` →
+  `.unsupported`; signed out → `.signInRequired`.
+- `AppEnvironment` gains `let tidalAuth: TidalAuthController` and registers
+  `TidalProvider(settings:auth:onAuthRejected:onPersist:)` after SoundCloud and YouTube.
+
+### UI (ios/Ryotunes/UI/, Design/)
+
+- **Settings**: TIDAL account section (same Lithic pattern as SoundCloud):
+  signed out → "Sign in to TIDAL" plaque → `startSignIn()`; while `pendingCode != nil`
+  show the user code in large mono type, a link/plaque to open
+  `verificationURIComplete ?? verificationURI` (`UIApplication.shared.open`), a lapis
+  working seal + "Waiting for TIDAL…", and Cancel (`cancelSignIn`); `pollForToken()`
+  in a Task; success → placard "Signed in as …", failure → dialog, CancellationError
+  silent. Signed in → display name, country/quality label ("Lossless"), Sign out.
+- **Library place**: keep "On this iPhone" (local tracks) and add provider library
+  sections: when `env.soundCloudAuth.isSignedIn` → load `provider(.soundcloud).library()`
+  and show "Liked on SoundCloud" (tracks via LithicTrackRow) + playlists/albums cards
+  pushing PlaylistDetailView (reuse NavigationStack + BrowseRoute pattern from Home);
+  when `env.tidalAuth.isSignedIn` → `provider(.tidal).library()` → "Liked on TIDAL" +
+  albums/playlists; signed-out providers show a quiet "Sign in … in Settings" line
+  (no fake data). Loading/error/empty states per section; pull-to-refresh reloads
+  both local and provider libraries. Import/delete flows for local stay unchanged.
+- **NowPlaying / rows (optional if cheap)**: like/rate plaque when the current track's
+  provider is signed in, calling `provider.rate(trackID:rating:)` (liked ↔ none).
+- Update `ios/DESIGN.md`.
+
+### Tests (ios/RyotunesTests/TidalTests.swift)
+
+Offline fixtures + URLProtocol stub (own stub class name): auth JSON decode/encode
+snake_case, device_authorization decode, token polling pending→slow_down→success,
+expired_token, adopt (expires_at, countryCode default), refresh on near-expiry
+(rotated token persisted), invalid_grant → `.signInRequired` + rejected callback,
+401 subStatus table (refresh+retry vs plain error), 404/429/5xx mapping, search
+fixtures + next token, album/playlist/mix dispatch via `playlist(id:)`, artist,
+related radio, library favorites envelopes + pagination, rate POST/DELETE/unsupported,
+home shelves signed in/out, BTS manifest decode (direct FLAC URL, reject encryptionType/
+keyId, reject non-FULL), DASH → `.unavailable`, ID/cover URL mapping, provider error
+mapping.
+
+### Pass 4 lanes (disjoint scopes)
+
+- tidal (@fixer): Core/Providers/Tidal/**, RyotunesTests/TidalTests.swift,
+  App/AppEnvironment.swift
+- design (@designer): UI/**, Design/**, ios/DESIGN.md
+- PERSISTENCE.md `tidal_auth` key + GRDB migration notes: orchestrator.

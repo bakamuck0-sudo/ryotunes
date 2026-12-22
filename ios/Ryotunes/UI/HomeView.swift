@@ -38,6 +38,7 @@ struct HomeView: View {
     ]
     @State private var hasStartedLoad = false
     @State private var loadGeneration = 0
+    @State private var retryGenerations: [ProviderID: Int] = [:]
     @State private var loadTask: Task<Void, Never>?
     @State private var pendingSongID: String?
 
@@ -408,12 +409,20 @@ struct HomeView: View {
 
     @MainActor
     private func retry(_ provider: ProviderID) {
+        // Per-provider generation: a second retry for the same provider
+        // supersedes the first (out-of-order results are dropped), while a
+        // retry for the other provider does not invalidate this one. Full
+        // loads still invalidate every retry through `loadGeneration`.
+        let token = (retryGenerations[provider] ?? 0) &+ 1
+        retryGenerations[provider] = token
         providerStates[provider] = .loading
         let registry = env.providers
         let gen = loadGeneration
         Task { @MainActor in
             let outcome = await HomeView.fetchHome(providerID: provider, registry: registry)
-            guard !Task.isCancelled, gen == loadGeneration else { return }
+            guard !Task.isCancelled,
+                  gen == loadGeneration,
+                  retryGenerations[provider] == token else { return }
             apply(outcome, to: provider)
         }
     }

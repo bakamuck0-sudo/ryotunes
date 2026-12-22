@@ -1,5 +1,25 @@
+import Dispatch
 import Foundation
 import JavaScriptCore
+
+/// Thread-safe box used to hand a `String?` back from the evaluation worker
+/// thread to `evaluateWithTimeout` without sharing mutable state.
+private final class YTEvaluationResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+
+    func store(_ result: String?) {
+        lock.lock()
+        value = result
+        lock.unlock()
+    }
+
+    func load() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
 
 // MARK: - Analysis result
 
@@ -57,6 +77,8 @@ actor YouTubeCipherSolver {
     static let playerUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     static let iframeAPIURL = URL(string: "https://www.youtube.com/iframe_api")!
     static let cacheTTL: TimeInterval = 6 * 60 * 60
+    /// Hard per-evaluation timeout (a bad player bundle must not wedge the solver).
+    static let evaluationTimeout: TimeInterval = 5
 
     // MARK: Regex patterns (mirror cipher.go)
 
@@ -140,18 +162,19 @@ actor YouTubeCipherSolver {
         let exportName = useSignature ? "_sig" : "_n"
         let script = try await ensureScript(force: false)
         let source = useSignature ? script.sigSource : script.nSource
-        if !source.isEmpty, let output = Self.evaluate(source: source, functionName: exportName, input: input) {
+        if !source.isEmpty, let output = Self.evaluateWithTimeout(source: source, functionName: exportName, input: input) {
             return output
         }
-        // Evaluation failed (missing export, JS exception, stale player JS):
-        // invalidate the cache and retry once with a freshly fetched bundle.
+        // Evaluation failed or timed out (missing export, JS exception, stale
+        // player JS): invalidate the cache and retry once with a freshly
+        // fetched bundle.
         invalidate()
         let fresh = try await ensureScript(force: true)
         let freshSource = useSignature ? fresh.sigSource : fresh.nSource
         guard !freshSource.isEmpty else {
             throw ProviderError.decoding("YouTube player JS transform not found")
         }
-        guard let output = Self.evaluate(source: freshSource, functionName: exportName, input: input) else {
+        guard let output = Self.evaluateWithTimeout(source: freshSource, functionName: exportName, input: input) else {
             throw ProviderError.decoding("YouTube cipher evaluation failed")
         }
         return output
@@ -174,6 +197,33 @@ actor YouTubeCipherSolver {
             return nil
         }
         return output
+    }
+
+    /// Runs `evaluate` on a worker thread and waits at most `timeout` seconds
+    /// for it. A bad player bundle that loops forever is abandoned instead of
+    /// wedging the actor; `nil` lets the caller invalidate the cache and retry
+    /// once with a fresh download.
+    static func evaluateWithTimeout(
+        source: String,
+        functionName: String,
+        input: String,
+        timeout: TimeInterval = YouTubeCipherSolver.evaluationTimeout
+    ) -> String? {
+        let box = YTEvaluationResultBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let output = YouTubeCipherSolver.evaluate(
+                source: source,
+                functionName: functionName,
+                input: input
+            )
+            box.store(output)
+            semaphore.signal()
+        }
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            return nil
+        }
+        return box.load()
     }
 
     // MARK: - Loading / caching

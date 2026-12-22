@@ -852,6 +852,31 @@ final class YouTubeTests: XCTestCase {
         XCTAssertEqual(page.id, "MPREb_album1")
         // Album rows without an album name get the header title.
         XCTAssertEqual(page.tracks.map { $0.album }, ["Late Night Mix", "Late Night Mix"])
+
+        // OLAK album ids are normalized to VLOLAK…; the album header still
+        // applies with the VL prefix present (and without it).
+        XCTAssertTrue(YouTubeParser.isAlbumBrowseID("MPREb_album1"))
+        XCTAssertTrue(YouTubeParser.isAlbumBrowseID("VLOLAK5uy_abc"))
+        XCTAssertTrue(YouTubeParser.isAlbumBrowseID("OLAK5uy_abc"))
+        XCTAssertFalse(YouTubeParser.isAlbumBrowseID("VLPLmix"))
+        XCTAssertFalse(YouTubeParser.isAlbumBrowseID("PLmix"))
+
+        let normalizedOLAK = YouTubeParser.normalizePlaylistID("OLAK5uy_abc")
+        XCTAssertEqual(normalizedOLAK, "VLOLAK5uy_abc")
+        let olakPage = try XCTUnwrap(YouTubeParser.playlistPage(from: root, id: normalizedOLAK))
+        XCTAssertEqual(olakPage.id, "VLOLAK5uy_abc")
+        XCTAssertEqual(olakPage.title, "Late Night Mix")
+        XCTAssertEqual(olakPage.tracks.map { $0.album }, ["Late Night Mix", "Late Night Mix"])
+        XCTAssertEqual(olakPage.tracks[0].thumbnailURL, "https://yt3.googleusercontent.com/p1=w544-h544-l90-rj")
+        XCTAssertEqual(olakPage.tracks[1].thumbnailURL, "https://lh3.googleusercontent.com/pl=w544-h544-l90-rj")
+        XCTAssertEqual(olakPage.tracks.map { $0.artists }, [["Neon Artist"], ["Neon Artist"]])
+
+        let bareOLAKPage = try XCTUnwrap(YouTubeParser.playlistPage(from: root, id: "OLAK5uy_abc"))
+        XCTAssertEqual(bareOLAKPage.tracks.map { $0.album }, ["Late Night Mix", "Late Night Mix"])
+
+        // A plain playlist id does not get the album header fill.
+        let playlistPage = try XCTUnwrap(YouTubeParser.playlistPage(from: root, id: "VLPLmix"))
+        XCTAssertEqual(playlistPage.tracks.map { $0.album }, ["", ""])
     }
 
     // MARK: - Parser: artist
@@ -1169,6 +1194,31 @@ final class YouTubeTests: XCTestCase {
 
         XCTAssertNil(YouTubeCipherSolver.evaluate(source: "var _sig=function(a){return a};", functionName: "_missing", input: "x"))
         XCTAssertNil(YouTubeCipherSolver.evaluate(source: "var _sig=function(a){", functionName: "_sig", input: "x"))
+    }
+
+    func testCipherEvaluateWithTimeoutBoundsBadBundles() {
+        // A normal script evaluates through the timed wrapper.
+        let source = "var _sig=function(a){return a.split('').reverse().join('')};"
+        XCTAssertEqual(
+            YouTubeCipherSolver.evaluateWithTimeout(source: source, functionName: "_sig", input: "abc", timeout: 1),
+            "cba"
+        )
+        // Missing exports / syntax errors still return nil promptly.
+        XCTAssertNil(
+            YouTubeCipherSolver.evaluateWithTimeout(source: "var x=1;", functionName: "_sig", input: "abc", timeout: 1)
+        )
+        XCTAssertNil(
+            YouTubeCipherSolver.evaluateWithTimeout(source: "var _sig=function(a){", functionName: "_sig", input: "abc", timeout: 1)
+        )
+        // A script that does not return in time is abandoned (nil) instead of
+        // wedging the solver; the worker finishes its ~0.6 s wait on its own.
+        let timedOut = YouTubeCipherSolver.evaluateWithTimeout(
+            source: "var _sig=function(a){var t=Date.now();while(Date.now()-t<600){}return a;};",
+            functionName: "_sig",
+            input: "abc",
+            timeout: 0.05
+        )
+        XCTAssertNil(timedOut)
     }
 
     func testCipherFetchesCachesAndReloadsPlayerJS() async throws {
@@ -1504,6 +1554,13 @@ final class YouTubeTests: XCTestCase {
         XCTAssertEqual(album.id, "MPREb_album1")
         XCTAssertEqual(album.tracks.map { $0.album }, ["Late Night Mix", "Late Night Mix"])
         XCTAssertEqual(log.lastBodyObject()["browseId"] as? String, "MPREb_album1")
+
+        // OLAK album ids are normalized to VLOLAK… and still get the album
+        // header fill through the provider path.
+        let olakAlbum = try await provider.playlist(id: "OLAK5uy_abc")
+        XCTAssertEqual(olakAlbum.id, "VLOLAK5uy_abc")
+        XCTAssertEqual(olakAlbum.tracks.map { $0.album }, ["Late Night Mix", "Late Night Mix"])
+        XCTAssertEqual(log.lastBodyObject()["browseId"] as? String, "VLOLAK5uy_abc")
 
         // artist(id:)
         let artist = try await provider.artist(id: "UCartist1")

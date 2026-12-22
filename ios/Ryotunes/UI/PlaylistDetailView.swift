@@ -137,7 +137,7 @@ struct PlaylistDetailView: View {
 
             LithicSlab(inset: 0) {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(page.tracks.enumerated()), id: \.element.id) { pair in
+                    ForEach(Array(page.tracks.enumerated()), id: \.offset) { pair in
                         LithicTrackRow(
                             track: pair.element,
                             index: pair.offset,

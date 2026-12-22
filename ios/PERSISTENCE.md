@@ -288,3 +288,11 @@ existing `settings` key/value table.
 | `youtube_visitor_data` | opaque visitor string from `music.youtube.com/sw.js_data` | `YouTubeClient` (`Core/Providers/YouTube/YouTubeClient.swift`) | InnerTube `visitorData`; sent as `context.client.visitorData` and `X-Goog-Visitor-Id`. Refreshed at most every 5 minutes and healed once on a bot-gate response. |
 
 Pass 3 adds no new tables and no new GRDB migration.
+
+## Pass 4 settings keys
+
+| Key | Type / values | Written by | Notes |
+|---|---|---|---|
+| `tidal_auth` | JSON object (snake_case, Go-compatible): `{"access_token": String, "refresh_token": String?, "expires_at": Int (unix s), "user_id": UInt64, "country_code": String, "entitlement": "standard"\|"hires", "username": String?, "profile_name": String?}` | `TidalAuthController` (`Core/Providers/Tidal/TidalAuth.swift`) | Written after the device-code sign-in completes and on every token refresh (rotated refresh token persisted before use); read on launch; cleared by `signOut()` or `handleRejected()` (`invalid_grant` / `access_denied`). A stored blob without a non-empty `refresh_token` is treated as signed out and deleted. Mirrors Go's `tidal_auth` (`internal/provider/tidal/auth.go`). |
+
+Pass 4 adds no new tables and no new GRDB migration.

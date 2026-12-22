@@ -175,7 +175,7 @@ struct ArtistDetailView: View {
                 LithicSectionHead(title: "Top songs", mark: mark)
                 LithicSlab(inset: 0) {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(tracks.enumerated()), id: \.element.id) { pair in
+                        ForEach(Array(tracks.enumerated()), id: \.offset) { pair in
                             LithicTrackRow(
                                 track: pair.element,
                                 index: pair.offset,

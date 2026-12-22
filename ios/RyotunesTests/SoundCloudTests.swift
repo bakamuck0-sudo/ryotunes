@@ -1461,6 +1461,27 @@ final class SoundCloudTests: XCTestCase {
             now: Date(timeIntervalSince1970: TimeInterval(exp) + 1)
         ))
 
+        // Tokens inside the 30 s expiry margin are rejected too, so a
+        // nearly-expired cookie is ignored and polling keeps waiting for a
+        // fresh token.
+        let margin = SoundCloudAuthDefaults.expiryMargin
+        XCTAssertEqual(margin, 30)
+        XCTAssertNil(SoundCloudAuthController.auth(
+            fromOAuthToken: token,
+            clientID: "fallback",
+            now: Date(timeIntervalSince1970: TimeInterval(exp) - margin)
+        ))
+        XCTAssertNil(SoundCloudAuthController.auth(
+            fromOAuthToken: token,
+            clientID: "fallback",
+            now: Date(timeIntervalSince1970: TimeInterval(exp) - margin + 1)
+        ))
+        XCTAssertNotNil(SoundCloudAuthController.auth(
+            fromOAuthToken: token,
+            clientID: "fallback",
+            now: Date(timeIntervalSince1970: TimeInterval(exp) - margin - 1)
+        ))
+
         // Malformed tokens / payloads decode to nil.
         XCTAssertNil(SoundCloudAuthController.auth(fromOAuthToken: "not-a-jwt", clientID: "fallback", now: now))
         XCTAssertNil(SoundCloudAuthController.auth(fromOAuthToken: "header.!!!notbase64!!!.sig", clientID: "fallback", now: now))
@@ -1469,6 +1490,53 @@ final class SoundCloudTests: XCTestCase {
         XCTAssertNil(SoundCloudAuthController.auth(fromOAuthToken: notJSON, clientID: "fallback", now: now))
         let noExp = try makeJWT(payload: ["sub": "42"])
         XCTAssertNil(SoundCloudAuthController.auth(fromOAuthToken: noExp, clientID: "fallback", now: now))
+    }
+
+    func testOAuthTokenCookieSelectionUsesLatestExpiry() throws {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        func makeCookie(
+            name: String = "oauth_token",
+            value: String,
+            domain: String,
+            expires: Date?
+        ) throws -> HTTPCookie {
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: domain,
+                .path: "/"
+            ]
+            if let expires { properties[.expires] = expires }
+            return try XCTUnwrap(HTTPCookie(properties: properties))
+        }
+
+        let stale = try makeCookie(value: "stale", domain: ".soundcloud.com", expires: base.addingTimeInterval(-3600))
+        let mid = try makeCookie(value: "mid", domain: ".soundcloud.com", expires: base.addingTimeInterval(600))
+        let fresh = try makeCookie(value: "fresh", domain: "soundcloud.com", expires: base.addingTimeInterval(3600))
+        let other = try makeCookie(value: "other", domain: "example.com", expires: base.addingTimeInterval(7200))
+        let blank = try makeCookie(value: "   ", domain: ".soundcloud.com", expires: base.addingTimeInterval(9000))
+        let wrongName = try makeCookie(name: "session_id", value: "x", domain: ".soundcloud.com", expires: base.addingTimeInterval(9999))
+
+        // getAllCookies order is unspecified: the latest expiresDate wins.
+        XCTAssertEqual(
+            SoundCloudAuthController.oauthToken(from: [stale, fresh, mid, other, blank, wrongName]),
+            "fresh"
+        )
+        XCTAssertEqual(SoundCloudAuthController.oauthToken(from: [mid, fresh]), "fresh")
+        XCTAssertEqual(SoundCloudAuthController.oauthToken(from: [fresh, mid]), "fresh")
+
+        // A session cookie (no expiresDate) never shadows a dated fresh cookie,
+        // but is still adopted when it is the only candidate.
+        let session = try makeCookie(value: "session", domain: ".soundcloud.com", expires: nil)
+        XCTAssertEqual(SoundCloudAuthController.oauthToken(from: [session, fresh]), "fresh")
+        XCTAssertEqual(SoundCloudAuthController.oauthToken(from: [session]), "session")
+
+        // Non-SoundCloud domains, other cookie names and blanks are ignored.
+        XCTAssertNil(SoundCloudAuthController.oauthToken(from: [other, blank, wrongName]))
+        XCTAssertNil(SoundCloudAuthController.oauthToken(from: []))
+        XCTAssertTrue(SoundCloudAuthController.isSoundCloudCookieDomain(".soundcloud.com"))
+        XCTAssertTrue(SoundCloudAuthController.isSoundCloudCookieDomain("api-v2.soundcloud.com"))
+        XCTAssertFalse(SoundCloudAuthController.isSoundCloudCookieDomain("soundcloud.example"))
     }
 
     func testAuthControllerAdoptValidAuthSignOutAndHandleRejected() async throws {
