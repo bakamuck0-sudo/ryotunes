@@ -18,6 +18,16 @@ inside Home's own `NavigationStack`, gives Search a source switch (SoundCloud
 pieces live in `Design/LithicBrowse.swift` and `Design/LithicDetail.swift`;
 sections 4 and 6 record the screens, the navigation pattern and the risks.
 
+Pass 4 adds TIDAL's device-code sign-in to Settings (the TIDAL account slab
+with its code plate and waiting line) and provider library sections to the
+Library place: SoundCloud and TIDAL likes, playlists, albums and artists load
+concurrently under the local music section, and Library now has its own
+`NavigationStack` so cards push the same `PlaylistDetailView` and
+`ArtistDetailView` pages Home does. The shared additions are the `code` type
+role (`Design/LithicTypography.swift`), `BrowseCopy.libraryProviders`
+(`Design/LithicBrowse.swift`) and `BrowseDestinationView`
+(`UI/BrowseRoute.swift`); sections 1, 2, 4 and 6 record them.
+
 ## 1. What was ported and from where
 
 ### Tokens (`Design/LithicTokens.swift`)
@@ -90,10 +100,14 @@ use the Hub's tracking (0.8 to 1.4, 2 for the colophon gloss) and `.textCase`,
 never typed capitals.
 
 Deviations: `hero` (28/34 bold) is the Now Playing title, a narrowed
-`sentence` for phone width. Dynamic Type scales every role from a mapped system
+`sentence` for phone width. `code` (30/36 semibold, monospaced, tracking 2 at
+the role and 3 at the call site, iOS pass 4) is the one-time sign-in code on
+the TIDAL slab: it scales from `.title2` and caps at xxLarge like the other
+display roles, so an eight-character code keeps the full plate width even at
+accessibility sizes. Dynamic Type scales every role from a mapped system
 text style through `UIFontMetrics`, capped per role (display roles at
 xxLarge, section at xxxLarge, mono at xLarge, the rest at accessibility2) and
-at 1.9x growth. `label`, `mono` and `monoSm` use tabular figures.
+at 1.9x growth. `label`, `mono`, `monoSm` and `code` use tabular figures.
 
 ### Motion (`Design/LithicMotion.swift`)
 
@@ -174,9 +188,11 @@ Library, Settings, Search and Radio.
   artists do not).
 - **Browse parts** (`LithicBrowse.swift`, pass 3):
   - `BrowseCopy`: one place for the provider names ("SoundCloud",
-    "YouTube Music"), item kind titles ("Song", "Album", "Playlist",
+    "YouTube Music", "TIDAL"), item kind titles ("Song", "Album", "Playlist",
     "Artist", "Station"), the Home/Search provider order
-    (`catalogProviders = [.soundcloud, .youtube]`), the fallback error line
+    (`catalogProviders = [.soundcloud, .youtube]`), the Library provider order
+    (`libraryProviders = [.soundcloud, .tidal]`, pass 4: the providers whose
+    accounts keep a library), the fallback error line
     ("Could not reach <provider>. Check your connection and try again.") and
     the Search invitation line. `LithicOrdinal.mark(_:of:)` formats section
     marks ("02 / 07").
@@ -229,8 +245,10 @@ Library, Settings, Search and Radio.
   page's own top edge. Because the canvas is anchored to the window, the
   paper stays put during the push slide while the content travels over it.
   The background is non-interactive and hidden from VoiceOver. Pages without
-  a `NavigationStack` (Library, Search, Radio, Settings) keep relying on
-  RootView's sheet and do not need the modifier.
+  a `NavigationStack` (Search, Radio, Settings) keep relying on RootView's
+  sheet and do not need the modifier. In pass 4 the Library place also wraps
+  its page in a `NavigationStack` (for pushed playlist, album and artist
+  pages), so its scroll carries `.lithicPaperBackground()` too.
 
 ### Deliberate deviations from the desktop components
 
@@ -278,23 +296,28 @@ Library, Settings, Search and Radio.
 - **Content**: a `switch` over the place inside a `Group` keyed by `.id(place)`
   with a fade + 14 pt slide-in on OutCubic (fade only under reduced motion).
   Pages are not kept alive across switches.
-- **Detail navigation (pass 3)**: Home wraps its own page in a
-  `NavigationStack(path: $path)` whose `path` holds `BrowseRoute` values
-  (`UI/BrowseRoute.swift`: `.playlist(provider:id:title:thumbnailURL:isAlbum:)`
-  and `.artist(provider:id:title:thumbnailURL:)`). A card tap appends a route;
+- **Detail navigation (pass 3, extended to Library in pass 4).** Home and
+  Library each wrap their page in a `NavigationStack(path: $path)` whose
+  `path` holds `BrowseRoute` values (`UI/BrowseRoute.swift`:
+  `.playlist(provider:id:title:thumbnailURL:isAlbum:)` and
+  `.artist(provider:id:title:thumbnailURL:)`). A card tap appends a route;
   `ArtistDetailView` pushes albums and playlists further through the same
-  path. The stack lives inside the place's content area, so the masthead,
-  tick ruler, mini player and bottom navigation stay in place while a detail
-  page is open, and switching places resets the stack with the page. The
-  system navigation bar is hidden on the root and on every destination
+  path. Both stacks push the same pages through `BrowseDestinationView`
+  (`UI/BrowseRoute.swift`), which switches on the route, builds
+  `PlaylistDetailView` or `ArtistDetailView` and hides the system navigation
+  bar on each, so Home and Library cannot drift apart. The stack lives inside
+  the place's content area, so the masthead, tick ruler, mini player and
+  bottom navigation stay in place while a detail page is open, and switching
+  places resets the stack with the page. The system navigation bar is hidden
+  on the root and on every destination
   (`.toolbar(.hidden, for: .navigationBar)`); each detail page draws
   `LithicDetailBar` (back chevron, running line, provider mark) as its own
   Lithic chrome and calls `dismiss()` to pop. Search results are tracks only,
   so Search keeps no stack of its own. Because the stack's container paints
-  an opaque system background over RootView's sheet, the root (`homeScroll`)
-  and both destinations carry `.lithicPaperBackground()` (see "Paper
-  background" above), so the ground and the window-aligned registration sheet
-  show behind the transparent `ScrollView` on every page in the stack.
+  an opaque system background over RootView's sheet, the roots (`homeScroll`,
+  `libraryScroll`) and both destinations carry `.lithicPaperBackground()` (see
+  "Paper background" above), so the ground and the window-aligned registration
+  sheet show behind the transparent `ScrollView` on every page in the stack.
 - **Mini player**: docked above the navigation whenever
   `env.playback.current != nil` (vein hairline, 2 pt blade, 44 pt cover cut 6,
   title/artists, gold play/pause, quiet next); tapping the cover or words opens
@@ -366,26 +389,95 @@ Library, Settings, Search and Radio.
     Reveal order (head 0, Now playing 1, empty state 2, facts 3); cards,
     load/error slabs and section heads carry the labels and hints described
     under "Browse parts" and "Detail parts".
-- **Library** (`LibraryView.swift`): page head with spec strip (`Songs`,
-  `Time`) and an Import plaque (quiet while the library is empty so the empty
-  state's CTA is the one gold; gold once there are tracks). Import opens
+- **Library** (`LibraryView.swift`, provider sections and own stack in
+  pass 4): the page lives in its own `NavigationStack(path: $path)` like
+  Home, with `.lithicPaperBackground()` on the scroll and
+  `BrowseDestinationView` as the destination, so playlist, album and artist
+  cards push `PlaylistDetailView` / `ArtistDetailView` inside the place. Page
+  head ("Library", "Your music on this iPhone, and your likes on SoundCloud
+  and TIDAL.", spec strip `Songs` / `Time` counting local songs) with an
+  Import plaque (quiet while the library is empty so the empty state's CTA is
+  the one gold; gold once there are tracks). Import opens
   `.fileImporter(allowedContentTypes: LocalScanner.supportedContentTypes, allowsMultipleSelection: true)`
   (every supported audio type plus `.folder`, so folders can be picked and are
   enumerated recursively); picked URLs go to `env.library.importURLs` in a `Task`; imported songs raise
   a placard, failures raise a Lithic dialog listing each file and reason;
   cancellation is ignored. While `env.library.isImporting` the header shows
   the lapis working seal and "Importing files", and the import buttons show
-  the seal and are disabled. Tracks render as `LithicTrackRow`s in a
-  `LazyVStack` inside a slab: ordinal (or animated now-playing bars for the
-  current track), 40 pt cover cut 6, title, artists, duration; the current
-  row wears the selection wash. Tap plays
-  `env.playback.play(tracks: tracks, startingAt: index)`. Context
-  menu: Play, Play next, Add to queue, Delete. Delete asks in a Lithic
-  confirm ("Delete “Title”?" / consequence / Cancel + danger Delete), then
-  calls `env.library.delete(track)` and `env.playback.removeTracks(ids: [track.id])`
-  so the song also leaves the queue, with a placard on success and an error
-  dialog on failure. Pull to refresh calls `env.library.reload()`. The empty
-  state is `EmptyState` with a gold "Import music" plaque.
+  the seal and are disabled.
+  - **01 Local music.** Tracks render as `LithicTrackRow`s in a
+    `LazyVStack` inside a slab: ordinal (or animated now-playing bars for the
+    current track), 40 pt cover cut 6, title, artists, duration; the current
+    row wears the selection wash. Tap plays
+    `env.playback.play(tracks: tracks, startingAt: index)`. Context
+    menu: Play, Play next, Add to queue, Delete. Delete asks in a Lithic
+    confirm ("Delete “Title”?" / consequence / Cancel + danger Delete), then
+    calls `env.library.delete(track)` and `env.playback.removeTracks(ids: [track.id])`
+    so the song also leaves the queue, with a placard on success and an error
+    dialog on failure. When there are no local tracks and no provider is
+    signed in, the section shows the `EmptyState` "No local music yet" /
+    "Add the audio files you keep on this iPhone. They are copied into
+    Ryotunes and stay here, ready to play." with a gold "Import music"
+    plaque. When a provider is signed in and the local library is still
+    empty, the section shrinks to a compact slab note ("No local music yet"
+    / "Files you import are copied into Ryotunes and stay on this iPhone,
+    ready to play." with a line "Import music" plaque) so the provider's
+    likes are not pushed below the fold.
+  - **Provider libraries (pass 4).** After local music come the providers in
+    `BrowseCopy.libraryProviders` order, SoundCloud then TIDAL. Each group
+    opens with a `LithicProviderMark` kicker and a `lineWash` hairline, like
+    Home's provider blocks, and is one of:
+    - Signed out (`env.soundCloudAuth.isSignedIn` / `env.tidalAuth.isSignedIn`
+      false): a compact slab with the quiet line "Sign in to SoundCloud in
+      Settings to see your likes." (or TIDAL). No fake data and no request is
+      made. TIDAL's likes line is the only TIDAL content until sign-in.
+    - Signed in and loading: `LithicLoadSlab` "Loading SoundCloud library" /
+      "Fetching your likes and playlists from SoundCloud." (or TIDAL).
+    - Provider not registered: `LithicErrorSlab` "SoundCloud is not
+      available" / "This iPhone has no SoundCloud source to ask. Your library
+      still plays." (no retry).
+    - Failed: `LithicErrorSlab` "Could not load your SoundCloud library" with
+      `BrowseCopy.errorMessage(for:provider:)` and a "Try again" plaque that
+      reloads only that provider (per-provider retry token, like Home).
+    - Loaded: a numbered section "Liked on SoundCloud" (or TIDAL) holding a
+      `LithicSlab(inset: 0)` of `LithicTrackRow`s (tap plays the liked tracks
+      from that row, context menu Play / Play next / Add to queue, current
+      track highlighted) or, when nothing is liked, a compact slab note
+      "Nothing liked on SoundCloud yet." (with the second line "Songs,
+      albums and playlists you like on SoundCloud show up here." when no
+      shelves follow). Then one `LithicBrowseShelf` per non-empty list:
+      "Playlists", "Albums", and "Artists" (TIDAL favorites include artists;
+      SoundCloud's split playlists are albums). Cards push
+      `PlaylistDetailView` (albums with `isAlbum: true`) or
+      `ArtistDetailView` through `open(_:)`, which appends the `BrowseRoute`
+      to `path`.
+    - Numbering runs over the whole page like Home: local music is 1, then
+      each loaded provider's liked section and non-empty shelves
+      (`01 / 05` … `05 / 05`); signed-out, loading, failed and empty-provider
+      groups add no numbered sections. Provider groups are not part of the
+      page's Reveal (they arrive with the load), matching Home.
+    - Loading: `.task` on the scroll calls `startLoadIfNeeded()`, which bumps
+      `loadGeneration` and starts an unstructured `Task { @MainActor in ... }`
+      (`loadTask`, owned by `@State`, so pushing a detail page does not
+      cancel a provider still in flight). `runLoad` asks both providers
+      concurrently with `async let` on a `nonisolated static fetchLibrary`
+      (`LibraryFetchOutcome`: loaded / failed / unavailable / signedOut /
+      cancelled); outcomes apply only when the task was not cancelled and
+      the generation is current. A `.signInRequired` answer (the account was
+      rejected mid-call) lands as `.signedOut`, so the group shows the quiet
+      sign-in line instead of an error. Returning from a pushed page keeps
+      the cached snapshots (`hasStartedLoad`).
+    - Pull to refresh: `.refreshable` calls `reloadAll()`, which reloads the
+      local library from disk (with the existing "Could not refresh the
+      library" dialog on failure) and then re-asks both signed-in providers
+      without flashing the loading slabs. A refresh never hides the local
+      section, and one provider failing never hides the other or the local
+      library.
+    - Motion and accessibility: provider state changes animate on the quick
+      curve unless `accessibilityReduceMotion` is on; loading and error slabs
+      combine their labels, shelves and rows keep the labels and hints
+      described under "Browse parts" and "Track row", and every control keeps
+      a 44 pt target.
 - **Now Playing** (`NowPlayingView.swift`), full-screen cover: cover backdrop,
   351 pt artwork (capped at 440 in landscape) with plate registration ticks,
   title in `hero`, artists, album, `SeekBar` (elapsed + remaining), transport
@@ -451,18 +543,21 @@ Library, Settings, Search and Radio.
   - `.task(id: reloadToken)`, the same `Phase` pattern and quick-curve
     animation as `PlaylistDetailView`.
 - **Settings** (`SettingsView.swift`): page head ("Settings", "How Ryotunes
-  plays, your SoundCloud account, what it keeps on this iPhone, and which
-  Ryotunes this is.", `Version`, `Songs`). Playback 01 (Volume bound to
-  `playback.volume` with live percentage), SoundCloud 02 (the account slab
-  below), Library 03 (real song count, total time, storage facts, note that
-  imported files are copied into Ryotunes' folder), About 04 (app, version
-  from the bundle with 1.0.0 fallback, design, motto and gloss, colophon
-  note). No non-functional controls.
+  plays, your SoundCloud and TIDAL accounts, what it keeps on this iPhone,
+  and which Ryotunes this is.", `Version`, `Songs`). Playback 01 (Volume bound
+  to `playback.volume` with live percentage), SoundCloud 02 (the account slab
+  below), TIDAL 03 (the device-code account slab below), Library 04 (real
+  song count, total time, storage facts, note that imported files are copied
+  into Ryotunes' folder), About 05 (app, version from the bundle with 1.0.0
+  fallback, design, motto and gloss, colophon note). No non-functional
+  controls.
   - **SoundCloud account (pass 3).** `SettingsSoundCloudSection` is a slab
     that reads `env.soundCloudAuth`. Signed out: a row "Not signed in" with
     "Sign in to reach your likes and private playlists, with high quality
     streams. Guest listening works without an account." and a gold
-    "Sign in to SoundCloud" plaque (the one gold action on Settings). While
+    "Sign in to SoundCloud" plaque (each account slab keeps one gold action:
+    Sign in to SoundCloud, Sign in to TIDAL, or Open TIDAL while a code is
+    waiting; the rest of Settings stays quiet). While
     the sign-in sheet is up the plaque shows the working seal, is disabled
     and reads "Waiting for SoundCloud" (`@State isSigningIn`). The action is
     `Task { @MainActor in ... }`: `try await env.soundCloudAuth.signIn()`
@@ -476,6 +571,60 @@ Library, Settings, Search and Radio.
     out to listen as a guest." and a `dangerLine` small "Sign out" plaque
     calling `env.soundCloudAuth.signOut()` with the placard "Signed out of
     SoundCloud". No confirmation: signing back in is one tap.
+  - **TIDAL account (pass 4).** `SettingsTidalSection` is a slab that reads
+    `env.tidalAuth` and runs TIDAL's device-code flow in place.
+    - Signed out and idle: a row "Not signed in" with "TIDAL has no guest
+      catalogue. Sign in to browse, search and play from your TIDAL
+      account." and a gold "Sign in to TIDAL" plaque (`person.crop.circle`).
+      Tapping calls `Task { @MainActor in try await env.tidalAuth.startSignIn() }`;
+      while that call runs the plaque shows the working seal, is disabled and
+      reads "Starting sign-in…" (`@State isStarting`). A failure raises a
+      Lithic dialog "Could not start TIDAL sign-in" with
+      `ProviderError.userMessage` or "TIDAL did not answer. Check your
+      connection and try again."; `CancellationError` is silent.
+    - Signed out with `pendingCode != nil`: `TidalDeviceCodePanel` shows the
+      heading "Finish signing in on TIDAL", the line "Enter this code on
+      TIDAL to finish signing in.", and a field-filled cut-8 code plate
+      ("Your code" in monoSm capitals over `code.userCode` in the `code` role,
+      tracking 3, selectable, `minimumScaleFactor(0.6)`, VoiceOver label
+      "Your TIDAL code: …"). Below it a lapis `WorkingSeal` with "Waiting for
+      TIDAL…", a gold "Open TIDAL" plaque that opens
+      `verificationURIComplete ?? verificationURI` through
+      `UIApplication.shared.open` (http/https with a host only; a malformed
+      link leaves the plaque disabled, a refused open raises "Could not open
+      TIDAL" / "Open TIDAL on another device and enter the code shown
+      here."), a quiet small "Cancel" plaque, and the caption "Keep this
+      screen open until sign-in finishes." The "Open TIDAL" and "Cancel"
+      plaques sit on their own rows so Dynamic Type never crowds them.
+    - Polling: `pollForToken()` runs in a `@State pollTask: Task<Void, Never>?`
+      started by `syncPolling(deviceCode:)`, which `.onChange(of:
+      env.tidalAuth.pendingCode?.deviceCode, initial: true)` drives and which
+      cancels any earlier task first, so a code change or a return to Settings
+      never runs two polls. `.onDisappear` cancels the task; the controller's
+      `pollForToken()` clears `pendingCode` and `isSigningIn` on every exit
+      (success, error or cancellation), so leaving Settings ends the wait and
+      returning shows the signed-out slab again (hence the caption "Keep this
+      screen open until sign-in finishes."). Opening TIDAL in Safari
+      backgrounds the app without leaving the page, so the poll pauses and
+      resumes with the app. On success: placard "Signed in as <displayName>"
+      (or "Signed in to TIDAL" without a name) and a selection haptic. On
+      `CancellationError`: silent. On any other error: the task calls
+      `env.tidalAuth.cancelSignIn()` (already cleared by the controller, kept
+      as a guard) and raises a Lithic dialog "Could not sign in to TIDAL" with
+      `ProviderError.userMessage` or "TIDAL did not finish signing in. Start
+      again for a new code, or check your connection and try again." (the
+      fallback also covers `TidalAuthError.codeExpired`, which is not a
+      `ProviderError`). "Cancel" cancels the task first, then calls
+      `env.tidalAuth.cancelSignIn()`, with a selection haptic.
+    - Signed in: facts `Account` (`displayName`, or "Signed in"), `Country`
+      (`env.tidalAuth.auth?.countryCode` uppercased, omitted when empty) and
+      `Quality` ("HiRes Lossless" when the stored entitlement is `hires`,
+      otherwise "Lossless", the same ceiling Go's `ceilingForEntitlement`
+      uses), a hairline, "Likes, playlists and mixes are read from this
+      account. Sign out to disconnect TIDAL on this iPhone." and a
+      `dangerLine` small "Sign out" plaque calling `env.tidalAuth.signOut()`
+      with the placard "Signed out of TIDAL". No confirmation: signing back
+      in is one tap.
 - **Search** (`SearchView.swift`): the real search over the chosen source.
   Page head ("Search", "Find any song on <source> and play it here.", `Source
   <source>`), the source switch (below), the enabled `LithicSearchField`
@@ -608,7 +757,7 @@ capitals by `.textCase`, never typed in capitals.
 ios/Ryotunes/Design/
   LithicTokens.swift        cuts, space, alpha, metrics
   LithicTheme.swift         palette, derived roles, brand colours, EnvironmentKey
-  LithicTypography.swift    roles, Dynamic Type, LithicText, lithicType()
+  LithicTypography.swift    roles, Dynamic Type, LithicText, lithicType() (+ code role, pass 4)
   LithicMotion.swift        curves, durations, ready animations, haptics
   LithicShapes.swift        CutRect, registration sheet, tick ruler, blade, seal, bars, plate ticks
   LithicControls.swift      plaque/icon/row button styles, toggle, chip, slider, search field
@@ -618,19 +767,19 @@ ios/Ryotunes/Design/
   SeekBar.swift             TimeFormat, Track helpers, SeekBar
   TransportControls.swift   play/pause, toggle transport, step buttons
   LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists
-  LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card + style, browse shelf (pass 3)
+  LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card + style, browse shelf (pass 3; libraryProviders, pass 4)
   LithicDetail.swift        detail bar, detail head, loading slab, error slab (pass 3)
   LithicPaper.swift         LithicPaperBackground + lithicPaperBackground() for pages inside a NavigationStack (pass 3)
 ios/Ryotunes/UI/
   RootView.swift            LithicPlace, RootView, MastheadBar, LithicBottomBar
   HomeView.swift            HomeView (provider shelves, NavigationStack), HomeNowPlayingCard
-  BrowseRoute.swift         BrowseRoute: playlist/album and artist destinations for Home's stack
+  BrowseRoute.swift         BrowseRoute (playlist/album, artist) + BrowseDestinationView shared by Home's and Library's stacks (pass 4)
   PlaylistDetailView.swift  PlaylistDetailView (playlist and album pages)
   ArtistDetailView.swift    ArtistDetailView (top songs, album and playlist shelves)
-  LibraryView.swift         LibraryView, import/delete flows
+  LibraryView.swift         LibraryView (local music, SoundCloud and TIDAL library sections, NavigationStack), import/delete flows
   NowPlayingView.swift      NowPlayingView and its private sections
   MiniPlayerBar.swift       MiniPlayerBar
-  SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsSoundCloudSection
+  SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsSoundCloudSection, SettingsTidalSection, TidalDeviceCodePanel
   SearchView.swift          SearchView (source chips), SearchSpecStrip
   RadioView.swift           RadioView
 ios/DESIGN.md               this file
@@ -768,3 +917,104 @@ third-party packages. Points to watch on the first macOS build:
   moments before the sheet appears and after it closes. Cancellation is
   silent by design; `ProviderError.offline` (5 minute timeout) and other
   failures raise the Lithic dialog. Sign-out is immediate with a placard.
+
+### Pass 4 risks (written without a compiler)
+
+- **Parallel-lane APIs.** The pass 4 UI was written against the contract in
+  `ios/ARCHITECTURE.md` and then checked against the landed tidal lane files
+  (`Core/Providers/Tidal/TidalAuth.swift`, `AppEnvironment.swift`):
+  `env.tidalAuth` (`isSignedIn`, `displayName`, `pendingCode`,
+  `startSignIn()`, `pollForToken()`, `cancelSignIn()`, `signOut()`, and
+  `auth?.countryCode` / `auth?.entitlement` through the
+  `private(set) var auth: TidalAuth?`), `TidalDeviceCode` (`deviceCode`,
+  `userCode`, `verificationURI`, `verificationURIComplete`),
+  `env.providers.provider(for: .soundcloud / .tidal)` and `library()`,
+  `LibrarySnapshot` (`likedTracks`, `playlists`, `albums`, `artists`) all
+  match. The Country and Quality facts (`countryLabel`, `qualityLabel` in
+  `SettingsTidalSection`) are the only reads of `auth`; if a later change
+  hides `auth`, dropping those two rows and the two helpers is the fallback
+  and the rest of the UI does not touch `TidalAuth`. The URL guard uses
+  `verificationURIComplete ?? verificationURI` with its own trimming rather
+  than `TidalDeviceCode.verificationLink`, so an empty complete URI still
+  falls back to the plain page.
+- **TIDAL device-code polling.** `SettingsTidalSection` owns a
+  `@State pollTask: Task<Void, Never>?` and starts `pollForToken()` from
+  `syncPolling(deviceCode:)`, driven by
+  `.onChange(of: env.tidalAuth.pendingCode?.deviceCode, initial: true)`.
+  `syncPolling` cancels the previous task before starting a new one, and
+  `.onDisappear` cancels the task. Checked against the landed
+  `TidalAuthController` (pass 4 tidal lane): `pollForToken()` requires
+  `pendingCode != nil` and `isSigningIn`, and its `defer` clears both whenever
+  the generation is unchanged, so leaving Settings ends the wait cleanly and
+  there is no stale code to resume. Two things to confirm in the simulator:
+  (1) `.onChange` with `initial: true` really fires for the `@Observable`
+  `pendingCode` change and does not start a second poll (if it does, move the
+  poll to `.task(id: env.tidalAuth.pendingCode?.deviceCode)`); (2) on success
+  the controller sets `pendingCode = nil` before `pollForToken()` returns,
+  which can run `syncPolling(nil)` and cancel `pollTask` before the success
+  continuation resumes; the success path therefore checks `auth.isSignedIn`
+  rather than `Task.isCancelled`, so the "Signed in as …" placard is not
+  swallowed. On a non-cancellation error the task calls
+  `auth.cancelSignIn()` before raising the dialog, so the slab returns to the
+  signed-out state even if a future controller leaves `pendingCode` set.
+  `TidalAuthError.codeExpired` is not a `ProviderError`, so the dialog's
+  fallback copy is what an expired code shows.
+- **Device-code plate.** The code uses the new `code` type role (30 pt
+  semibold monospaced, tracking 3, capped at xxLarge) inside a `field` plate
+  with `.textSelection(.enabled)` and `.minimumScaleFactor(0.6)`. Check on
+  device that long codes (9+ characters, or accessibility sizes) stay on one
+  line, that long-press selection works inside the vertical `ScrollView`,
+  and that VoiceOver reads the plate with the "Your TIDAL code: …" label
+  instead of spelling the raw string. `textSelection` does not change the
+  hit target of anything else on the page.
+- **Opening TIDAL.** "Open TIDAL" calls `UIApplication.shared.open` with
+  `verificationURIComplete ?? verificationURI`, accepting only http(s) URLs
+  with a host; the plaque is disabled when the link is malformed. The
+  completion handler hops back with `Task { @MainActor in ... }` to raise
+  "Could not open TIDAL" when iOS refuses the URL. `SettingsView.swift` now
+  imports UIKit for `UIApplication`.
+- **Library's `NavigationStack` and paper.** Library now wraps its scroll in
+  `NavigationStack(path: $path)` with `.lithicPaperBackground()`,
+  `.navigationDestination(for: BrowseRoute.self)` and
+  `.toolbar(.hidden, for: .navigationBar)`, exactly like Home. Confirm in the
+  simulator that (1) the registration sheet lines up with RootView's sheet at
+  the masthead boundary and does not restart at the page top; (2) the local
+  list's scroll offset and the provider snapshots survive a push and pop;
+  (3) the shelf bleed still reaches the screen edges; (4) the file importer
+  and pull to refresh still present from inside the stack; and (5) the 44 pt
+  `LithicDetailBar` chevron is the way back, since hiding the bar disables
+  edge swipe-back on most iOS versions. `BrowseDestinationView`
+  (`UI/BrowseRoute.swift`) replaced Home's private `destination(for:)` with
+  the same switch and the same `.toolbar(.hidden, for: .navigationBar)`, so
+  Home's pushes are unchanged.
+- **Library loading lifecycle.** `.task` calls `startLoadIfNeeded()`, which
+  spawns an unstructured `Task { @MainActor in ... }` (`loadTask` in
+  `@State`) so a push does not cancel a provider fetch; `runLoad` uses
+  `async let` over two `nonisolated static fetchLibrary` calls, and
+  `loadGeneration` plus per-provider `retryGenerations` drop stale outcomes
+  (same pattern as Home). Pull to refresh awaits `runLoad` directly after
+  `reloadLocal()`, so the refresh spinner covers both. Confirm that a second
+  pull while a refresh is in flight does not interleave outcomes and that a
+  provider throwing `.signInRequired` mid-call lands as `.signedOut` (quiet
+  line) rather than a loading seal.
+- **Provider library shapes.** SoundCloud's `library()` splits playlists into
+  albums and playlists; TIDAL's returns playlists, albums and artists. The
+  Library renders non-empty lists as "Playlists", "Albums" and "Artists"
+  shelves in that order and always shows a numbered "Liked on <provider>"
+  section when a signed-in provider loads (with "Nothing liked on <provider>
+  yet." inside it when the liked list is empty). Album cards must carry
+  `kind == .album` (so `BrowseRoute` sets `isAlbum: true`); if a provider
+  returns an album in the playlists list, it opens as a playlist page. The
+  section marks (`01 / NN` …) recount as each provider lands, like Home.
+- **Library page head copy.** The lead now names SoundCloud and TIDAL
+  ("Your music on this iPhone, and your likes on SoundCloud and TIDAL.")
+  while the `Songs` and `Time` facts still count local songs only; the local
+  section is numbered first and titled "Local music" so the numbers stay
+  honest. When local music is empty and a provider is signed in, the local
+  section shrinks to a compact note with a line "Import music" plaque; the
+  full `EmptyState` with the gold plaque stays for the no-local-music,
+  no-signed-in-provider case.
+- **SF Symbols added in pass 4.** `arrow.up.right.square` and `xmark` (for
+  "Open TIDAL" and "Cancel") are expected in iOS 17; a missing name renders
+  an empty glyph rather than failing the build. `person.crop.circle` and
+  `rectangle.portrait.and.arrow.right` are the ones SoundCloud already uses.

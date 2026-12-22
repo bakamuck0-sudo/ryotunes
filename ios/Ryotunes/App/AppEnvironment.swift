@@ -11,6 +11,7 @@ final class AppEnvironment {
     let settings: SettingsStore
     let library: LibraryStore
     let soundCloudAuth: SoundCloudAuthController
+    let tidalAuth: TidalAuthController
     let providers: ProviderRegistry
     let playback: PlaybackController
 
@@ -38,9 +39,21 @@ final class AppEnvironment {
             auth: { await MainActor.run { authController.validAuth() } },
             onAuthRejected: { await MainActor.run { authController.handleRejected() } }
         )
+        let tidalController = TidalAuthController(settings: settings)
+        self.tidalAuth = tidalController
+        // TIDAL's closures capture the `@MainActor` auth controller and hop to
+        // the main actor to read its state, report rejected refresh tokens and
+        // persist rotated tokens.
+        let tidal = TidalProvider(
+            settings: settings,
+            auth: { await MainActor.run { tidalController.currentAuth() } },
+            onAuthRejected: { await MainActor.run { tidalController.handleRejected() } },
+            onPersist: { newAuth in await MainActor.run { tidalController.persist(newAuth) } }
+        )
         let registeredProviders: [any MusicProvider] = [
             soundCloud,
-            YouTubeProvider(settings: settings)
+            YouTubeProvider(settings: settings),
+            tidal
         ]
         let registry = ProviderRegistry(providers: registeredProviders)
         self.providers = registry

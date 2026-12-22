@@ -1,9 +1,9 @@
 import SwiftUI
+import UIKit
 
 /// Settings: only what is real. Volume bound to the playback controller, the
-/// SoundCloud account that unlocks likes and personal playlists, the library's
-/// actual counts, and the app's own facts with a colophon in the Lithic voice.
-/// No switches that do nothing.
+/// SoundCloud and TIDAL accounts, the library's actual counts, and the app's
+/// own facts with a colophon in the Lithic voice. No switches that do nothing.
 struct SettingsView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
@@ -18,7 +18,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
                     title: "Settings",
-                    lead: "How Ryotunes plays, your SoundCloud account, what it keeps on this iPhone, and which Ryotunes this is.",
+                    lead: "How Ryotunes plays, your SoundCloud and TIDAL accounts, what it keeps on this iPhone, and which Ryotunes this is.",
                     facts: [
                         SpecFact(label: "Version", value: version),
                         SpecFact(label: "Songs", value: TimeFormat.count(tracks.count))
@@ -28,7 +28,7 @@ struct SettingsView: View {
 
                 // MARK: Playback
 
-                LithicSectionHead(title: "Playback", mark: "01 / 04")
+                LithicSectionHead(title: "Playback", mark: "01 / 05")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(1)
                 LithicSlab {
@@ -39,18 +39,27 @@ struct SettingsView: View {
 
                 // MARK: SoundCloud
 
-                LithicSectionHead(title: "SoundCloud", mark: "02 / 04")
+                LithicSectionHead(title: "SoundCloud", mark: "02 / 05")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(2)
                 SettingsSoundCloudSection()
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(2)
 
-                // MARK: Library
+                // MARK: TIDAL
 
-                LithicSectionHead(title: "Library", mark: "03 / 04")
+                LithicSectionHead(title: "TIDAL", mark: "03 / 05")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(3)
+                SettingsTidalSection()
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                    .lithicReveal(3)
+
+                // MARK: Library
+
+                LithicSectionHead(title: "Library", mark: "04 / 05")
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(4)
                 LithicSlab {
                     VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
                         LithicFacts(rows: [
@@ -68,11 +77,11 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.top, LithicMetrics.sectionTitleGap)
-                .lithicReveal(3)
+                .lithicReveal(4)
 
                 // MARK: About
 
-                LithicSectionHead(title: "About", mark: "04 / 04")
+                LithicSectionHead(title: "About", mark: "05 / 05")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 LithicSlab {
@@ -251,5 +260,349 @@ private struct SettingsSoundCloudSection: View {
         env.soundCloudAuth.signOut()
         overlays.showPlacard("Signed out of SoundCloud")
         LithicHaptics.select()
+    }
+}
+
+/// The TIDAL account slab. TIDAL has no guest catalogue, so signing in runs
+/// TIDAL's device-code flow: "Sign in to TIDAL" asks for a short code, the
+/// slab shows that code with a way to open TIDAL's page and waits for the
+/// token, and "Cancel" stops the wait. Signed in, the slab lists the account,
+/// country and quality ceiling, with a quiet Sign out. Every outcome is told:
+/// a placard on success, a Lithic dialog on failure, and silence when the
+/// reader cancels or leaves the page.
+private struct SettingsTidalSection: View {
+    @Environment(AppEnvironment.self) private var env
+    @Environment(LithicOverlayCenter.self) private var overlays
+    @Environment(\.lithicTheme) private var theme
+
+    @State private var isStarting = false
+    @State private var pollTask: Task<Void, Never>?
+
+    var body: some View {
+        LithicSlab {
+            if env.tidalAuth.isSignedIn {
+                signedIn
+            } else if let code = env.tidalAuth.pendingCode {
+                waiting(code)
+            } else {
+                signedOut
+            }
+        }
+        .onChange(of: env.tidalAuth.pendingCode?.deviceCode, initial: true) { _, newCode in
+            syncPolling(deviceCode: newCode)
+        }
+        .onDisappear {
+            pollTask?.cancel()
+            pollTask = nil
+        }
+    }
+
+    // MARK: States
+
+    private var signedOut: some View {
+        VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+            VStack(alignment: .leading, spacing: 2) {
+                LithicText("Not signed in", role: .row, color: theme.colors.fg)
+                LithicText(
+                    "TIDAL has no guest catalogue. Sign in to browse, search and play from your TIDAL account.",
+                    role: .detail,
+                    color: theme.colors.fg2
+                )
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                LithicPlaqueButton(
+                    title: isStarting ? "Starting sign-in…" : "Sign in to TIDAL",
+                    systemImage: "person.crop.circle",
+                    tier: .gold,
+                    size: .regular,
+                    busy: isStarting
+                ) {
+                    startSignIn()
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func waiting(_ code: TidalDeviceCode) -> some View {
+        TidalDeviceCodePanel(
+            code: code,
+            link: signInURL(for: code),
+            onOpen: { url in openTidal(url) },
+            onCancel: { cancelWaiting() }
+        )
+    }
+
+    private var signedIn: some View {
+        VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+            LithicFacts(rows: accountFacts)
+            LithicHairline(color: theme.colors.vein)
+            LithicText(
+                "Likes, playlists and mixes are read from this account. Sign out to disconnect TIDAL on this iPhone.",
+                role: .caption,
+                color: theme.colors.fg3
+            )
+            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                LithicPlaqueButton(
+                    title: "Sign out",
+                    systemImage: "rectangle.portrait.and.arrow.right",
+                    tier: .dangerLine,
+                    size: .small
+                ) {
+                    signOut()
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    // MARK: Facts
+
+    private var accountFacts: [LithicFact] {
+        var rows: [LithicFact] = [LithicFact(label: "Account", value: accountName)]
+        if let country = countryLabel {
+            rows.append(LithicFact(label: "Country", value: country))
+        }
+        rows.append(LithicFact(label: "Quality", value: qualityLabel))
+        return rows
+    }
+
+    private var accountName: String {
+        let name = env.tidalAuth.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "Signed in" : name
+    }
+
+    private var countryLabel: String? {
+        let code = env.tidalAuth.auth?.countryCode.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return code.isEmpty ? nil : code.uppercased()
+    }
+
+    /// The account's quality ceiling, as TIDAL's entitlements name it: a
+    /// `hires` account reaches HiRes Lossless, anything else stops at Lossless.
+    private var qualityLabel: String {
+        let entitlement = env.tidalAuth.auth?.entitlement.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return entitlement == "hires" ? "HiRes Lossless" : "Lossless"
+    }
+
+    // MARK: Actions
+
+    @MainActor
+    private func startSignIn() {
+        guard !isStarting, env.tidalAuth.pendingCode == nil else { return }
+        isStarting = true
+        let auth = env.tidalAuth
+        let overlayCenter = overlays
+        Task { @MainActor in
+            defer { isStarting = false }
+            do {
+                try await auth.startSignIn()
+                // `pendingCode` is set now; the change handler starts polling.
+            } catch is CancellationError {
+                // Cancelled before a code arrived: nothing to report.
+            } catch {
+                let message: String
+                if let providerError = error as? ProviderError {
+                    message = providerError.userMessage
+                } else {
+                    message = "TIDAL did not answer. Check your connection and try again."
+                }
+                overlayCenter.present(LithicDialogModel(
+                    title: "Could not start TIDAL sign-in",
+                    message: message,
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
+            }
+        }
+    }
+
+    /// Starts the token poll for the code on screen, cancelling any earlier
+    /// poll first so a code change or a return to Settings never runs two.
+    @MainActor
+    private func syncPolling(deviceCode: String?) {
+        pollTask?.cancel()
+        pollTask = nil
+        guard deviceCode != nil, !env.tidalAuth.isSignedIn else { return }
+        let auth = env.tidalAuth
+        let overlayCenter = overlays
+        pollTask = Task { @MainActor in
+            do {
+                try await auth.pollForToken()
+                pollTask = nil
+                guard auth.isSignedIn else { return }
+                let name = auth.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if name.isEmpty {
+                    overlayCenter.showPlacard("Signed in to TIDAL")
+                } else {
+                    overlayCenter.showPlacard("Signed in as \(name)")
+                }
+                LithicHaptics.select()
+            } catch is CancellationError {
+                // Cancelled, signed out, or left Settings: stay quiet.
+            } catch {
+                guard !Task.isCancelled else { return }
+                pollTask = nil
+                auth.cancelSignIn()
+                let message: String
+                if let providerError = error as? ProviderError {
+                    message = providerError.userMessage
+                } else {
+                    message = "TIDAL did not finish signing in. Start again for a new code, or check your connection and try again."
+                }
+                overlayCenter.present(LithicDialogModel(
+                    title: "Could not sign in to TIDAL",
+                    message: message,
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
+            }
+        }
+    }
+
+    @MainActor
+    private func cancelWaiting() {
+        pollTask?.cancel()
+        pollTask = nil
+        env.tidalAuth.cancelSignIn()
+        LithicHaptics.select()
+    }
+
+    @MainActor
+    private func openTidal(_ url: URL) {
+        let overlayCenter = overlays
+        UIApplication.shared.open(url, options: [:]) { accepted in
+            guard !accepted else { return }
+            Task { @MainActor in
+                overlayCenter.present(LithicDialogModel(
+                    title: "Could not open TIDAL",
+                    message: "Open TIDAL on another device and enter the code shown here.",
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
+            }
+        }
+    }
+
+    @MainActor
+    private func signOut() {
+        pollTask?.cancel()
+        pollTask = nil
+        env.tidalAuth.signOut()
+        overlays.showPlacard("Signed out of TIDAL")
+        LithicHaptics.select()
+    }
+
+    /// The TIDAL page to open for this code: the complete link when TIDAL sent
+    /// one, otherwise the plain verification page. Only http(s) URLs with a
+    /// host are accepted, so a malformed answer leaves the plaque disabled.
+    private func signInURL(for code: TidalDeviceCode) -> URL? {
+        let complete = code.verificationURIComplete?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let base = code.verificationURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = complete.isEmpty ? base : complete
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host != nil else {
+            return nil
+        }
+        return url
+    }
+}
+
+/// The device-code step of TIDAL sign-in: the code to enter on TIDAL in the
+/// `code` type role on a field plate (selectable, so it can be copied), a
+/// lapis seal that says Ryotunes is listening, a gold "Open TIDAL" plaque for
+/// the verification page, and a quiet Cancel.
+private struct TidalDeviceCodePanel: View {
+    let code: TidalDeviceCode
+    let link: URL?
+    let onOpen: (URL) -> Void
+    let onCancel: () -> Void
+
+    @Environment(\.lithicTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+            VStack(alignment: .leading, spacing: 2) {
+                LithicText("Finish signing in on TIDAL", role: .row, color: theme.colors.fg)
+                LithicText(
+                    "Enter this code on TIDAL to finish signing in.",
+                    role: .detail,
+                    color: theme.colors.fg2
+                )
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            codePlate
+
+            HStack(spacing: 8) {
+                WorkingSeal(size: 12, color: theme.colors.lapis)
+                LithicText("Waiting for TIDAL…", role: .detail, color: theme.colors.lapis, lineLimit: 1)
+                Spacer(minLength: 0)
+            }
+            .accessibilityElement(children: .combine)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    LithicPlaqueButton(
+                        title: "Open TIDAL",
+                        systemImage: "arrow.up.right.square",
+                        tier: .gold,
+                        size: .regular,
+                        isEnabled: link != nil
+                    ) {
+                        if let link { onOpen(link) }
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 8) {
+                    LithicPlaqueButton(
+                        title: "Cancel",
+                        systemImage: "xmark",
+                        tier: .quiet,
+                        size: .small
+                    ) {
+                        onCancel()
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+
+            LithicText(
+                "Keep this screen open until sign-in finishes.",
+                role: .caption,
+                color: theme.colors.fg3
+            )
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var codePlate: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            LithicText(
+                "Your code",
+                role: .monoSm,
+                color: theme.colors.fg3,
+                tracking: 1.2,
+                uppercase: true,
+                lineLimit: 1
+            )
+            LithicText(code.userCode, role: .code, color: theme.colors.fg, tracking: 3, lineLimit: 1)
+                .minimumScaleFactor(0.6)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            CutRect(cut: LithicCut.mid)
+                .fill(theme.colors.field)
+        }
+        .overlay {
+            CutRect(cut: LithicCut.mid)
+                .strokeBorder(theme.colors.vein, lineWidth: LithicMetrics.hairline)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text("Your TIDAL code: \(code.userCode)"))
     }
 }

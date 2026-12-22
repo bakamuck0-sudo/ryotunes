@@ -47,7 +47,7 @@ struct HomeView: View {
             homeScroll
                 .lithicPaperBackground()
                 .navigationDestination(for: BrowseRoute.self) { route in
-                    destination(for: route)
+                    BrowseDestinationView(route: route, onOpen: { item in open(item) })
                 }
                 .toolbar(.hidden, for: .navigationBar)
         }
@@ -272,32 +272,6 @@ struct HomeView: View {
 
     private var showsNothingToBrowse: Bool {
         !isLoadingAnyProvider && !hasAnyShelves
-    }
-
-    // MARK: Navigation
-
-    @ViewBuilder
-    private func destination(for route: BrowseRoute) -> some View {
-        switch route {
-        case .playlist(let provider, let id, let title, let thumbnailURL, let isAlbum):
-            PlaylistDetailView(
-                providerID: provider,
-                playlistID: id,
-                fallbackTitle: title,
-                fallbackThumbnail: thumbnailURL,
-                isAlbum: isAlbum
-            )
-            .toolbar(.hidden, for: .navigationBar)
-        case .artist(let provider, let id, let title, let thumbnailURL):
-            ArtistDetailView(
-                providerID: provider,
-                artistID: id,
-                fallbackName: title,
-                fallbackThumbnail: thumbnailURL,
-                onOpen: { item in open(item) }
-            )
-            .toolbar(.hidden, for: .navigationBar)
-        }
     }
 
     // MARK: Actions

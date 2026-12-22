@@ -18,6 +18,7 @@ enum LithicTypeRole {
     case name        // 52 / 56 bold    the one monument
     case sentence    // 34 / 40 bold    page titles, dialog titles
     case hero        // 28 / 34 bold    iOS: the Now Playing title (sentence, narrowed for a phone)
+    case code        // 30 / 36 semibold  iOS: one-time sign-in codes (TIDAL device flow)
     case pageTitle   // 32 / 40 bold    page head title (PageHeader.qml)
     case section     // 21 / 28 bold    section titles
     case title       // 15 / 20 medium  empty-state titles, small headings
@@ -36,6 +37,7 @@ enum LithicTypeRole {
         case .name: return 52
         case .sentence: return 34
         case .hero: return 28
+        case .code: return 30
         case .pageTitle: return 32
         case .section: return 21
         case .title, .row, .proof: return 15
@@ -50,6 +52,7 @@ enum LithicTypeRole {
     var weight: Font.Weight {
         switch self {
         case .name, .sentence, .hero, .pageTitle, .section: return .bold
+        case .code: return .semibold
         case .title, .row, .label, .group: return .medium
         case .proof, .body, .detail, .caption, .mono, .monoSm: return .regular
         }
@@ -57,7 +60,7 @@ enum LithicTypeRole {
 
     var design: Font.Design {
         switch self {
-        case .mono, .monoSm: return .monospaced
+        case .mono, .monoSm, .code: return .monospaced
         default: return .default
         }
     }
@@ -67,7 +70,7 @@ enum LithicTypeRole {
         switch self {
         case .name: return .largeTitle
         case .sentence, .pageTitle: return .title1
-        case .hero: return .title2
+        case .hero, .code: return .title2
         case .section: return .title3
         case .title, .row, .proof, .body: return .body
         case .label, .detail: return .subheadline
@@ -79,7 +82,7 @@ enum LithicTypeRole {
     /// The largest Dynamic Type step this role follows.
     var scaleCap: DynamicTypeSize {
         switch self {
-        case .name, .sentence, .pageTitle, .hero: return .xxLarge
+        case .name, .sentence, .pageTitle, .hero, .code: return .xxLarge
         case .section: return .xxxLarge
         case .mono, .monoSm: return .xLarge
         default: return .accessibility2
@@ -95,6 +98,7 @@ enum LithicTypeRole {
         case .pageTitle: return -0.5
         case .hero: return -0.4
         case .section: return -0.2
+        case .code: return 2.0
         default: return 0
         }
     }
@@ -102,7 +106,7 @@ enum LithicTypeRole {
     /// Live values and data use tabular figures.
     var tabular: Bool {
         switch self {
-        case .label, .mono, .monoSm: return true
+        case .label, .mono, .monoSm, .code: return true
         default: return false
         }
     }
