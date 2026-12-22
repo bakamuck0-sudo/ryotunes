@@ -54,7 +54,8 @@ actor SoundCloudClientID {
     // MARK: - Public API
 
     /// Returns the cached client id, loading it from settings or discovering
-    /// it. Never throws: falls back to `fallbackClientID` when scraping fails.
+    /// it. Never throws: falls back to `fallbackClientID` when scraping fails
+    /// (the fallback is not memoised, so a later call retries discovery).
     func clientID() async -> String {
         if let cached {
             return cached
@@ -80,8 +81,14 @@ actor SoundCloudClientID {
             return id
         }
         inFlight = nil
+        if id == Self.fallbackClientID {
+            // Do not memoise the fallback in memory or settings: a transient
+            // scrape failure must not stick until a 401/403 invalidates it, so
+            // the next call re-attempts discovery.
+            return id
+        }
         cached = id
-        if id != Self.fallbackClientID, let settings = self.settings {
+        if let settings = self.settings {
             try? settings.set(id, for: Self.settingsKey)
         }
         return id
@@ -101,13 +108,14 @@ actor SoundCloudClientID {
     // MARK: - Discovery
 
     /// Scrapes SoundCloud for a client id; returns `fallbackClientID` on any
-    /// failure.
+    /// failure. Discovery is bounded: at most the newest 8 script bundles are
+    /// tried, each with a 15 s request timeout.
     static func discover(session: URLSession, homeURL: URL) async -> String {
         guard let html = await fetchText(session: session, url: homeURL) else {
             return fallbackClientID
         }
         let scriptURLs = extractScriptURLs(fromHTML: html)
-        for scriptString in scriptURLs.reversed() {
+        for scriptString in scriptURLs.reversed().prefix(8) {
             guard let scriptURL = URL(string: scriptString) else { continue }
             guard let js = await fetchText(session: session, url: scriptURL) else { continue }
             if let id = extractClientID(fromJS: js) {
@@ -120,7 +128,7 @@ actor SoundCloudClientID {
     private static func fetchText(session: URLSession, url: URL) async -> String? {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.timeoutInterval = 60
+        request.timeoutInterval = 15
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         do {

@@ -64,15 +64,24 @@ final class PlaybackController {
     @ObservationIgnored private var timeObserverToken: Any?
     @ObservationIgnored private var endObserverToken: NSObjectProtocol?
     @ObservationIgnored private var failedObserverToken: NSObjectProtocol?
+    @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
     @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
     @ObservationIgnored private var audioSessionConfigured = false
     @ObservationIgnored private var wasPlayingBeforeInterruption = false
     @ObservationIgnored private var lastPositionPersistDate = Date.distantPast
     @ObservationIgnored private var volumePersistTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistedVolumePercent: Int?
+    /// True while a remote entry's stream resolve is in flight and no
+    /// `AVPlayerItem` is installed yet. Lets `seek(to:)` queue a pending seek.
+    @ObservationIgnored private var isResolvingRemote = false
     /// Per-entry stream re-resolve attempts after an item failure. Only the
     /// current entry is kept; cleared on success and when the entry changes.
     @ObservationIgnored private var streamRetryCounts: [UUID: Int] = [:]
+    /// Position from which the current load's progress is measured when
+    /// deciding whether playback is healthy enough to clear a retry count.
+    /// Zero for a normal load; the resume position for a mid-track retry, so
+    /// seeking back to the failure point never counts as healthy progress.
+    @ObservationIgnored private var retryProgressBaseline: Double = 0
 
     // MARK: - Public derived state
 
@@ -263,9 +272,23 @@ final class PlaybackController {
     }
 
     /// Seeks to `seconds`, clamped to 0...duration, with zero tolerance.
+    /// While a remote stream is still resolving there is no item yet: the
+    /// clamped target is stored in `pendingSeek` and applied by `loadDuration`
+    /// once the resolved item is installed, so the scrubber still responds.
     func seek(to seconds: Double) {
-        guard currentItem != nil else { return }
-        performSeek(to: seconds, updateInfo: true, persist: true)
+        if currentItem != nil {
+            performSeek(to: seconds, updateInfo: true, persist: true)
+            return
+        }
+        guard isResolvingRemote, engine.current != nil else { return }
+        let finiteTarget = seconds.isFinite ? seconds : 0
+        let upper = duration > 0 ? duration : max(0, finiteTarget)
+        let clamped = min(max(finiteTarget, 0), upper)
+        pendingSeek = clamped
+        position = clamped
+        isSeeking = true
+        persistPosition(force: !isPlaying)
+        updateNowPlaying()
     }
 
     /// Plays the existing queue row at `index`.
@@ -435,6 +458,7 @@ final class PlaybackController {
         let gen = generation
         seekSequence &+= 1
         removeItemObservers()
+        isResolvingRemote = false
         // Retry counters are per entry: leaving an entry forgets its attempts.
         streamRetryCounts = streamRetryCounts.filter { $0.key == entry.entryID }
         let metadataDuration = entry.track.duration > 0 ? entry.track.duration : 0
@@ -448,6 +472,7 @@ final class PlaybackController {
         }
         isSeeking = clampedStart != nil
         pendingSeek = clampedStart
+        retryProgressBaseline = clampedStart ?? 0
         if clampedStart == nil {
             resumeAfterPendingSeek = false
         }
@@ -497,6 +522,7 @@ final class PlaybackController {
         durationURL: URL? = nil
     ) {
         currentItem = item
+        isResolvingRemote = false
         player.replaceCurrentItem(with: item)
         installItemObservers(for: item, generation: gen)
 
@@ -532,6 +558,7 @@ final class PlaybackController {
         currentItem = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
+        isResolvingRemote = true
         // Optimistic transport state, like the local `player.play()` path:
         // a pause during resolve flips this false and the item installs paused.
         isPlaying = autoplay
@@ -548,7 +575,9 @@ final class PlaybackController {
                     stream,
                     entry: entry,
                     shouldPlay: autoplay && self.isPlaying,
-                    startPosition: startPosition,
+                    // `pendingSeek` may have been updated by a seek during the
+                    // resolve; prefer it so the user's target is applied.
+                    startPosition: self.pendingSeek ?? startPosition,
                     generation: gen
                 )
             } catch {
@@ -558,11 +587,21 @@ final class PlaybackController {
                 self.handleLoadFailure(message: Self.loadErrorMessage(for: error))
             }
         }
+        // Persist the selected index and refresh Now Playing immediately (via
+        // `persistQueueState`'s deferred update), matching `installLoadedItem`,
+        // so lock-screen metadata is not stale while the resolve runs.
+        persistQueueState()
     }
 
     /// Builds the `AVPlayerItem` for a resolved remote stream and installs it.
     /// The undocumented header-fields key is passed only when the stream
     /// actually carries extra HTTP headers.
+    ///
+    /// Deliberately does not clear `lastError`: a fresh load already clears it
+    /// in `loadCurrentEntry`, while `fallBackAfterItemFailure` stores the
+    /// failed entry's message *after* starting the async resolve for the next
+    /// entry and expects it to survive this install. A successful retry clears
+    /// its own error in `retryRemoteEntry`.
     private func installRemoteItem(
         _ stream: StreamInfo,
         entry: QueueEntry,
@@ -578,7 +617,6 @@ final class PlaybackController {
             let asset = AVURLAsset(url: stream.url, options: options)
             item = AVPlayerItem(asset: asset)
         }
-        lastError = nil
         installLoadedItem(
             item,
             entry: entry,
@@ -595,12 +633,14 @@ final class PlaybackController {
     private func handleLoadFailure(message: String) {
         clearPreload()
         currentItem = nil
+        isResolvingRemote = false
         player.pause()
         player.replaceCurrentItem(with: nil)
         isPlaying = false
         pendingSeek = nil
         resumeAfterPendingSeek = false
         isSeeking = false
+        retryProgressBaseline = 0
         position = 0
         lastError = message
         schedulePreload()
@@ -760,6 +800,29 @@ final class PlaybackController {
                 self?.handleItemDidFail(itemID: itemID, generation: gen, message: message)
             }
         }
+
+        // `AVPlayerItemFailedToPlayToEndTime` only fires for failures after
+        // playback has started; load-time failures (403/404 on the HLS
+        // playlist, unsupported codec, corrupt file) surface only as a failed
+        // item status. KVO callbacks can arrive on any thread, so extract
+        // Sendable identity values and hop to the main actor.
+        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            let failedItemID = ObjectIdentifier(item)
+            let message = item.error?.localizedDescription
+            Task { @MainActor in
+                self?.handleItemDidFail(itemID: failedItemID, generation: gen, message: message)
+            }
+        }
+        // The item may already have failed before the observation was
+        // installed (e.g. a rejected URL); report it asynchronously so the
+        // install path finishes first.
+        if item.status == .failed {
+            let message = item.error?.localizedDescription
+            Task { @MainActor [weak self] in
+                self?.handleItemDidFail(itemID: itemID, generation: gen, message: message)
+            }
+        }
     }
 
     private func removeItemObservers() {
@@ -772,6 +835,8 @@ final class PlaybackController {
             center.removeObserver(token)
             failedObserverToken = nil
         }
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
     }
 
     private func handleItemDidPlayToEnd(itemID: ObjectIdentifier, generation gen: UInt64) {
@@ -784,6 +849,7 @@ final class PlaybackController {
         if let entryID = engine.current?.entryID {
             streamRetryCounts[entryID] = nil
         }
+        retryProgressBaseline = 0
 
         let endPosition = duration > 0 ? duration : position
         position = endPosition
@@ -830,9 +896,9 @@ final class PlaybackController {
 
         // Remote streams carry signed, expiring URLs: re-resolve once and retry
         // the same entry before falling back to skipping/pausing. The per-entry
-        // counter is reset when the entry changes or when playback actually
-        // progresses/completes, so a stream that resolves but fails immediately
-        // retries exactly once and can never loop.
+        // counter is cleared when the entry changes, when playback completes,
+        // or only after meaningful playback progress past the retry point, so a
+        // stream that resolves but fails immediately can never loop.
         if let entry = engine.current, !entry.track.isLocal {
             let attempts = streamRetryCounts[entry.entryID] ?? 0
             if attempts < 1 {
@@ -846,10 +912,18 @@ final class PlaybackController {
     }
 
     /// Re-resolves the current remote entry after its item failed and installs
-    /// a fresh item. Bumps the generation so late callbacks from the failed
-    /// item are ignored. If the re-resolve fails, falls back to the normal
-    /// failure handling (skip paused or discard the item).
+    /// a fresh item, resuming from the position reached before the failure.
+    /// Bumps the generation so late callbacks from the failed item are
+    /// ignored. If the re-resolve fails, falls back to the normal failure
+    /// handling (skip paused or discard the item).
     private func retryRemoteEntry(_ entry: QueueEntry, wasPlaying: Bool, failureMessage: String) {
+        let currentPosition = position.isFinite ? max(0, position) : 0
+        let resume: Double
+        if duration.isFinite, duration > 0 {
+            resume = min(currentPosition, duration)
+        } else {
+            resume = currentPosition
+        }
         generation &+= 1
         let gen = generation
         seekSequence &+= 1
@@ -858,10 +932,15 @@ final class PlaybackController {
         currentItem = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
-        pendingSeek = nil
+        isResolvingRemote = true
+        // Queue the resume position as a pending seek: `installLoadedItem`
+        // only consumes `pendingSeek` (via `loadDuration`), so it must be set
+        // here for the fresh item to seek back instead of starting at 0.
+        pendingSeek = resume > 0 ? resume : nil
         resumeAfterPendingSeek = false
-        isSeeking = false
-        position = 0
+        isSeeking = pendingSeek != nil
+        position = resume
+        retryProgressBaseline = resume
         isPlaying = wasPlaying
         lastError = failureMessage
         updateNowPlaying()
@@ -874,11 +953,16 @@ final class PlaybackController {
                 guard let self,
                       self.generation == gen,
                       self.engine.current?.entryID == entry.entryID else { return }
+                // The retry succeeded: clear the error stored by the failed
+                // attempt (`installRemoteItem` preserves `lastError` for
+                // failure fallbacks that target a different entry).
+                self.lastError = nil
                 self.installRemoteItem(
                     stream,
                     entry: entry,
                     shouldPlay: wasPlaying && self.isPlaying,
-                    startPosition: nil,
+                    // Honour a seek issued while the re-resolve was in flight.
+                    startPosition: self.pendingSeek ?? (resume > 0 ? resume : nil),
                     generation: gen
                 )
             } catch {
@@ -931,6 +1015,7 @@ final class PlaybackController {
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentItem = nil
+        isResolvingRemote = false
         pendingSeek = nil
         resumeAfterPendingSeek = false
         isSeeking = false
@@ -956,20 +1041,32 @@ final class PlaybackController {
         if !isSeeking, seconds.isFinite, seconds >= 0 {
             position = seconds
         }
-        if isPlaying, seconds.isFinite, seconds > 0, let entryID = engine.current?.entryID {
-            // Playback is actually progressing: the stream works, so a later
-            // failure may retry the resolve once more.
-            streamRetryCounts[entryID] = nil
-        }
         if let itemDuration = currentItem?.duration {
             let value = itemDuration.seconds
             if value.isFinite && value > 0 {
                 duration = value
             }
         }
+        if isPlaying, let entryID = engine.current?.entryID,
+           Self.hasMadeMeaningfulProgress(seconds: seconds - retryProgressBaseline, duration: duration) {
+            // Playback progressed well past the failure point: the stream
+            // works, so a later failure may retry the resolve once more. A
+            // bare tick (or a seek back to the retry point) is not enough.
+            streamRetryCounts[entryID] = nil
+        }
         if isPlaying {
             persistPosition(force: false)
         }
+    }
+
+    /// Whether playback at `seconds` counts as meaningful progress for
+    /// clearing a remote entry's retry budget: more than 5 s, or at least half
+    /// the track when shorter (capped at 30 s) once the duration is known.
+    nonisolated static func hasMadeMeaningfulProgress(seconds: Double, duration: Double) -> Bool {
+        guard seconds.isFinite, seconds > 0 else { return false }
+        if seconds > 5 { return true }
+        guard duration.isFinite, duration > 0 else { return false }
+        return seconds >= min(30, duration * 0.5)
     }
 
     // MARK: - Audio session
@@ -1051,7 +1148,7 @@ final class PlaybackController {
             guard resume, engine.currentIndex != nil else { return }
             if currentItem == nil {
                 lastError = nil
-                loadCurrentEntry(autoplay: true)
+                loadCurrentEntry(autoplay: true, startPosition: pendingSeek)
                 return
             }
             if duration > 0, position >= duration - 0.05 {
@@ -1090,6 +1187,7 @@ final class PlaybackController {
         removeItemObservers()
         rebuildPlayer()
         currentItem = nil
+        isResolvingRemote = false
         preloadedItem = nil
         preloadedIndex = nil
         preloadedEntryID = nil
@@ -1097,6 +1195,7 @@ final class PlaybackController {
         resumeAfterPendingSeek = false
         isSeeking = false
         isPlaying = false
+        retryProgressBaseline = 0
         lastPositionPersistDate = Date.distantPast
 
         guard hadTrack else {
@@ -1272,6 +1371,7 @@ final class PlaybackController {
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentItem = nil
+        isResolvingRemote = false
         clearPreload()
         streamRetryCounts.removeAll()
         pendingSeek = nil
@@ -1280,6 +1380,7 @@ final class PlaybackController {
         isPlaying = false
         position = 0
         duration = 0
+        retryProgressBaseline = 0
         lastPositionPersistDate = Date.distantPast
     }
 

@@ -326,11 +326,11 @@ providers registered in pass 2: SoundCloud only).
 struct TrackStreamResolver: Sendable {
     let resolve: @Sendable (Track) async throws -> StreamInfo
     let canPlay: @Sendable (Track) -> Bool
-    static let localOnly: TrackStreamResolver
+    static func localOnly(musicRoot: URL) -> TrackStreamResolver
 }
 ```
 - `PlaybackController.init(settings:musicRoot:resolver:)` — `resolver` defaults to
-  `.localOnly` (local: resolve file URL under `musicRoot`, missing → `.unavailable`;
+  `.localOnly(musicRoot: musicRoot)` (local: resolve file URL under `musicRoot`, missing → `.unavailable`;
   `canPlay` = local && file exists). `restore()` keeps entries where `resolver.canPlay(track)`.
 - Loading a track: resolve stream asynchronously (Task with generation token), then
   build `AVPlayerItem` from `StreamInfo.url` (pass `AVURLAssetHTTPHeaderFieldsKey`

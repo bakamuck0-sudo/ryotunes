@@ -747,6 +747,38 @@ final class SoundCloudTests: XCTestCase {
         XCTAssertEqual(settings.string("soundcloud_client_id"), "cccccccccccccccccccccccccccccccc")
     }
 
+    func testClientIDRetriesDiscoveryAfterFallbackWithoutInvalidate() async throws {
+        let settings = try makeSettings()
+        let counter = Counter()
+        StubURLProtocol.handler = { request in
+            if counter.next() == 1 {
+                return self.stub(status: 500, body: "down")
+            }
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "soundcloud.com" {
+                return self.stub(
+                    body: #"<script src="https://a-v2.sndcdn.com/assets/app.js"></script>"#,
+                    contentType: "text/html"
+                )
+            }
+            return self.stub(
+                body: #"client_id:"cccccccccccccccccccccccccccccccc""#,
+                contentType: "application/javascript"
+            )
+        }
+        let clientID = SoundCloudClientID(settings: settings, session: makeStubbedSession())
+
+        let fallback = await clientID.clientID()
+        XCTAssertEqual(fallback, SoundCloudClientID.fallbackClientID)
+        XCTAssertNil(settings.string("soundcloud_client_id"))
+
+        // The fallback is not memoised: the next call retries discovery
+        // without waiting for a 401/403 invalidate.
+        let discovered = await clientID.clientID()
+        XCTAssertEqual(discovered, "cccccccccccccccccccccccccccccccc")
+        XCTAssertEqual(settings.string("soundcloud_client_id"), "cccccccccccccccccccccccccccccccc")
+    }
+
     // MARK: - Client status mapping
 
     func testClientRetriesOnceAfter401WithRediscoveredClientID() async throws {
@@ -894,6 +926,26 @@ final class SoundCloudTests: XCTestCase {
         }
     }
 
+    func testClientMapsCancelledTransportToCancellationError() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let session = makeStubbedSession()
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: []
+        )
+        StubURLProtocol.handler = { _ in throw URLError(.cancelled) }
+        do {
+            let _: SCTrack = try await client.get("/tracks/1")
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+            // Expected: cancellation is not reported as being offline.
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
+        }
+    }
+
     func testClientMapsDecodeFailureToDecoding() async throws {
         let settings = try makeSettings()
         try seedClientID(settings)
@@ -962,7 +1014,8 @@ final class SoundCloudTests: XCTestCase {
 
         XCTAssertEqual(stream.url.absoluteString, "https://cf-hls-media.sndcdn.com/playlist/abc.m3u8?token=xyz")
         XCTAssertEqual(stream.codec, "aac")
-        XCTAssertTrue(stream.headers.isEmpty)
+        XCTAssertEqual(stream.headers, ["User-Agent": SoundCloudClient.userAgent])
+        XCTAssertEqual(stream.headers["User-Agent"], SoundCloudClientID.userAgent)
         XCTAssertNil(stream.expiresAt)
 
         let transcodingRequest = try XCTUnwrap(log.snapshot().first { $0.host == "cf-media.sndcdn.com" })

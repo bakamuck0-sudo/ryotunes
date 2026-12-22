@@ -1059,6 +1059,29 @@ final class PlaybackControllerTests: XCTestCase {
         XCTAssertEqual(env.settings.string("queue_index"), "1")
     }
 
+    // MARK: - Remote retry progress
+
+    func testStreamRetryClearsOnlyAfterMeaningfulProgress() {
+        // Long tracks need more than 5 s of playback, not just one 0.25 s tick.
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 0.25, duration: 180))
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 5.0, duration: 180))
+        XCTAssertTrue(PlaybackController.hasMadeMeaningfulProgress(seconds: 5.25, duration: 180))
+        // Short tracks clear once half the track has played.
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 0.05, duration: 0.25))
+        XCTAssertTrue(PlaybackController.hasMadeMeaningfulProgress(seconds: 0.125, duration: 0.25))
+        // The half-duration rule is capped at 30 s.
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 29.9, duration: 60))
+        XCTAssertTrue(PlaybackController.hasMadeMeaningfulProgress(seconds: 30, duration: 60))
+        // Unknown duration relies on the 5 s rule only.
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 3, duration: 0))
+        XCTAssertTrue(PlaybackController.hasMadeMeaningfulProgress(seconds: 6, duration: 0))
+        // Zero, negative and non-finite values never count.
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 0, duration: 180))
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: -1, duration: 180))
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: .nan, duration: 180))
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: .infinity, duration: 180))
+    }
+
     // MARK: - Volume persistence
 
     @MainActor

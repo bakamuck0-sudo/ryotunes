@@ -16,6 +16,7 @@ struct SearchView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var query = ""
+    @State private var lastRequestedQuery = ""
     @State private var phase: Phase = .idle
     @State private var results: [Track] = []
     @State private var resultQuery = ""
@@ -77,7 +78,11 @@ struct SearchView: View {
         }
         .scrollDismissesKeyboard(.immediately)
         .onChange(of: query) { _, newValue in
-            beginSearch(newValue.trimmingCharacters(in: .whitespacesAndNewlines), debounce: true)
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Whitespace-only edits leave the trimmed query unchanged: keep the
+            // current results (or in-flight search) instead of restarting it.
+            guard trimmed != lastRequestedQuery else { return }
+            beginSearch(trimmed, debounce: true)
         }
         .onDisappear {
             cancelTasks()
@@ -308,6 +313,7 @@ struct SearchView: View {
     /// working slab only shows when there is nothing to keep.
     @MainActor
     private func beginSearch(_ trimmed: String, debounce: Bool) {
+        lastRequestedQuery = trimmed
         cancelTasks()
         generation &+= 1
         let gen = generation

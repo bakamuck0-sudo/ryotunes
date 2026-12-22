@@ -81,7 +81,15 @@ actor SoundCloudClient {
         guard let url = URL(string: resolved.url), !resolved.url.isEmpty else {
             throw ProviderError.decoding("SoundCloud returned an invalid stream URL")
         }
-        return StreamInfo(url: url, headers: [:], codec: Self.codec(for: chosen), expiresAt: nil)
+        // SoundCloud's resolved HLS URLs are tied to the guest session's user
+        // agent (the Go client sets it on the resolved stream request too), so
+        // carry it as a header for AVURLAsset.
+        return StreamInfo(
+            url: url,
+            headers: ["User-Agent": SoundCloudClient.userAgent],
+            codec: Self.codec(for: chosen),
+            expiresAt: nil
+        )
     }
 
     // MARK: - Core request loop
@@ -132,7 +140,10 @@ actor SoundCloudClient {
                     do {
                         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     } catch {
-                        throw ProviderError.offline
+                        // Task.sleep only throws when the calling task was
+                        // cancelled: propagate cancellation, do not report the
+                        // caller's cancellation as being offline.
+                        throw CancellationError()
                     }
                 }
                 continue
@@ -158,7 +169,14 @@ actor SoundCloudClient {
             return (data, http)
         } catch let error as ProviderError {
             throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             // URLError (offline, timeout, DNS, ...) and anything else from the
             // transport: treat as unreachable.
             throw ProviderError.offline
