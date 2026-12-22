@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Settings for pass 1: only what is real. Volume bound to the playback
-/// controller, the library's actual counts, and the app's own facts with a
-/// colophon in the Lithic voice. No switches that do nothing.
+/// Settings: only what is real. Volume bound to the playback controller, the
+/// SoundCloud account that unlocks likes and personal playlists, the library's
+/// actual counts, and the app's own facts with a colophon in the Lithic voice.
+/// No switches that do nothing.
 struct SettingsView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
@@ -17,7 +18,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
                     title: "Settings",
-                    lead: "How Ryotunes plays, what it keeps on this iPhone, and which Ryotunes this is.",
+                    lead: "How Ryotunes plays, your SoundCloud account, what it keeps on this iPhone, and which Ryotunes this is.",
                     facts: [
                         SpecFact(label: "Version", value: version),
                         SpecFact(label: "Songs", value: TimeFormat.count(tracks.count))
@@ -27,7 +28,7 @@ struct SettingsView: View {
 
                 // MARK: Playback
 
-                LithicSectionHead(title: "Playback", mark: "01 / 03")
+                LithicSectionHead(title: "Playback", mark: "01 / 04")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(1)
                 LithicSlab {
@@ -36,11 +37,20 @@ struct SettingsView: View {
                 .padding(.top, LithicMetrics.sectionTitleGap)
                 .lithicReveal(1)
 
-                // MARK: Library
+                // MARK: SoundCloud
 
-                LithicSectionHead(title: "Library", mark: "02 / 03")
+                LithicSectionHead(title: "SoundCloud", mark: "02 / 04")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(2)
+                SettingsSoundCloudSection()
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                    .lithicReveal(2)
+
+                // MARK: Library
+
+                LithicSectionHead(title: "Library", mark: "03 / 04")
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(3)
                 LithicSlab {
                     VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
                         LithicFacts(rows: [
@@ -58,13 +68,13 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.top, LithicMetrics.sectionTitleGap)
-                .lithicReveal(2)
+                .lithicReveal(3)
 
                 // MARK: About
 
-                LithicSectionHead(title: "About", mark: "03 / 03")
+                LithicSectionHead(title: "About", mark: "04 / 04")
                     .padding(.top, LithicMetrics.headerBottom)
-                    .lithicReveal(3)
+                    .lithicReveal(4)
                 LithicSlab {
                     VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
                         LithicFacts(rows: [
@@ -85,7 +95,7 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.top, LithicMetrics.sectionTitleGap)
-                .lithicReveal(3)
+                .lithicReveal(4)
 
                 LithicColophon(pageID: "settings")
                     .padding(.top, LithicMetrics.pageBottom)
@@ -116,5 +126,130 @@ private struct SettingsPlaybackSection: View {
             }
             LithicSlider(value: $playback.volume, label: "Volume")
         }
+    }
+}
+
+/// The SoundCloud account slab: signed out, a gold "Sign in to SoundCloud"
+/// plaque that opens SoundCloud's own sign-in sheet (the plaque shows the
+/// working seal and says it is waiting while the sheet is up); signed in, the
+/// account name and a "Sign out" plaque. Every outcome is told: a placard on
+/// success, a Lithic dialog on failure, and silence when the sheet was simply
+/// closed without finishing.
+private struct SettingsSoundCloudSection: View {
+    @Environment(AppEnvironment.self) private var env
+    @Environment(LithicOverlayCenter.self) private var overlays
+    @Environment(\.lithicTheme) private var theme
+
+    @State private var isSigningIn = false
+
+    var body: some View {
+        LithicSlab {
+            if env.soundCloudAuth.isSignedIn {
+                signedIn
+            } else {
+                signedOut
+            }
+        }
+    }
+
+    private var accountName: String {
+        let name = env.soundCloudAuth.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "Signed in" : name
+    }
+
+    private var signedOut: some View {
+        VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+            VStack(alignment: .leading, spacing: 2) {
+                LithicText("Not signed in", role: .row, color: theme.colors.fg)
+                LithicText(
+                    "Sign in to reach your likes and private playlists, with high quality streams. Guest listening works without an account.",
+                    role: .detail,
+                    color: theme.colors.fg2
+                )
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                LithicPlaqueButton(
+                    title: isSigningIn ? "Waiting for SoundCloud" : "Sign in to SoundCloud",
+                    systemImage: "person.crop.circle",
+                    tier: .gold,
+                    size: .regular,
+                    busy: isSigningIn
+                ) {
+                    signIn()
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var signedIn: some View {
+        VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+            LithicFacts(rows: [
+                LithicFact(label: "Account", value: accountName),
+                LithicFact(label: "Source", value: "SoundCloud")
+            ])
+            LithicHairline(color: theme.colors.vein)
+            LithicText(
+                "Likes and private playlists are read from this account. Sign out to listen as a guest.",
+                role: .caption,
+                color: theme.colors.fg3
+            )
+            HStack(spacing: 8) {
+                LithicPlaqueButton(
+                    title: "Sign out",
+                    systemImage: "rectangle.portrait.and.arrow.right",
+                    tier: .dangerLine,
+                    size: .small
+                ) {
+                    signOut()
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    // MARK: Actions
+
+    @MainActor
+    private func signIn() {
+        guard !isSigningIn else { return }
+        isSigningIn = true
+        let auth = env.soundCloudAuth
+        let overlayCenter = overlays
+        Task { @MainActor in
+            defer { isSigningIn = false }
+            do {
+                try await auth.signIn()
+                let name = auth.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if name.isEmpty {
+                    overlayCenter.showPlacard("Signed in to SoundCloud")
+                } else {
+                    overlayCenter.showPlacard("Signed in as \(name)")
+                }
+                LithicHaptics.select()
+            } catch is CancellationError {
+                // The sheet was closed without finishing: nothing to report.
+            } catch {
+                let message: String
+                if let providerError = error as? ProviderError {
+                    message = providerError.userMessage
+                } else {
+                    message = "Sign-in did not finish. Check your connection and try again."
+                }
+                overlayCenter.present(LithicDialogModel(
+                    title: "Could not sign in to SoundCloud",
+                    message: message,
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
+            }
+        }
+    }
+
+    @MainActor
+    private func signOut() {
+        env.soundCloudAuth.signOut()
+        overlays.showPlacard("Signed out of SoundCloud")
+        LithicHaptics.select()
     }
 }

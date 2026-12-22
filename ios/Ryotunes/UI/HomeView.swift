@@ -1,63 +1,106 @@
 import SwiftUI
+import Foundation
 
-/// The Home cover: the name, what is playing (or an honest note that nothing
-/// is), and what lives on this iPhone. Everything shown is read from the
-/// environment; nothing is invented.
+/// What one provider's Home call has produced so far.
+private enum ProviderHomeState: Equatable {
+    case loading
+    case loaded([Shelf])
+    case failed(String)
+    case unavailable
+}
+
+/// The outcome of one `home()` call, carried back to the main actor.
+private enum HomeFetchOutcome: Sendable {
+    case loaded([Shelf])
+    case failed(String)
+    case unavailable
+    case cancelled
+}
+
+/// The Home cover (00 表紙): what is playing, the shelves SoundCloud and
+/// YouTube Music have for today, and what lives on this iPhone. Both providers
+/// are asked at once; each keeps its own loading, error and retry state so one
+/// failing never hides the other. Shelves push playlist and artist pages inside
+/// the place's own NavigationStack; song cards resolve their track and play.
 struct HomeView: View {
     @Environment(AppEnvironment.self) private var env
+    @Environment(LithicOverlayCenter.self) private var overlays
     @Environment(\.lithicTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let onOpenNowPlaying: () -> Void
     let onOpenLibrary: () -> Void
 
+    @State private var path: [BrowseRoute] = []
+    @State private var providerStates: [ProviderID: ProviderHomeState] = [
+        .soundcloud: .loading,
+        .youtube: .loading
+    ]
+    @State private var hasStartedLoad = false
+    @State private var loadGeneration = 0
+    @State private var loadTask: Task<Void, Never>?
+    @State private var pendingSongID: String?
+
     var body: some View {
-        let tracks = env.library.tracks
+        NavigationStack(path: $path) {
+            homeScroll
+                .navigationDestination(for: BrowseRoute.self) { route in
+                    destination(for: route)
+                }
+                .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    // MARK: Page
+
+    private var homeScroll: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
                     title: "Ryotunes",
-                    lead: "Your music on this iPhone, ready when you are.",
+                    lead: "Now playing, shelves from SoundCloud and YouTube Music, and what lives on this iPhone.",
                     facts: [
-                        SpecFact(label: "Songs", value: TimeFormat.count(tracks.count)),
+                        SpecFact(label: "Songs", value: TimeFormat.count(env.library.tracks.count)),
                         SpecFact(label: "Queue", value: TimeFormat.count(env.playback.queue.count)),
-                        SpecFact(label: "Source", value: "Local")
+                        SpecFact(label: "Sources", value: TimeFormat.count(sourceCount))
                     ]
                 )
                 .lithicReveal(0)
 
-                LithicSectionHead(title: "Now playing", mark: "01 / 02")
+                LithicSectionHead(title: "Now playing", mark: LithicOrdinal.mark(1, of: sectionTotal))
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(1)
                 HomeNowPlayingCard(onOpen: onOpenNowPlaying, onOpenLibrary: onOpenLibrary)
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(1)
 
-                LithicSectionHead(title: "On this iPhone", mark: "02 / 02")
+                providerBlocks
                     .padding(.top, LithicMetrics.headerBottom)
-                    .lithicReveal(2)
-                LithicSlab {
-                    VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
-                        LithicFacts(rows: [
-                            LithicFact(label: "Songs", value: TimeFormat.count(tracks.count)),
-                            LithicFact(label: "Listening time", value: TimeFormat.total(tracks.reduce(0) { $0 + $1.duration })),
-                            LithicFact(label: "Kept on", value: "This iPhone"),
-                            LithicFact(label: "Sources", value: "Local files")
-                        ])
-                        LithicHairline(color: theme.colors.vein)
-                        HStack {
-                            LithicPlaqueButton(
-                                title: "Open library",
-                                systemImage: "music.note.list",
-                                tier: .quiet,
-                                size: .small,
-                                action: onOpenLibrary
-                            )
-                            Spacer(minLength: 0)
-                        }
+
+                if showsNothingToBrowse {
+                    EmptyState(
+                        systemImage: "square.grid.2x2",
+                        title: "Nothing to browse yet",
+                        message: "SoundCloud and YouTube Music have no shelves to show right now. Your library still plays on this iPhone."
+                    ) {
+                        LithicPlaqueButton(
+                            title: "Open library",
+                            systemImage: "music.note.list",
+                            tier: .quiet,
+                            size: .regular,
+                            action: onOpenLibrary
+                        )
                     }
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                    .lithicReveal(2)
                 }
-                .padding(.top, LithicMetrics.sectionTitleGap)
-                .lithicReveal(2)
+
+                LithicSectionHead(title: "On this iPhone", mark: LithicOrdinal.mark(sectionTotal, of: sectionTotal))
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(3)
+                factsSlab
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                    .lithicReveal(3)
 
                 LithicColophon(pageID: "home")
                     .padding(.top, LithicMetrics.pageBottom)
@@ -65,6 +108,340 @@ struct HomeView: View {
             .padding(.horizontal, LithicMetrics.pageInset)
             .padding(.top, 8)
             .padding(.bottom, LithicMetrics.pageInset)
+        }
+        .refreshable {
+            await reloadAll()
+        }
+        .task {
+            await startLoadIfNeeded()
+        }
+        .animation(reduceMotion ? nil : LithicMotion.quickAnimation, value: providerStates)
+    }
+
+    // MARK: Sections
+
+    private var sourceCount: Int {
+        1 + BrowseCopy.catalogProviders.filter { env.providers.provider(for: $0) != nil }.count
+    }
+
+    private var sourceSummary: String {
+        var names = ["Local files"]
+        for id in BrowseCopy.catalogProviders where env.providers.provider(for: id) != nil {
+            names.append(BrowseCopy.providerName(id))
+        }
+        return names.joined(separator: ", ")
+    }
+
+    private var factsSlab: some View {
+        let tracks = env.library.tracks
+        return LithicSlab {
+            VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+                LithicFacts(rows: [
+                    LithicFact(label: "Songs", value: TimeFormat.count(tracks.count)),
+                    LithicFact(label: "Listening time", value: TimeFormat.total(tracks.reduce(0) { $0 + $1.duration })),
+                    LithicFact(label: "Kept on", value: "This iPhone"),
+                    LithicFact(label: "Sources", value: sourceSummary)
+                ])
+                LithicHairline(color: theme.colors.vein)
+                HStack {
+                    LithicPlaqueButton(
+                        title: "Open library",
+                        systemImage: "music.note.list",
+                        tier: .quiet,
+                        size: .small,
+                        action: onOpenLibrary
+                    )
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    // MARK: Provider shelves
+
+    private var providerBlocks: some View {
+        VStack(alignment: .leading, spacing: LithicSpace.s4) {
+            ForEach(BrowseCopy.catalogProviders, id: \.self) { provider in
+                providerBlock(for: provider)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func providerBlock(for provider: ProviderID) -> some View {
+        let currentState = state(for: provider)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                LithicProviderMark(provider: provider)
+                Rectangle()
+                    .fill(theme.colors.lineWash)
+                    .frame(height: LithicMetrics.hairline)
+                    .accessibilityHidden(true)
+            }
+            switch currentState {
+            case .loading:
+                LithicLoadSlab(
+                    title: "Loading \(BrowseCopy.providerName(provider))",
+                    detail: "Fetching shelves from \(BrowseCopy.providerName(provider))."
+                )
+                .padding(.top, LithicMetrics.sectionTitleGap)
+            case .unavailable:
+                LithicErrorSlab(
+                    title: "\(BrowseCopy.providerName(provider)) is not available",
+                    message: "This iPhone has no \(BrowseCopy.providerName(provider)) source to ask. Your library still plays."
+                )
+                .padding(.top, LithicMetrics.sectionTitleGap)
+            case .failed(let message):
+                LithicErrorSlab(
+                    title: "Could not load \(BrowseCopy.providerName(provider))",
+                    message: message,
+                    onRetry: { retry(provider) }
+                )
+                .padding(.top, LithicMetrics.sectionTitleGap)
+            case .loaded(let shelves):
+                if shelves.isEmpty {
+                    LithicSlab(inset: LithicMetrics.contentInsetCompact) {
+                        LithicText(
+                            "No shelves from \(BrowseCopy.providerName(provider)) right now.",
+                            role: .detail,
+                            color: theme.colors.fg2
+                        )
+                    }
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                } else {
+                    ForEach(Array(shelves.enumerated()), id: \.element.id) { pair in
+                        LithicBrowseShelf(
+                            title: pair.element.title,
+                            mark: LithicOrdinal.mark(shelfStartIndex(for: provider) + pair.offset, of: sectionTotal),
+                            items: pair.element.items,
+                            busyItemID: pendingSongID,
+                            onSelect: { item in handle(item) }
+                        )
+                        .padding(.top, pair.offset == 0 ? LithicMetrics.sectionTitleGap : LithicMetrics.sectionBelow)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Section numbering
+
+    private func state(for provider: ProviderID) -> ProviderHomeState {
+        providerStates[provider] ?? .loading
+    }
+
+    /// 1-based section number of a provider's first shelf: Now playing is 1,
+    /// then every shelf of the providers before it.
+    private func shelfStartIndex(for provider: ProviderID) -> Int {
+        var index = 2
+        for id in BrowseCopy.catalogProviders {
+            if id == provider { break }
+            if case .loaded(let shelves) = state(for: id) {
+                index += shelves.count
+            }
+        }
+        return index
+    }
+
+    private var totalShelfCount: Int {
+        BrowseCopy.catalogProviders.reduce(0) { partial, id in
+            if case .loaded(let shelves) = state(for: id) {
+                return partial + shelves.count
+            }
+            return partial
+        }
+    }
+
+    /// Now playing + every shelf + "On this iPhone".
+    private var sectionTotal: Int {
+        1 + totalShelfCount + 1
+    }
+
+    private var hasAnyShelves: Bool {
+        BrowseCopy.catalogProviders.contains { id in
+            if case .loaded(let shelves) = state(for: id), !shelves.isEmpty { return true }
+            return false
+        }
+    }
+
+    private var isLoadingAnyProvider: Bool {
+        BrowseCopy.catalogProviders.contains { state(for: $0) == .loading }
+    }
+
+    private var showsNothingToBrowse: Bool {
+        !isLoadingAnyProvider && !hasAnyShelves
+    }
+
+    // MARK: Navigation
+
+    @ViewBuilder
+    private func destination(for route: BrowseRoute) -> some View {
+        switch route {
+        case .playlist(let provider, let id, let title, let thumbnailURL, let isAlbum):
+            PlaylistDetailView(
+                providerID: provider,
+                playlistID: id,
+                fallbackTitle: title,
+                fallbackThumbnail: thumbnailURL,
+                isAlbum: isAlbum
+            )
+            .toolbar(.hidden, for: .navigationBar)
+        case .artist(let provider, let id, let title, let thumbnailURL):
+            ArtistDetailView(
+                providerID: provider,
+                artistID: id,
+                fallbackName: title,
+                fallbackThumbnail: thumbnailURL,
+                onOpen: { item in open(item) }
+            )
+            .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    // MARK: Actions
+
+    @MainActor
+    private func handle(_ item: BrowseItem) {
+        switch item.kind {
+        case .song:
+            playSong(item)
+        case .album, .playlist, .artist:
+            open(item)
+        case .station:
+            overlays.present(LithicDialogModel(
+                title: "Stations are not ready yet",
+                message: "Ryotunes can't play stations from this shelf yet. Choose a song, album, artist or playlist instead.",
+                actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+            ))
+        }
+    }
+
+    @MainActor
+    private func open(_ item: BrowseItem) {
+        guard let route = BrowseRoute(item: item) else { return }
+        LithicHaptics.select()
+        path.append(route)
+    }
+
+    @MainActor
+    private func playSong(_ item: BrowseItem) {
+        guard pendingSongID == nil else { return }
+        guard let provider = env.providers.provider(for: item.provider) else {
+            overlays.present(LithicDialogModel(
+                title: "Could not play “\(item.title)”",
+                message: "\(BrowseCopy.providerName(item.provider)) is not available on this iPhone. Your library still plays.",
+                actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+            ))
+            return
+        }
+        pendingSongID = item.id
+        let playback = env.playback
+        let overlayCenter = overlays
+        let title = item.title
+        let source = item.provider
+        let trackID = item.id
+        Task { @MainActor in
+            defer { pendingSongID = nil }
+            do {
+                let track = try await provider.track(id: trackID)
+                playback.play(tracks: [track], startingAt: 0)
+                LithicHaptics.tap()
+            } catch {
+                if error is CancellationError { return }
+                let message = BrowseCopy.errorMessage(for: error, provider: source)
+                overlayCenter.present(LithicDialogModel(
+                    title: "Could not play “\(title)”",
+                    message: message,
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
+            }
+        }
+    }
+
+    // MARK: Loading
+
+    /// First appearance starts the load; coming back from a pushed page keeps
+    /// the shelves already in state (the task outlives the push, so a provider
+    /// still in flight finishes and lands instead of sticking on its seal).
+    @MainActor
+    private func startLoadIfNeeded() async {
+        guard !hasStartedLoad else { return }
+        hasStartedLoad = true
+        loadProviders(markLoading: true)
+    }
+
+    @MainActor
+    private func loadProviders(markLoading: Bool) {
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        let registry = env.providers
+        if markLoading {
+            providerStates[.soundcloud] = .loading
+            providerStates[.youtube] = .loading
+        }
+        loadTask?.cancel()
+        loadTask = Task { @MainActor in
+            await runLoad(registry: registry, generation: gen)
+        }
+    }
+
+    @MainActor
+    private func reloadAll() async {
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        let registry = env.providers
+        loadTask?.cancel()
+        loadTask = nil
+        await runLoad(registry: registry, generation: gen)
+    }
+
+    @MainActor
+    private func runLoad(registry: ProviderRegistry, generation gen: Int) async {
+        async let soundCloud = HomeView.fetchHome(providerID: .soundcloud, registry: registry)
+        async let youtube = HomeView.fetchHome(providerID: .youtube, registry: registry)
+        let (soundCloudOutcome, youtubeOutcome) = await (soundCloud, youtube)
+        guard !Task.isCancelled, gen == loadGeneration else { return }
+        apply(soundCloudOutcome, to: .soundcloud)
+        apply(youtubeOutcome, to: .youtube)
+    }
+
+    @MainActor
+    private func retry(_ provider: ProviderID) {
+        providerStates[provider] = .loading
+        let registry = env.providers
+        let gen = loadGeneration
+        Task { @MainActor in
+            let outcome = await HomeView.fetchHome(providerID: provider, registry: registry)
+            guard !Task.isCancelled, gen == loadGeneration else { return }
+            apply(outcome, to: provider)
+        }
+    }
+
+    @MainActor
+    private func apply(_ outcome: HomeFetchOutcome, to provider: ProviderID) {
+        switch outcome {
+        case .loaded(let shelves):
+            providerStates[provider] = .loaded(shelves.filter { !$0.items.isEmpty })
+        case .failed(let message):
+            providerStates[provider] = .failed(message)
+        case .unavailable:
+            providerStates[provider] = .unavailable
+        case .cancelled:
+            break
+        }
+    }
+
+    nonisolated private static func fetchHome(providerID: ProviderID, registry: ProviderRegistry) async -> HomeFetchOutcome {
+        guard let provider = registry.provider(for: providerID) else {
+            return .unavailable
+        }
+        do {
+            let shelves = try await provider.home()
+            if Task.isCancelled { return .cancelled }
+            return .loaded(shelves)
+        } catch {
+            if Task.isCancelled || error is CancellationError { return .cancelled }
+            return .failed(BrowseCopy.errorMessage(for: error, provider: providerID))
         }
     }
 }
@@ -117,7 +494,7 @@ private struct HomeNowPlayingCard: View {
             LithicSlab {
                 VStack(alignment: .leading, spacing: 0) {
                     LithicText("Nothing playing yet", role: .row, color: theme.colors.fg)
-                    LithicText("Choose a song in your library and it plays here.", role: .detail, color: theme.colors.fg2)
+                    LithicText("Choose a song in your library or a shelf and it plays here.", role: .detail, color: theme.colors.fg2)
                         .padding(.top, 2)
                     HStack {
                         LithicPlaqueButton(

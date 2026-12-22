@@ -1,13 +1,15 @@
 import SwiftUI
 import Foundation
 
-/// The Search place (06 検索): one field over SoundCloud. Typing debounces for
-/// 300 ms and asks the SoundCloud provider for songs; the results sit in a
-/// Lithic slab of track rows that play as a queue, page in more on reaching
-/// the end, and mark the current track. Every state is honest: an invitation
-/// before a query, a lapis working seal while the first page is on its way, a
-/// plain empty state when nothing matches, and a retry plaque when the request
-/// fails. Clearing the field cancels pending work and returns to the invitation.
+/// The Search place (06 検索): one field and a source switch over SoundCloud
+/// and YouTube Music. Typing debounces for 300 ms and asks the chosen provider
+/// for songs; the results sit in a Lithic slab of track rows that play as a
+/// queue, page in more on reaching the end, and mark the current track.
+/// Switching source restarts the search for the current query at once. Every
+/// state is honest: an invitation before a query, a lapis working seal while
+/// the first page is on its way, a plain empty state when nothing matches, and
+/// a retry plaque when the request fails. Clearing the field cancels pending
+/// work and returns to the invitation.
 struct SearchView: View {
     let onOpenLibrary: () -> Void
 
@@ -15,11 +17,13 @@ struct SearchView: View {
     @Environment(\.lithicTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var providerID: ProviderID = .soundcloud
     @State private var query = ""
     @State private var lastRequestedQuery = ""
     @State private var phase: Phase = .idle
     @State private var results: [Track] = []
     @State private var resultQuery = ""
+    @State private var resultSource: ProviderID = .soundcloud
     @State private var nextToken: String?
     @State private var isSearching = false
     @State private var isLoadingMore = false
@@ -42,25 +46,33 @@ struct SearchView: View {
         case unavailable
     }
 
+    private var providerName: String {
+        BrowseCopy.providerName(providerID)
+    }
+
     var body: some View {
-        let providerAvailable = env.providers.provider(for: .soundcloud) != nil
+        let providerAvailable = env.providers.provider(for: providerID) != nil
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
                     title: "Search",
-                    lead: "Find any song on SoundCloud and play it here.",
-                    facts: providerAvailable ? [SpecFact(label: "Source", value: "SoundCloud")] : []
+                    lead: "Find any song on \(providerName) and play it here.",
+                    facts: providerAvailable ? [SpecFact(label: "Source", value: providerName)] : []
                 )
                 .lithicReveal(0)
 
+                providerSwitch
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(1)
+
                 LithicSearchField(
                     text: $query,
-                    prompt: "Search SoundCloud",
+                    prompt: "Search \(providerName)",
                     isEnabled: providerAvailable,
-                    accessibilityLabel: "Search SoundCloud",
+                    accessibilityLabel: "Search \(providerName)",
                     onSubmit: { submitSearch() }
                 )
-                .padding(.top, LithicMetrics.headerBottom)
+                .padding(.top, 4)
                 .lithicReveal(1)
 
                 searchingZone
@@ -91,6 +103,24 @@ struct SearchView: View {
         .animation(reduceMotion ? nil : LithicMotion.quickAnimation, value: phase)
     }
 
+    // MARK: - Source switch
+
+    /// The source chips above the field. The chosen one wears the `sel` plane
+    /// with `onSel` ink (LithicChip); switching restarts the search for what is
+    /// already typed.
+    private var providerSwitch: some View {
+        HStack(spacing: LithicMetrics.chipGap) {
+            ForEach(BrowseCopy.catalogProviders, id: \.self) { id in
+                LithicChip(title: BrowseCopy.providerName(id), isOn: id == providerID) {
+                    selectProvider(id)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: LithicMetrics.hitTarget)
+        .accessibilityElement(children: .contain)
+    }
+
     // MARK: - States
 
     /// The line under the field while a new query is debounced or in flight
@@ -101,7 +131,7 @@ struct SearchView: View {
             if isSearching && phase == .results && !results.isEmpty {
                 HStack(spacing: 8) {
                     WorkingSeal(size: 12, color: theme.colors.lapis)
-                    LithicText("Searching SoundCloud", role: .detail, color: theme.colors.lapis, lineLimit: 1)
+                    LithicText("Searching \(providerName)", role: .detail, color: theme.colors.lapis, lineLimit: 1)
                     Spacer(minLength: 0)
                 }
                 .transition(.opacity)
@@ -139,8 +169,8 @@ struct SearchView: View {
     private var idleState: some View {
         EmptyState(
             systemImage: "magnifyingglass",
-            title: "Search SoundCloud",
-            message: "Type a song, artist or mix to begin."
+            title: "Search \(providerName)",
+            message: BrowseCopy.searchIdleMessage(providerID)
         ) {
             LithicPlaqueButton(
                 title: "Open library",
@@ -155,8 +185,8 @@ struct SearchView: View {
     private var unavailableState: some View {
         EmptyState(
             systemImage: "cloud.slash",
-            title: "SoundCloud is not available",
-            message: "Search has no SoundCloud source to ask. Your library still plays on this iPhone."
+            title: "\(providerName) is not available",
+            message: "Search has no \(providerName) source to ask. Your library still plays on this iPhone."
         ) {
             LithicPlaqueButton(
                 title: "Open library",
@@ -173,7 +203,7 @@ struct SearchView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
                     WorkingSeal(size: 16, color: theme.colors.lapis)
-                    LithicText("Searching SoundCloud", role: .row, color: theme.colors.fg, lineLimit: 1)
+                    LithicText("Searching \(providerName)", role: .row, color: theme.colors.fg, lineLimit: 1)
                     Spacer(minLength: 0)
                 }
                 LithicText("Looking for “\(trimmedQuery)”", role: .detail, color: theme.colors.fg2, lineLimit: 2)
@@ -182,14 +212,14 @@ struct SearchView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(Text("Searching SoundCloud for \(trimmedQuery)"))
+        .accessibilityLabel(Text("Searching \(providerName) for \(trimmedQuery)"))
     }
 
     private var emptyResultsState: some View {
         EmptyState(
             systemImage: "magnifyingglass",
             title: "No results for “\(resultQuery)”",
-            message: "Nothing on SoundCloud matches. Try another spelling."
+            message: "Nothing on \(providerName) matches. Try another spelling."
         )
     }
 
@@ -225,7 +255,7 @@ struct SearchView: View {
 
     private var resultsState: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SearchSpecStrip(count: results.count, query: resultQuery)
+            SearchSpecStrip(count: results.count, query: resultQuery, source: resultSource)
             LithicSlab(inset: 0) {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(results.enumerated()), id: \.element.id) { pair in
@@ -306,11 +336,38 @@ struct SearchView: View {
         beginSearch(trimmed, debounce: false)
     }
 
-    /// Starts (or restarts) the search for `trimmed`. Every query change bumps
-    /// the generation and cancels the previous task, so a late answer from an
-    /// older query is dropped both by cancellation and by the generation check.
-    /// Previous results stay on screen while the next query is on its way; the
-    /// working slab only shows when there is nothing to keep.
+    /// Switches the source chip. With an empty field the page simply returns
+    /// to the invitation for the new source; with a query typed, the search
+    /// restarts at once so results, strip and states all speak for the source
+    /// now chosen.
+    @MainActor
+    private func selectProvider(_ newID: ProviderID) {
+        guard newID != providerID else { return }
+        providerID = newID
+        LithicHaptics.select()
+        let trimmed = trimmedQuery
+        if trimmed.isEmpty {
+            cancelTasks()
+            generation &+= 1
+            lastRequestedQuery = ""
+            isSearching = false
+            isLoadingMore = false
+            loadMoreError = nil
+            nextToken = nil
+            results = []
+            resultQuery = ""
+            phase = .idle
+        } else {
+            beginSearch(trimmed, debounce: false)
+        }
+    }
+
+    /// Starts (or restarts) the search for `trimmed` on the chosen source.
+    /// Every query change bumps the generation and cancels the previous task,
+    /// so a late answer from an older query or the other provider is dropped
+    /// both by cancellation and by the generation check. Previous results stay
+    /// on screen while the next query is on its way; the working slab only
+    /// shows when there is nothing to keep.
     @MainActor
     private func beginSearch(_ trimmed: String, debounce: Bool) {
         lastRequestedQuery = trimmed
@@ -329,10 +386,12 @@ struct SearchView: View {
             return
         }
 
-        guard let provider = env.providers.provider(for: .soundcloud) else {
+        let source = providerID
+        guard let provider = env.providers.provider(for: source) else {
             isSearching = false
             results = []
             resultQuery = trimmed
+            resultSource = source
             phase = .unavailable
             return
         }
@@ -351,12 +410,12 @@ struct SearchView: View {
                 }
                 guard !Task.isCancelled, gen == generation else { return }
             }
-            await performSearch(trimmed, generation: gen, provider: provider)
+            await performSearch(trimmed, source: source, generation: gen, provider: provider)
         }
     }
 
     @MainActor
-    private func performSearch(_ trimmed: String, generation gen: Int, provider: any MusicProvider) async {
+    private func performSearch(_ trimmed: String, source: ProviderID, generation gen: Int, provider: any MusicProvider) async {
         do {
             let page = try await provider.search(trimmed, kind: .tracks, offset: 0, limit: Self.pageSize)
             guard !Task.isCancelled, gen == generation, trimmedQuery == trimmed else { return }
@@ -366,6 +425,7 @@ struct SearchView: View {
             loadMoreError = nil
             results = fresh
             resultQuery = trimmed
+            resultSource = source
             nextToken = fresh.isEmpty ? nil : page.next
             phase = .results
         } catch {
@@ -375,8 +435,9 @@ struct SearchView: View {
             loadMoreError = nil
             results = []
             resultQuery = trimmed
+            resultSource = source
             nextToken = nil
-            phase = .failed(Self.errorMessage(for: error))
+            phase = .failed(BrowseCopy.errorMessage(for: error, provider: source))
         }
     }
 
@@ -399,7 +460,8 @@ struct SearchView: View {
     @MainActor
     private func loadMore() {
         guard !isLoadingMore, let token = nextToken else { return }
-        guard let provider = env.providers.provider(for: .soundcloud) else { return }
+        let source = providerID
+        guard let provider = env.providers.provider(for: source) else { return }
         let gen = generation
         isLoadingMore = true
         loadMoreError = nil
@@ -424,7 +486,7 @@ struct SearchView: View {
             } catch {
                 guard !Task.isCancelled, gen == generation else { return }
                 isLoadingMore = false
-                loadMoreError = Self.errorMessage(for: error)
+                loadMoreError = BrowseCopy.errorMessage(for: error, provider: source)
             }
         }
     }
@@ -448,24 +510,19 @@ struct SearchView: View {
         }
         return unique
     }
-
-    private static func errorMessage(for error: Error) -> String {
-        if let providerError = error as? ProviderError {
-            return providerError.userMessage
-        }
-        return "Could not reach SoundCloud. Check your connection and try again."
-    }
 }
 
 // MARK: - Results spec strip
 
-/// The strip over the results: how many songs came back, the source, and the
-/// query they answer, set like a page head's spec strip (mono capitals in
-/// `fg3`, values in `fg`, 18 apart). The first two facts hold their width and
-/// the query takes what is left, truncating at the tail when it is long.
+/// The strip over the results: how many songs came back, the source they came
+/// from, and the query they answer, set like a page head's spec strip (mono
+/// capitals in `fg3`, values in `fg`, 18 apart). The first two facts hold
+/// their width and the query takes what is left, truncating at the tail when
+/// it is long.
 private struct SearchSpecStrip: View {
     let count: Int
     let query: String
+    let source: ProviderID
 
     @Environment(\.lithicTheme) private var theme
 
@@ -473,7 +530,7 @@ private struct SearchSpecStrip: View {
         HStack(alignment: .firstTextBaseline, spacing: 18) {
             fact(label: "Results", value: TimeFormat.count(count))
                 .fixedSize(horizontal: true, vertical: false)
-            fact(label: "Source", value: "SoundCloud")
+            fact(label: "Source", value: BrowseCopy.providerName(source))
                 .fixedSize(horizontal: true, vertical: false)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 LithicText("Query", role: .monoSm, color: theme.colors.fg3, tracking: 1.2, uppercase: true, lineLimit: 1)
@@ -489,7 +546,7 @@ private struct SearchSpecStrip: View {
 
     private var accessibilitySummary: String {
         let noun = count == 1 ? "1 result" : "\(count) results"
-        return "\(noun) from SoundCloud for \(query)"
+        return "\(noun) from \(BrowseCopy.providerName(source)) for \(query)"
     }
 
     private func fact(label: String, value: String) -> some View {

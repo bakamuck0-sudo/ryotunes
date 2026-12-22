@@ -51,6 +51,7 @@ final class StubURLProtocol: URLProtocol {
 private final class RequestLog: @unchecked Sendable {
     private let lock = NSLock()
     private var urls: [URL] = []
+    private var requests: [URLRequest] = []
 
     func record(_ request: URLRequest) {
         lock.lock()
@@ -58,12 +59,19 @@ private final class RequestLog: @unchecked Sendable {
         if let url = request.url {
             urls.append(url)
         }
+        requests.append(request)
     }
 
     func snapshot() -> [URL] {
         lock.lock()
         defer { lock.unlock() }
         return urls
+    }
+
+    func requestSnapshot() -> [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests
     }
 }
 
@@ -75,6 +83,12 @@ private final class Counter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         value += 1
+        return value
+    }
+
+    func count() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
         return value
     }
 }
@@ -322,6 +336,39 @@ final class SoundCloudTests: XCTestCase {
 
     private func seedClientID(_ settings: SettingsStore) throws {
         try settings.set("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", for: "soundcloud_client_id")
+    }
+
+    private func makeAuth(
+        token: String = "token-123",
+        clientID: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        expiresIn: TimeInterval = 3600,
+        username: String = "Neon Artist",
+        userID: String = "7",
+        subject: String? = "7"
+    ) -> SoundCloudAuth {
+        SoundCloudAuth(
+            accessToken: token,
+            clientID: clientID,
+            expiresAt: Date().addingTimeInterval(expiresIn),
+            username: username,
+            userID: userID,
+            subject: subject
+        )
+    }
+
+    /// Builds an unsigned JWT (`header.payload.signature`) with a base64url
+    /// payload for the auth helper tests.
+    private func makeJWT(payload: [String: Any], padding: Bool = false) throws -> String {
+        let header = #"{"alg":"HS256","typ":"JWT"}"#
+        func encode(_ data: Data) -> String {
+            let raw = data.base64EncodedString()
+            let urlSafe = raw
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+            return padding ? urlSafe : urlSafe.replacingOccurrences(of: "=", with: "")
+        }
+        let payloadData = try JSONSerialization.data(withJSONObject: payload, options: [])
+        return encode(Data(header.utf8)) + "." + encode(payloadData) + ".signature"
     }
 
     // MARK: - Decoding and mapping
@@ -1336,8 +1383,10 @@ final class SoundCloudTests: XCTestCase {
         let related = try await provider.related(trackID: "sc:track:123")
         XCTAssertEqual(related.map(\.id), ["sc:track:124"])
 
-        let library = try await provider.library()
-        XCTAssertEqual(library, .empty)
+        // Guests have no library and cannot rate.
+        await expectProviderError(.signInRequired) {
+            _ = try await provider.library()
+        }
 
         await expectProviderError(.signInRequired) {
             try await provider.rate(trackID: "sc:track:123", rating: .liked)
@@ -1360,6 +1409,511 @@ final class SoundCloudTests: XCTestCase {
         await expectProviderError(.notFound) {
             _ = try await provider.related(trackID: "sc:user:7")
         }
+    }
+
+    // MARK: - Pass 3: SoundCloud auth
+
+    func testAuthFromOAuthTokenDecodesJWTClaims() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let exp = Int(now.timeIntervalSince1970) + 3600
+        let token = try makeJWT(payload: [
+            "exp": exp,
+            "client_id": "abcdef0123456789abcdef0123456789",
+            "sub": "42"
+        ])
+
+        let auth = try XCTUnwrap(SoundCloudAuthController.auth(fromOAuthToken: token, clientID: "fallback", now: now))
+        XCTAssertEqual(auth.accessToken, token)
+        XCTAssertEqual(auth.clientID, "abcdef0123456789abcdef0123456789")
+        XCTAssertEqual(auth.expiresAt, Date(timeIntervalSince1970: TimeInterval(exp)))
+        XCTAssertEqual(auth.subject, "42")
+        XCTAssertEqual(auth.userID, "42")
+        XCTAssertEqual(auth.username, "")
+
+        // Padded base64url payloads decode too.
+        let paddedToken = try makeJWT(payload: ["exp": exp, "sub": "42"], padding: true)
+        XCTAssertEqual(
+            SoundCloudAuthController.auth(fromOAuthToken: paddedToken, clientID: "fallback", now: now)?.subject,
+            "42"
+        )
+
+        // `azp` is used when `client_id` is missing or empty.
+        let azpToken = try makeJWT(payload: ["exp": exp, "client_id": "", "azp": "azp-client", "sub": "42"])
+        let azpAuth = try XCTUnwrap(SoundCloudAuthController.auth(fromOAuthToken: azpToken, clientID: "fallback", now: now))
+        XCTAssertEqual(azpAuth.clientID, "azp-client")
+
+        // Falls back to the supplied client id when the token carries none.
+        let bareToken = try makeJWT(payload: ["exp": exp])
+        let bare = try XCTUnwrap(SoundCloudAuthController.auth(fromOAuthToken: bareToken, clientID: "fallback", now: now))
+        XCTAssertEqual(bare.clientID, "fallback")
+        XCTAssertNil(bare.subject)
+        XCTAssertEqual(bare.userID, "")
+
+        // Expired tokens (exp <= now) are rejected.
+        XCTAssertNil(SoundCloudAuthController.auth(
+            fromOAuthToken: token,
+            clientID: "fallback",
+            now: Date(timeIntervalSince1970: TimeInterval(exp))
+        ))
+        XCTAssertNil(SoundCloudAuthController.auth(
+            fromOAuthToken: token,
+            clientID: "fallback",
+            now: Date(timeIntervalSince1970: TimeInterval(exp) + 1)
+        ))
+
+        // Malformed tokens / payloads decode to nil.
+        XCTAssertNil(SoundCloudAuthController.auth(fromOAuthToken: "not-a-jwt", clientID: "fallback", now: now))
+        XCTAssertNil(SoundCloudAuthController.auth(fromOAuthToken: "header.!!!notbase64!!!.sig", clientID: "fallback", now: now))
+        XCTAssertNil(SoundCloudAuthController.auth(fromOAuthToken: "header..sig", clientID: "fallback", now: now))
+        let notJSON = "header." + Data("hello".utf8).base64EncodedString() + ".sig"
+        XCTAssertNil(SoundCloudAuthController.auth(fromOAuthToken: notJSON, clientID: "fallback", now: now))
+        let noExp = try makeJWT(payload: ["sub": "42"])
+        XCTAssertNil(SoundCloudAuthController.auth(fromOAuthToken: noExp, clientID: "fallback", now: now))
+    }
+
+    func testAuthControllerAdoptValidAuthSignOutAndHandleRejected() async throws {
+        let settings = try makeSettings()
+        let valid = makeAuth(token: "tok-valid", expiresIn: 3600)
+        let nearExpiry = makeAuth(token: "tok-near", expiresIn: 10)
+        let comfortable = makeAuth(token: "tok-far", expiresIn: 120)
+
+        await MainActor.run {
+            let controller = SoundCloudAuthController(settings: settings)
+            XCTAssertNil(controller.auth)
+            XCTAssertFalse(controller.isSignedIn)
+            XCTAssertNil(controller.username)
+            XCTAssertNil(controller.validAuth())
+
+            controller.adopt(valid)
+            XCTAssertEqual(controller.auth, valid)
+            XCTAssertTrue(controller.isSignedIn)
+            XCTAssertEqual(controller.username, "Neon Artist")
+            XCTAssertEqual(controller.validAuth(), valid)
+            XCTAssertNotNil(settings.string("soundcloud_auth"))
+
+            // A fresh controller restores the persisted auth (default JSON).
+            let restored = SoundCloudAuthController(settings: settings)
+            XCTAssertEqual(restored.auth, valid)
+            XCTAssertEqual(restored.validAuth(), valid)
+            XCTAssertEqual(restored.username, "Neon Artist")
+
+            // 30 s expiry margin: within the margin the auth is stored but no
+            // longer valid; comfortably before expiry it is valid again.
+            restored.adopt(nearExpiry)
+            XCTAssertNotNil(restored.auth)
+            XCTAssertNil(restored.validAuth())
+            restored.adopt(comfortable)
+            XCTAssertEqual(restored.validAuth(), comfortable)
+
+            // A rejected token clears state and the settings row.
+            restored.handleRejected()
+            XCTAssertNil(restored.auth)
+            XCTAssertFalse(restored.isSignedIn)
+            XCTAssertNil(restored.username)
+            XCTAssertNil(settings.string("soundcloud_auth"))
+            XCTAssertNil(SoundCloudAuthController(settings: settings).auth)
+
+            // Sign out also clears state and the settings row.
+            restored.adopt(valid)
+            restored.signOut()
+            XCTAssertNil(restored.auth)
+            XCTAssertFalse(restored.isSignedIn)
+            XCTAssertNil(settings.string("soundcloud_auth"))
+            XCTAssertNil(SoundCloudAuthController(settings: settings).auth)
+        }
+    }
+
+    func testClientPersonalRequestSendsAuthorizationAndPublicAttachesOnlyValidAuth() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: #"{"id": 7, "username": "Neon Artist"}"#)
+        }
+        let session = makeStubbedSession()
+        let clientID = SoundCloudClientID(settings: settings, session: session)
+        let valid = makeAuth(token: "valid-token")
+        let expired = makeAuth(token: "expired-token", expiresIn: -60)
+
+        let authed = SoundCloudClient(
+            clientID: clientID,
+            session: session,
+            retryDelays: [],
+            auth: { valid }
+        )
+        let me: SCUser = try await authed.get("/me", personal: true)
+        XCTAssertEqual(me.id, 7)
+        XCTAssertEqual(log.requestSnapshot().last?.value(forHTTPHeaderField: "Authorization"), "OAuth valid-token")
+
+        // Public request with a valid auth also carries the token.
+        let _: SCUser = try await authed.get("/users/7")
+        XCTAssertEqual(log.requestSnapshot().last?.value(forHTTPHeaderField: "Authorization"), "OAuth valid-token")
+
+        // Expired auth is omitted from public requests...
+        let stale = SoundCloudClient(
+            clientID: clientID,
+            session: session,
+            retryDelays: [],
+            auth: { expired }
+        )
+        let _: SCUser = try await stale.get("/users/7")
+        XCTAssertNil(log.requestSnapshot().last?.value(forHTTPHeaderField: "Authorization"))
+
+        // ...and personal requests throw .signInRequired without hitting the network.
+        let before = log.requestSnapshot().count
+        await expectProviderError(.signInRequired) {
+            let _: SCUser = try await stale.get("/me", personal: true)
+        }
+        XCTAssertEqual(log.requestSnapshot().count, before)
+
+        // No auth closure at all: personal requests require sign-in.
+        let guest = SoundCloudClient(clientID: clientID, session: session, retryDelays: [])
+        await expectProviderError(.signInRequired) {
+            let _: SCUser = try await guest.get("/me", personal: true)
+        }
+        XCTAssertEqual(log.requestSnapshot().count, before)
+    }
+
+    func testClientPersonal401CallsOnAuthRejectedAndThrowsSignInRequired() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 401, body: #"{"error":"unauthorized"}"#)
+        }
+        let session = makeStubbedSession()
+        let rejected = Counter()
+        let valid = makeAuth(token: "rejected-token")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { valid },
+            onAuthRejected: { _ = rejected.next() }
+        )
+
+        await expectProviderError(.signInRequired) {
+            let _: SCUser = try await client.get("/me", personal: true)
+        }
+        XCTAssertEqual(rejected.count(), 1)
+        // No client_id rediscovery/retry for a refused token.
+        let requests = log.requestSnapshot()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.url?.host, "api-v2.soundcloud.com")
+        XCTAssertEqual(requests.first?.value(forHTTPHeaderField: "Authorization"), "OAuth rejected-token")
+
+        // A public request that attached the valid token is treated the same.
+        await expectProviderError(.signInRequired) {
+            let _: SCUser = try await client.get("/users/7")
+        }
+        XCTAssertEqual(rejected.count(), 2)
+        XCTAssertEqual(log.requestSnapshot().count, 2)
+    }
+
+    func testClientPublic401WithExpiredAuthStillRediscoversClientID() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let searchBody = """
+        {"collection":[{"id": 1, "kind": "track", "title": "Recovered", "user": {"id": 7, "username": "Neon Artist"}}],"next_href":null}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "soundcloud.com" {
+                return self.stub(
+                    body: #"<script src="https://a-v2.sndcdn.com/assets/app.js"></script>"#,
+                    contentType: "text/html"
+                )
+            }
+            if url.host == "a-v2.sndcdn.com" {
+                return self.stub(
+                    body: #"var x={client_id:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"};"#,
+                    contentType: "application/javascript"
+                )
+            }
+            if self.queryItems(of: url)["client_id"] == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+                return self.stub(status: 401, body: "{}")
+            }
+            return self.stub(body: searchBody)
+        }
+        let session = makeStubbedSession()
+        let rejected = Counter()
+        let expired = makeAuth(token: "expired-token", expiresIn: -120)
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { expired },
+            onAuthRejected: { _ = rejected.next() }
+        )
+        let page: SCCollection<SCTrack> = try await client.get("/search/tracks", query: ["q": "neon"])
+        XCTAssertEqual(page.collection.map(\.title), ["Recovered"])
+        XCTAssertEqual(rejected.count(), 0)
+
+        let apiRequests = log.requestSnapshot().filter { $0.url?.host == "api-v2.soundcloud.com" }
+        XCTAssertEqual(apiRequests.count, 2)
+        XCTAssertNil(apiRequests[0].value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(apiRequests[1].value(forHTTPHeaderField: "Authorization"))
+        XCTAssertEqual(queryItems(of: apiRequests[0].url)["client_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(queryItems(of: apiRequests[1].url)["client_id"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    }
+
+    func testClientResolveStreamSendsAuthorizationWhenSignedIn() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let trackBody = """
+        {"id": 42, "kind": "track", "title": "Playable", "user": {"id": 7, "username": "Neon Artist"},
+         "track_authorization": "auth-token-123",
+         "media": {"transcodings": [
+            {"url": "https://cf-media.sndcdn.com/42-hq-mp4.playlist", "quality": "hq", "format": {"protocol": "hls", "mime_type": "audio/mp4"}}
+         ]}}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.host == "api-v2.soundcloud.com", url.path == "/tracks/42" {
+                return self.stub(body: trackBody)
+            }
+            if url.host == "cf-media.sndcdn.com" {
+                return self.stub(body: #"{"url":"https://cf-hls-media.sndcdn.com/playlist/abc.m3u8"}"#)
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let session = makeStubbedSession()
+        let auth = makeAuth(token: "stream-token")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { auth }
+        )
+        let stream = try await client.resolveStream(trackID: 42)
+        XCTAssertEqual(stream.url.absoluteString, "https://cf-hls-media.sndcdn.com/playlist/abc.m3u8")
+        XCTAssertEqual(stream.codec, "aac")
+        let requests = log.requestSnapshot()
+        XCTAssertEqual(requests.count, 2)
+        for request in requests {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "OAuth stream-token")
+        }
+    }
+
+    func testClientRateLikedPutsNoneDeletesAndDislikedUnsupported() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: "{}")
+        }
+        let session = makeStubbedSession()
+        let auth = makeAuth(token: "rate-token", userID: "7")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { auth }
+        )
+
+        try await client.rate(trackID: "123", rating: .liked)
+        try await client.rate(trackID: "123", rating: .none)
+
+        let requests = log.requestSnapshot()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests[0].httpMethod, "PUT")
+        XCTAssertEqual(requests[0].url?.path, "/users/7/track_likes/123")
+        XCTAssertEqual(requests[0].value(forHTTPHeaderField: "Authorization"), "OAuth rate-token")
+        XCTAssertEqual(queryItems(of: requests[0].url)["client_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(requests[1].httpMethod, "DELETE")
+        XCTAssertEqual(requests[1].url?.path, "/users/7/track_likes/123")
+        XCTAssertEqual(requests[1].value(forHTTPHeaderField: "Authorization"), "OAuth rate-token")
+
+        // Disliked is unsupported and never hits the network.
+        await expectProviderError(.unsupported) {
+            try await client.rate(trackID: "123", rating: .disliked)
+        }
+        XCTAssertEqual(log.requestSnapshot().count, 2)
+
+        // Signed-out clients cannot rate.
+        let guest = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: []
+        )
+        await expectProviderError(.signInRequired) {
+            try await guest.rate(trackID: "123", rating: .liked)
+        }
+        XCTAssertEqual(log.requestSnapshot().count, 2)
+    }
+
+    func testClientLibraryMapsLikesPlaylistsAndPagination() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let likesPage1 = """
+        {"collection":[
+          {"track": {"id": 1, "kind": "track", "title": "Wrapped", "duration": 1000, "user": {"id": 7, "username": "Neon Artist"}}},
+          {"id": 2, "kind": "track", "title": "Bare", "duration": 2000, "user": {"id": 7, "username": "Neon Artist"}}
+        ],"next_href":"https://api-v2.soundcloud.com/users/7/likes?cursor=page2&limit=50"}
+        """
+        let likesPage2 = """
+        {"collection":[{"track": {"id": 3, "kind": "track", "title": "Third", "duration": 3000, "user": {"id": 7, "username": "Neon Artist"}}}],"next_href":null}
+        """
+        let playlistsBody = """
+        {"collection":[
+          {"id": 55, "kind": "playlist", "title": "Late Night Mix", "user": {"id": 7, "username": "Neon Artist"}, "is_album": false, "track_count": 2},
+          {"id": 56, "kind": "playlist", "title": "Neon Nights", "user": {"id": 7, "username": "Neon Artist"}, "is_album": true, "release_date": "2019-05-01T00:00:00Z", "track_count": 1}
+        ],"next_href":null}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.path == "/users/7/likes" {
+                if self.queryItems(of: url)["cursor"] == "page2" {
+                    return self.stub(body: likesPage2)
+                }
+                return self.stub(body: likesPage1)
+            }
+            if url.path == "/users/7/playlists" {
+                return self.stub(body: playlistsBody)
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let session = makeStubbedSession()
+        let auth = makeAuth(token: "lib-token", userID: "7")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { auth }
+        )
+
+        let snapshot = try await client.library()
+        XCTAssertEqual(snapshot.likedTracks.map(\.id), ["sc:track:1", "sc:track:2", "sc:track:3"])
+        XCTAssertEqual(snapshot.likedTracks.map(\.title), ["Wrapped", "Bare", "Third"])
+        XCTAssertEqual(snapshot.playlists.map(\.id), ["sc:playlist:55"])
+        XCTAssertEqual(snapshot.playlists.first?.kind, BrowseItemKind.playlist)
+        XCTAssertEqual(snapshot.albums.map(\.id), ["sc:playlist:56"])
+        XCTAssertEqual(snapshot.albums.first?.kind, BrowseItemKind.album)
+        XCTAssertEqual(snapshot.albums.first?.subtitle, "Album · 2019")
+        XCTAssertTrue(snapshot.artists.isEmpty)
+
+        let requests = log.requestSnapshot()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "OAuth lib-token" })
+        let likesRequests = requests.filter { $0.url?.path == "/users/7/likes" }
+        XCTAssertEqual(likesRequests.count, 2)
+        XCTAssertEqual(queryItems(of: likesRequests[0].url)["limit"], "50")
+        XCTAssertEqual(queryItems(of: likesRequests[1].url)["cursor"], "page2")
+        XCTAssertEqual(queryItems(of: likesRequests[1].url)["client_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        let playlistsRequest = try XCTUnwrap(requests.first { $0.url?.path == "/users/7/playlists" })
+        XCTAssertEqual(queryItems(of: playlistsRequest.url)["limit"], "50")
+    }
+
+    func testClientLikesPaginationStopsAtCap() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let counter = Counter()
+        StubURLProtocol.handler = { _ in
+            let page = counter.next()
+            let body = """
+            {"collection":[{"track": {"id": \(page), "kind": "track", "title": "T\(page)", "user": {"id": 7, "username": "Neon Artist"}}}],"next_href":"https://api-v2.soundcloud.com/users/7/likes?offset=\(page)"}
+            """
+            return self.stub(body: body)
+        }
+        let session = makeStubbedSession()
+        let auth = makeAuth(token: "lib-token", userID: "7")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { auth }
+        )
+
+        let tracks = try await client.likes(limit: 50)
+        XCTAssertEqual(tracks.count, 10)
+        XCTAssertEqual(counter.count(), 10)
+        XCTAssertEqual(tracks.map(\.title), (1...10).map { "T\($0)" })
+    }
+
+    func testProviderLibraryAndRateWithSignedInAuth() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let likesBody = """
+        {"collection":[{"track": {"id": 1, "kind": "track", "title": "Liked", "user": {"id": 7, "username": "Neon Artist"}}}],"next_href":null}
+        """
+        let playlistsBody = """
+        {"collection":[
+          {"id": 55, "kind": "playlist", "title": "Mix", "user": {"id": 7, "username": "Neon Artist"}, "track_count": 2},
+          {"id": 56, "kind": "playlist", "title": "Album", "user": {"id": 7, "username": "Neon Artist"}, "is_album": true, "track_count": 1}
+        ],"next_href":null}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            switch url.path {
+            case "/users/7/likes":
+                return self.stub(body: likesBody)
+            case "/users/7/playlists":
+                return self.stub(body: playlistsBody)
+            case "/users/7/track_likes/123":
+                return self.stub(body: "{}")
+            default:
+                return self.stub(status: 404, body: "{}")
+            }
+        }
+        let session = makeStubbedSession()
+        let auth = makeAuth(token: "provider-token", userID: "7")
+        let provider = SoundCloudProvider(settings: settings, session: session, auth: { auth })
+
+        let snapshot = try await provider.library()
+        XCTAssertEqual(snapshot.likedTracks.map(\.id), ["sc:track:1"])
+        XCTAssertEqual(snapshot.playlists.map(\.id), ["sc:playlist:55"])
+        XCTAssertEqual(snapshot.albums.map(\.id), ["sc:playlist:56"])
+        XCTAssertTrue(snapshot.artists.isEmpty)
+
+        try await provider.rate(trackID: "sc:track:123", rating: .liked)
+        try await provider.rate(trackID: "sc:track:123", rating: .none)
+        let rateRequests = log.requestSnapshot().filter { $0.url?.path == "/users/7/track_likes/123" }
+        XCTAssertEqual(rateRequests.map { $0.httpMethod ?? "" }, ["PUT", "DELETE"])
+        XCTAssertEqual(rateRequests.first?.value(forHTTPHeaderField: "Authorization"), "OAuth provider-token")
+
+        await expectProviderError(.unsupported) {
+            try await provider.rate(trackID: "sc:track:123", rating: .disliked)
+        }
+        await expectProviderError(.notFound) {
+            try await provider.rate(trackID: "not-an-id", rating: .liked)
+        }
+    }
+
+    func testProviderLibraryRequiresSignInWhenAuthExpiredOrMissing() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 500, body: "should not be called")
+        }
+        let session = makeStubbedSession()
+        let expired = makeAuth(expiresIn: -10)
+
+        let expiredProvider = SoundCloudProvider(settings: settings, session: session, auth: { expired })
+        await expectProviderError(.signInRequired) {
+            _ = try await expiredProvider.library()
+        }
+        await expectProviderError(.signInRequired) {
+            try await expiredProvider.rate(trackID: "sc:track:123", rating: .liked)
+        }
+
+        let signedOut = SoundCloudProvider(settings: settings, session: session, auth: { nil as SoundCloudAuth? })
+        await expectProviderError(.signInRequired) {
+            _ = try await signedOut.library()
+        }
+        XCTAssertTrue(log.requestSnapshot().isEmpty)
     }
 
     // MARK: - Registry and errors

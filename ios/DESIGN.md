@@ -11,6 +11,13 @@ Pass 2 keeps this foundation and makes the Search place real over the
 SoundCloud provider; section 4 ("Search over SoundCloud (pass 2)") records
 what Search does now and what was extracted for it.
 
+Pass 3 keeps the same foundation and turns Home into real shelves from
+SoundCloud and YouTube Music, adds playlist/album and artist pages pushed
+inside Home's own `NavigationStack`, gives Search a source switch (SoundCloud
+/ YouTube Music), and puts SoundCloud sign-in in Settings. The new shared
+pieces live in `Design/LithicBrowse.swift` and `Design/LithicDetail.swift`;
+sections 4 and 6 record the screens, the navigation pattern and the risks.
+
 ## 1. What was ported and from where
 
 ### Tokens (`Design/LithicTokens.swift`)
@@ -157,13 +164,57 @@ Library, Settings, Search and Radio.
 - **Transport** (`TransportControls.swift`): `PlayPauseButton` (gold cut-8
   plaque, glyph crossfade on chisel), `TransportIconButton` (quiet when off,
   solid `sel` plane when on), `TransportStepButton`.
-- **Track row** (`LithicTrackRow.swift`): the slab row shared by Library and
-  Search: ordinal in mono (or the moving now-playing bars for the current
-  track), 40 pt cover cut 6, title over artists, duration in mono, the
-  selection wash on the current track, and a hairline between rows. Tapping
-  plays the row's list from its position; the context menu offers Play, Play
-  next and Add to queue, plus Delete when the caller passes `onDelete` (the
-  Library does; Search results do not).
+- **Track row** (`LithicTrackRow.swift`): the slab row shared by Library,
+  Search, PlaylistDetailView and ArtistDetailView: ordinal in mono (or the
+  moving now-playing bars for the current track), 40 pt cover cut 6, title
+  over artists, duration in mono, the selection wash on the current track, and
+  a hairline between rows. Tapping plays the row's list from its position; the
+  context menu offers Play, Play next and Add to queue, plus Delete when the
+  caller passes `onDelete` (the Library does; Search results, playlists and
+  artists do not).
+- **Browse parts** (`LithicBrowse.swift`, pass 3):
+  - `BrowseCopy`: one place for the provider names ("SoundCloud",
+    "YouTube Music"), item kind titles ("Song", "Album", "Playlist",
+    "Artist", "Station"), the Home/Search provider order
+    (`catalogProviders = [.soundcloud, .youtube]`), the fallback error line
+    ("Could not reach <provider>. Check your connection and try again.") and
+    the Search invitation line. `LithicOrdinal.mark(_:of:)` formats section
+    marks ("02 / 07").
+  - `LithicProviderMark`: an 8 pt `providerFill` square beside the provider's
+    name in mono capitals set in `providerInk`, so each provider group carries
+    its brand identity without spending the `sel` accent.
+  - `LithicBrowseCard`: a shelf card, 132 pt wide (180 pt at accessibility
+    sizes): the cut-8 cover with a small `ground`-filled, vein-outlined kind
+    tag (cut 4) on its lower corner ("Song", "Album", "Playlist", "Artist"),
+    title in `row` (two lines) over subtitle in `detail` (one line). The kind
+    tag tells what a tap will do before it is made. `isBusy` replaces the tag
+    with a working seal over a dimmed cover while a song resolves. VoiceOver
+    reads "Title, Kind, Subtitle" with a hint ("Plays this song now", "Opens
+    the playlist", ...).
+  - `LithicBrowseCardButtonStyle`: press wash cut 8 over the card plus a 1 pt
+    sink, nothing moves; no layout change, so cards stay aligned to the page
+    inset.
+  - `LithicBrowseShelf`: a `LithicSectionHead` with its ordinal mark, then a
+    horizontal `ScrollView` of cards that bleeds to the screen edges (the
+    scroll view takes a negative page-inset padding and its row restores the
+    inset), so cards scroll off the trailing edge while the first card lines
+    up with the page inset. Hit targets are the full card (well over 44 pt).
+- **Detail parts** (`LithicDetail.swift`, pass 3):
+  - `LithicDetailBar`: the only chrome on a pushed page: a 44 pt quiet back
+    chevron ("Back"), the running line "Ryotunes / Playlist" (or Album,
+    Artist) in mono capitals `fg2`, and the provider mark at the far edge.
+  - `LithicDetailHead`: the cut-8 cover (132 pt, 160 pt at accessibility
+    sizes) beside the kicker ("Playlist", "Album", "Artist"), the title in
+    `hero`, an optional subtitle, then the page-head spec strip (monoSm labels
+    in `fg3`, values in `fg` or `sel` when lit, 18 apart). At accessibility
+    sizes the cover stacks above the words so the title keeps the full width.
+  - `LithicLoadSlab`: a slab with a lapis `WorkingSeal` beside the title and a
+    detail line under it ("Loading SoundCloud" / "Fetching shelves from
+    SoundCloud."), combined into one VoiceOver element.
+  - `LithicErrorSlab`: a slab with the jasper alert glyph, title, message and
+    an optional line "Try again" plaque (`.line` tier, small) when a retry is
+    possible; used for provider failures on Home and for detail-page
+    failures, and without a retry for an unavailable provider.
 
 ### Deliberate deviations from the desktop components
 
@@ -211,6 +262,19 @@ Library, Settings, Search and Radio.
 - **Content**: a `switch` over the place inside a `Group` keyed by `.id(place)`
   with a fade + 14 pt slide-in on OutCubic (fade only under reduced motion).
   Pages are not kept alive across switches.
+- **Detail navigation (pass 3)**: Home wraps its own page in a
+  `NavigationStack(path: $path)` whose `path` holds `BrowseRoute` values
+  (`UI/BrowseRoute.swift`: `.playlist(provider:id:title:thumbnailURL:isAlbum:)`
+  and `.artist(provider:id:title:thumbnailURL:)`). A card tap appends a route;
+  `ArtistDetailView` pushes albums and playlists further through the same
+  path. The stack lives inside the place's content area, so the masthead,
+  tick ruler, mini player and bottom navigation stay in place while a detail
+  page is open, and switching places resets the stack with the page. The
+  system navigation bar is hidden on the root and on every destination
+  (`.toolbar(.hidden, for: .navigationBar)`); each detail page draws
+  `LithicDetailBar` (back chevron, running line, provider mark) as its own
+  Lithic chrome and calls `dismiss()` to pop. Search results are tracks only,
+  so Search keeps no stack of its own.
 - **Mini player**: docked above the navigation whenever
   `env.playback.current != nil` (vein hairline, 2 pt blade, 44 pt cover cut 6,
   title/artists, gold play/pause, quiet next); tapping the cover or words opens
@@ -225,12 +289,63 @@ Library, Settings, Search and Radio.
 
 ## 4. Screens
 
-- **Home** (`HomeView.swift`): page head with spec strip (`Songs`, `Queue`,
-  `Source`), section 01 "Now playing" (the loaded track card with 56 pt cover,
-  title, artists, gold play/pause and a 2 pt progress blade; or a plain note
-  and an "Open library" line plaque), section 02 "On this iPhone" (facts and
-  a quiet "Open library" plaque), colophon. Nothing is invented: every figure
-  is read from `env`.
+- **Home** (`HomeView.swift`, rewritten in pass 3): page head ("Ryotunes",
+  "Now playing, shelves from SoundCloud and YouTube Music, and what lives on
+  this iPhone.", spec strip `Songs`, `Queue`, `Sources` = local files plus the
+  registered catalogue providers). The page lives in its own `NavigationStack`
+  (see "Detail navigation" above). Sections are numbered over the whole page
+  (`01 / NN` … `NN / NN`):
+  - 01 "Now playing": the compact card (56 pt cover, title, artists, gold
+    play/pause, 2 pt progress blade; or "Nothing playing yet" with an "Open
+    library" line plaque).
+  - Then one group per catalogue provider in the order SoundCloud, YouTube
+    Music: a `LithicProviderMark` kicker with a trailing `lineWash` hairline,
+    followed by the provider's shelves as `LithicBrowseShelf`s (each a
+    `LithicSectionHead` with its ordinal + a horizontal card run) or by that
+    provider's own state block. While loading: `LithicLoadSlab` "Loading
+    SoundCloud" / "Fetching shelves from SoundCloud." (and the same for
+    YouTube Music). On failure: `LithicErrorSlab` "Could not load SoundCloud"
+    with `ProviderError.userMessage` (or "Could not reach SoundCloud. Check
+    your connection and try again.") and a "Try again" plaque that reloads
+    only that provider. A provider that answered with nothing shows "No
+    shelves from SoundCloud right now." in a slab. One provider failing never
+    hides the other's shelves.
+  - When no provider is loading and none has shelves: `EmptyState` "Nothing to
+    browse yet" / "SoundCloud and YouTube Music have no shelves to show right
+    now. Your library still plays on this iPhone." with a quiet "Open library"
+    plaque (provider error slabs stay above it so their retry is reachable).
+  - Last section "On this iPhone": `Songs`, `Listening time`, `Kept on`
+    ("This iPhone"), `Sources` ("Local files, SoundCloud, YouTube Music") and
+    a quiet "Open library" plaque, then the colophon (`home`).
+  - **Loading.** On first appearance `.task` calls `loadProviders`, which
+    bumps a generation counter and starts an unstructured `Task { @MainActor in
+    ... }` whose `runLoad` asks both providers concurrently with `async let`
+    (`HomeView.fetchHome(providerID:registry:)`, `nonisolated`, returns a
+    `HomeFetchOutcome`: loaded / failed / unavailable / cancelled). Outcomes
+    are applied only when the task was not cancelled and its generation is
+    still current. Shelves with no items are dropped; an empty loaded state
+    reads as "No shelves from X right now." The load task is owned by `@State`
+    so pushing a detail page (which cancels `.task`) does not cancel a
+    provider still in flight; returning to Home keeps the cached shelves
+    (`hasStartedLoad`). Pull to refresh (`.refreshable`) runs `reloadAll`,
+    which bumps the generation and replaces both providers' results without
+    flashing the loading slabs.
+  - **Card taps.** `.song` resolves the track with `provider.track(id:)` in a
+    `Task { @MainActor in ... }` and calls `env.playback.play(tracks:
+    [track], startingAt: 0)`; while it resolves, that card's cover wears a
+    working seal (`pendingSongID`, one song at a time) and other taps wait.
+    Failure raises a Lithic dialog "Could not play “Title”" with the provider
+    message. `.playlist` / `.album` push `PlaylistDetailView` (albums pass
+    `isAlbum: true`); `.artist` pushes `ArtistDetailView`; `.station` raises
+    an honest dialog ("Stations are not ready yet") because no provider
+    serves stations yet. Routes are `BrowseRoute` values appended to `path`;
+    `ArtistDetailView` receives an `onOpen` closure that routes its albums
+    and playlists through the same `open(_:)`.
+  - **Motion and accessibility.** Provider state changes animate on the quick
+    curve unless `accessibilityReduceMotion` is on; page blocks keep the
+    Reveal order (head 0, Now playing 1, empty state 2, facts 3); cards,
+    load/error slabs and section heads carry the labels and hints described
+    under "Browse parts" and "Detail parts".
 - **Library** (`LibraryView.swift`): page head with spec strip (`Songs`,
   `Time`) and an Import plaque (quiet while the library is empty so the empty
   state's CTA is the one gold; gold once there are tracks). Import opens
@@ -261,23 +376,106 @@ Library, Settings, Search and Radio.
   on a later row removes it via `removeFromQueue(at:)`. Close chevron in the
   top bar; empty state ("Nothing playing" / "Choose a track to see it here.")
   when `env.playback.current == nil`.
-- **Settings** (`SettingsView.swift`): Playback 01 (Volume bound to
-  `playback.volume` with live percentage), Library 02 (real song count, total
-  time, storage facts, note that imported files are copied into Ryotunes'
-  folder), About 03 (app, version from the bundle with 1.0.0 fallback, design,
-  motto and gloss, colophon note). No non-functional controls.
-- **Search** (`SearchView.swift`): the real search over SoundCloud. Page head
-  ("Search", "Find any song on SoundCloud and play it here.", `Source
-  SoundCloud`), the enabled `LithicSearchField` ("Search SoundCloud"), a
-  debounced query, a results spec strip (`Results`, `Source`, `Query`) and a
-  `LazyVStack` slab of `LithicTrackRow`s that play the results as a queue and
-  page in more at the end. States, copy and behaviour are under "Search over
-  SoundCloud (pass 2)" below.
-- **Radio** (`RadioView.swift`): honest placeholder: page head, empty state
-  ("No stations yet") explaining that stations arrive with the providers pass,
-  quiet "Open library" plaque.
+- **PlaylistDetailView** (`PlaylistDetailView.swift`, new in pass 3): a
+  playlist or album page pushed inside Home's stack. Inputs: `providerID`,
+  `playlistID`, `fallbackTitle`, `fallbackThumbnail` and `isAlbum` (default
+  `false`, so albums opened from an artist shelf say "Album" and "This album
+  is empty"). Layout: `LithicDetailBar` ("Ryotunes / Playlist" or "Album",
+  provider mark, back chevron calling `dismiss()`), `LithicDetailHead` (cover,
+  kicker, title in `hero`, subtitle from the page, facts `Tracks NN` and
+  `Time` from the loaded page; before loading only the fallback cover and
+  title are shown, no invented facts), then the body:
+  - Loading: `LithicLoadSlab` "Loading playlist" / "Asking SoundCloud for the
+    track list." (album/playlist word follows `isAlbum`).
+  - Unavailable provider: `LithicErrorSlab` "SoundCloud is not available" /
+    "This iPhone has no SoundCloud source to ask. Your library still plays."
+    (no retry).
+  - Failure: `LithicErrorSlab` "Could not load this playlist" with the
+    provider message and a "Try again" plaque that bumps `reloadToken` so
+    `.task(id:)` runs the load again.
+  - Empty: `EmptyState` "This playlist is empty" / "There are no tracks in
+    this playlist to play yet." (album wording when `isAlbum`).
+  - Loaded: a gold "Play all" plaque (`env.playback.play(tracks:
+    page.tracks, startingAt: 0)`, hint "Plays every track in this playlist
+    from the start"), section head "Tracks" (`01 / 01`), and a `LithicSlab(inset:
+    0)` of `LithicTrackRow`s (tap plays the page's tracks from that row;
+    context menu Play / Play next / Add to queue; current track highlighted).
+    Colophon `playlist` or `album`.
+  - Loading uses `.task(id: reloadToken)`; a `Phase` enum (loading /
+    loaded(PlaylistPage) / failed(String) / unavailable) drives the body and
+    animates on the quick curve unless motion is reduced. Provider lookups go
+    through `env.providers.provider(for: providerID)`; `provider.playlist(id:)`
+    receives the BrowseItem id unchanged (SoundCloud system playlist ids are
+    handled by the provider; YouTube `VL` normalization happens there too).
+- **ArtistDetailView** (`ArtistDetailView.swift`, new in pass 3): an artist
+  page pushed inside Home's stack. Inputs: `providerID`, `artistID`,
+  `fallbackName`, `fallbackThumbnail`, `onOpen: (BrowseItem) -> Void`.
+  Layout: `LithicDetailBar` ("Ryotunes / Artist"), `LithicDetailHead`
+  (kicker "Artist", name in `hero`, facts `Top songs`, `Albums`, `Playlists`
+  once loaded), then:
+  - Loading: `LithicLoadSlab` "Loading artist" / "Asking YouTube Music for
+    songs, albums and playlists."
+  - Unavailable / failure: `LithicErrorSlab` as on the playlist page ("Could
+    not load this artist" + "Try again").
+  - Empty (no top tracks, albums or playlists): `EmptyState` "Nothing here
+    yet" / "<Name> has no songs, albums or playlists on <provider> right
+    now."
+  - Loaded: a gold "Play top songs" plaque (`env.playback.play(tracks:
+    page.topTracks, startingAt: 0)`), then the non-empty sections numbered
+    over the sections present: "Top songs" (a `LithicSlab(inset: 0)` of
+    `LithicTrackRow`s playing `topTracks` from the tapped row), "Albums" and
+    "Playlists" (`LithicBrowseShelf` of `LithicBrowseCard`s whose taps call
+    `onOpen(item)`; Home appends the resulting `BrowseRoute.playlist(...)` to
+    its path, so an album opens `PlaylistDetailView(isAlbum: true)` and a
+    playlist opens `PlaylistDetailView(isAlbum: false)`). Colophon `artist`.
+  - `.task(id: reloadToken)`, the same `Phase` pattern and quick-curve
+    animation as `PlaylistDetailView`.
+- **Settings** (`SettingsView.swift`): page head ("Settings", "How Ryotunes
+  plays, your SoundCloud account, what it keeps on this iPhone, and which
+  Ryotunes this is.", `Version`, `Songs`). Playback 01 (Volume bound to
+  `playback.volume` with live percentage), SoundCloud 02 (the account slab
+  below), Library 03 (real song count, total time, storage facts, note that
+  imported files are copied into Ryotunes' folder), About 04 (app, version
+  from the bundle with 1.0.0 fallback, design, motto and gloss, colophon
+  note). No non-functional controls.
+  - **SoundCloud account (pass 3).** `SettingsSoundCloudSection` is a slab
+    that reads `env.soundCloudAuth`. Signed out: a row "Not signed in" with
+    "Sign in to reach your likes and private playlists, with high quality
+    streams. Guest listening works without an account." and a gold
+    "Sign in to SoundCloud" plaque (the one gold action on Settings). While
+    the sign-in sheet is up the plaque shows the working seal, is disabled
+    and reads "Waiting for SoundCloud" (`@State isSigningIn`). The action is
+    `Task { @MainActor in ... }`: `try await env.soundCloudAuth.signIn()`
+    then `overlays.showPlacard("Signed in as <username>")` (or "Signed in to
+    SoundCloud" when no name came back); `CancellationError` is silent (the
+    sheet was simply closed); any other error raises a Lithic dialog "Could
+    not sign in to SoundCloud" with `ProviderError.userMessage` or "Sign-in
+    did not finish. Check your connection and try again.". Signed in: facts
+    `Account` (the username, or "Signed in") and `Source` ("SoundCloud"), a
+    hairline, "Likes and private playlists are read from this account. Sign
+    out to listen as a guest." and a `dangerLine` small "Sign out" plaque
+    calling `env.soundCloudAuth.signOut()` with the placard "Signed out of
+    SoundCloud". No confirmation: signing back in is one tap.
+- **Search** (`SearchView.swift`): the real search over the chosen source.
+  Page head ("Search", "Find any song on <source> and play it here.", `Source
+  <source>`), the source switch (below), the enabled `LithicSearchField`
+  ("Search <source>"), a debounced query, a results spec strip (`Results`,
+  `Source`, `Query`) and a `LazyVStack` slab of `LithicTrackRow`s that play
+  the results as a queue and page in more at the end. States, copy and
+  behaviour are under "Search over SoundCloud (pass 2)" and "Search source
+  switch (pass 3)" below.
+- **Radio** (`RadioView.swift`): honest placeholder: page head ("Radio",
+  "Stations, when they arrive."), empty state ("No stations yet" /
+  "Stations are not available yet. Until then, the shelves on Home and the
+  music you imported play as usual."), quiet "Open library" plaque.
 
 ### Search over SoundCloud (pass 2)
+
+Pass 2 built Search over a fixed SoundCloud source; pass 3 replaces the fixed
+source with the chips described in "Search source switch (pass 3)" below.
+Everything here still holds with the chosen source in place of SoundCloud
+(prompts, labels, empty and error copy, and the strip's `Source` fact all name
+the active provider).
 
 - **Field.** `LithicSearchField` (`Design/LithicControls.swift`) is enabled and
   bound to `@State private var query`, with the "Search SoundCloud" prompt,
@@ -338,6 +536,43 @@ Library, Settings, Search and Radio.
   clear button) has a label. Controls keep 44 pt targets; text uses the Lithic
   roles with their Dynamic Type caps.
 
+### Search source switch (pass 3)
+
+- **Chips.** Above the field, a row of two `LithicChip`s in
+  `BrowseCopy.catalogProviders` order: "SoundCloud" and "YouTube Music". The
+  chosen one wears the `sel` fill with `onSel` ink (the existing chip style);
+  the other rests quiet in `fg2`. Each chip is 32 pt tall inside the token's
+  44 pt hit target (`LithicMetrics.hitTarget`), carries `.isSelected` and an
+  "On"/"Off" value for VoiceOver, and gives a selection haptic when chosen.
+  The row sits 26 pt under the page head and the field 4 pt under the row.
+- **State.** `@State private var providerID: ProviderID = .soundcloud`
+  (kept simple; the persisted `provider` setting is not read or written by
+  Search in this pass). `resultSource: ProviderID` remembers which provider
+  produced the rows currently on screen, so the spec strip and its VoiceOver
+  summary ("20 results from YouTube Music for …") stay truthful while a
+  search on the other source is in flight.
+- **Switching.** `selectProvider(_:)` ignores a tap on the active chip. With
+  an empty field it cancels pending work, bumps the generation, clears
+  results and returns to the invitation, which now speaks for the new source
+  (page head lead and `Source` fact, field prompt and VoiceOver label "Search
+  YouTube Music", `EmptyState` "Search YouTube Music" / "Type a song, artist
+  or album to begin."). With a query typed it calls `beginSearch(trimmed,
+  debounce: false)` at once: the old rows stay up under the "Searching
+  YouTube Music" line until the new page lands, then strip, rows and states
+  all name the new source. The generation check drops any late answer from
+  the previous source, and pagination calls `provider(for: providerID)` with
+  the same generation guard.
+- **Copy per source.** `BrowseCopy.providerName` gives "SoundCloud" and
+  "YouTube Music"; the idle invitation for YouTube Music reads "Type a song,
+  artist or album to begin." (SoundCloud keeps "Type a song, artist or mix to
+  begin."). Empty results: "Nothing on <source> matches. Try another
+  spelling." Unavailable: "<source> is not available" / "Search has no
+  <source> source to ask. Your library still plays on this iPhone." (the
+  field is disabled and the page head drops its `Source` fact). Errors use
+  `ProviderError.userMessage`, falling back to "Could not reach <source>.
+  Check your connection and try again.". The paging footer, debounce, cancel
+  and re-search behaviour are unchanged from pass 2.
+
 ### Copy
 
 All strings are English, sentence case, second person, no em dashes, no
@@ -362,15 +597,20 @@ ios/Ryotunes/Design/
   ArtworkView.swift         artwork source/cache/view, empty cover, backdrop
   SeekBar.swift             TimeFormat, Track helpers, SeekBar
   TransportControls.swift   play/pause, toggle transport, step buttons
-  LithicTrackRow.swift      slab track row shared by Library and Search
+  LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists
+  LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card + style, browse shelf (pass 3)
+  LithicDetail.swift        detail bar, detail head, loading slab, error slab (pass 3)
 ios/Ryotunes/UI/
   RootView.swift            LithicPlace, RootView, MastheadBar, LithicBottomBar
-  HomeView.swift            HomeView, HomeNowPlayingCard
+  HomeView.swift            HomeView (provider shelves, NavigationStack), HomeNowPlayingCard
+  BrowseRoute.swift         BrowseRoute: playlist/album and artist destinations for Home's stack
+  PlaylistDetailView.swift  PlaylistDetailView (playlist and album pages)
+  ArtistDetailView.swift    ArtistDetailView (top songs, album and playlist shelves)
   LibraryView.swift         LibraryView, import/delete flows
   NowPlayingView.swift      NowPlayingView and its private sections
   MiniPlayerBar.swift       MiniPlayerBar
-  SettingsView.swift        SettingsView, SettingsPlaybackSection
-  SearchView.swift          SearchView, SearchSpecStrip
+  SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsSoundCloudSection
+  SearchView.swift          SearchView (source chips), SearchSpecStrip
   RadioView.swift           RadioView
 ios/DESIGN.md               this file
 ```
@@ -435,3 +675,67 @@ third-party packages. Points to watch on the first macOS build:
   `.onAppear`; verify in the simulator that appending a page does not re-fire
   it in a loop and that a failing `searchMore` leaves the existing rows in
   place with the footer's "Try again" plaque.
+
+### Pass 3 risks (written without a compiler)
+
+- **Parallel-lane APIs.** The pass 3 UI reads only the contract surface from
+  `ios/ARCHITECTURE.md`: `env.soundCloudAuth.isSignedIn` / `.username` /
+  `signIn()` / `signOut()`; `env.providers.provider(for:)` for `.soundcloud`
+  and `.youtube`; `MusicProvider.home()`, `track(id:)`, `playlist(id:)`,
+  `artist(id:)`; `Shelf`, `BrowseItem` (`thumbnailURL: URL?`),
+  `PlaylistPage`, `ArtistPage`, `ProviderError.userMessage`. Any rename in
+  `Core/Providers/**` or `AppEnvironment` must be mirrored in `BrowseCopy`,
+  `HomeView`, the two detail pages and `SettingsSoundCloudSection`.
+- **`NavigationStack` inside the place.** `HomeView` wraps its scroll in
+  `NavigationStack(path: $path)` inside RootView's content column, with
+  `.toolbar(.hidden, for: .navigationBar)` on the root and on both
+  destinations. Two things to confirm in the simulator: (1) the stack adds no
+  opaque background of its own, so the root page and the pushed pages still
+  sit on RootView's `RegistrationSheet` (the detail pages draw no background;
+  if the sheet disappears on push, give each detail page its own ground +
+  sheet layer); (2) the root's scroll offset and cached shelves survive a
+  push and pop. Hiding the system bar also disables the edge swipe-back
+  gesture in most iOS versions; the 44 pt `LithicDetailBar` chevron is the
+  way back.
+- **Home loading lifecycle.** `.task` on the root starts an unstructured
+  `Task { @MainActor in ... }` (`loadTask`) instead of awaiting the fetch
+  directly, so pushing a detail page (which cancels `.task`) does not cancel
+  a provider still in flight. `runLoad` uses `async let` on a `nonisolated
+  static` helper (`fetchHome`) so both `home()` calls overlap; a generation
+  counter drops stale results (retry, pull to refresh, a second load).
+  `retry(_:)` and `playSong(_:)` also start `Task { @MainActor in ... }`
+  closures capturing `self`; in Swift 5 mode that is at most a concurrency
+  warning, but check that `nonisolated` on the static helper is accepted
+  under the project's concurrency settings.
+- **Navigation path mutation from a pushed view.** `ArtistDetailView` pushes
+  albums and playlists by calling its `onOpen` closure, which is HomeView's
+  `open(_:)` appending to `path` (`@State` in the root). If a nested push
+  misbehaves, switch the album/playlist cards to `NavigationLink(value:)` with
+  the same `BrowseRoute`.
+- **Horizontal shelf bleed.** `LithicBrowseShelf` gives its `ScrollView` a
+  negative horizontal padding equal to `pageInset` and restores the inset on
+  the card row so cards scroll to the screen edges while the first card lines
+  up with the page head. Confirm the scroll view is not clipped by the parent
+  VStack and that the trailing edge reaches the screen edge on device.
+- **Card layout at Dynamic Type extremes.** Cards are 132 pt wide (180 pt at
+  accessibility sizes), titles are capped at two lines and subtitles at one;
+  `LithicDetailHead` stacks the cover above the title at accessibility sizes.
+  Check that the kind tag on the cover does not collide with the working seal
+  (it is hidden while busy) and that the 3-fact artist spec strip fits at
+  `xLarge` (monoSm's cap).
+- **SF Symbols added in pass 3.** `square.grid.2x2`, `square.stack`,
+  `person.crop.circle`, `rectangle.portrait.and.arrow.right` and `person` are
+  expected in iOS 17; a missing name renders an empty glyph rather than
+  failing the build.
+- **Song card resolution.** A song card calls `provider.track(id:)` before
+  playing; `pendingSongID` allows one resolution at a time and shows the seal
+  on that card. If a provider returns a track whose id differs from the
+  `BrowseItem` id (it should not), the busy seal clears when the task ends
+  regardless. Failures raise a Lithic dialog through the shared
+  `LithicOverlayCenter`, which RootView draws above the whole shell.
+- **Sign-in sheet and busy state.** `SoundCloudAuthController.signIn()`
+  presents its own WKWebView sheet from the top-most view controller, so the
+  Settings plaque's "Waiting for SoundCloud" seal is only visible in the
+  moments before the sheet appears and after it closes. Cancellation is
+  silent by design; `ProviderError.offline` (5 minute timeout) and other
+  failures raise the Lithic dialog. Sign-out is immediate with a placard.

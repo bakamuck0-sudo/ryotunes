@@ -3,6 +3,11 @@ import Foundation
 /// Discovers and caches the public SoundCloud `client_id` used by guest
 /// (signed-out) api-v2 requests.
 ///
+/// Pass 3 note: while a valid `SoundCloudAuth` exists, `SoundCloudClient`
+/// sends that auth's `clientID` (mirroring Go `p.clientID = auth.ClientID`);
+/// this provider remains the guest/fallback source and is still used when the
+/// stored auth carries no valid 32-character client id.
+///
 /// Mirrors Go `internal/provider/soundcloud/soundcloud.go` (`getClientID` /
 /// `discoverClientID`): fetch `https://soundcloud.com/` with a Chrome user
 /// agent, find the newest `a-v2.sndcdn.com/assets/*.js` script tags, fetch

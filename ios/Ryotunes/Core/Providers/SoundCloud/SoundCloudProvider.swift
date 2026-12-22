@@ -9,25 +9,29 @@ struct SoundCloudSearchToken: Codable, Equatable, Sendable {
     let offset: Int
 }
 
-/// Guest (signed-out) SoundCloud provider.
+/// SoundCloud provider.
 ///
-/// Implements the pass-2 catalogue surface: home shelves, track search with
+/// Implements the catalogue surface (home shelves, track search with
 /// continuation, track/playlist/system-playlist/artist pages, related tracks
-/// and fresh HLS stream resolution. Account features (`library`, `rate`)
-/// require sign-in and are deferred to pass 3; `library()` returns
-/// `LibrarySnapshot.empty` and `rate` throws `.signInRequired`.
+/// and fresh HLS stream resolution) plus the pass-3 account features:
+/// `library()` (likes, playlists, albums) and `rate(trackID:rating:)` require
+/// a valid `SoundCloudAuth` and throw `.signInRequired` when signed out.
 ///
 /// Mirrors Go `internal/provider/soundcloud/soundcloud.go`.
 final class SoundCloudProvider: MusicProvider, Sendable {
 
     let id: ProviderID = .soundcloud
     private let client: SoundCloudClient
+    /// Resolves the current SoundCloud authorization; nil for guest-only
+    /// providers (the client then enforces sign-in on personal calls).
+    private let auth: (@Sendable () async -> SoundCloudAuth?)?
 
     // MARK: - Init
 
     /// Injectable initializer for tests.
-    init(client: SoundCloudClient) {
+    init(client: SoundCloudClient, auth: (@Sendable () async -> SoundCloudAuth?)? = nil) {
         self.client = client
+        self.auth = auth
     }
 
     /// Production initializer.
@@ -38,10 +42,25 @@ final class SoundCloudProvider: MusicProvider, Sendable {
     ///     the id is cached in memory only.
     ///   - session: Injectable `URLSession` (tests); defaults to ephemeral
     ///     sessions with a 60 s timeout.
-    convenience init(settings: SettingsStore? = nil, session: URLSession? = nil) {
+    ///   - auth: Resolves the current `SoundCloudAuth` (e.g.
+    ///     `SoundCloudAuthController.validAuth()`), nil when signed out.
+    ///   - onAuthRejected: Called when SoundCloud refuses the stored token
+    ///     (401/403 on a request that carried it), e.g.
+    ///     `SoundCloudAuthController.handleRejected()`.
+    convenience init(
+        settings: SettingsStore? = nil,
+        session: URLSession? = nil,
+        auth: (@Sendable () async -> SoundCloudAuth?)? = nil,
+        onAuthRejected: (@Sendable () async () -> Void)? = nil
+    ) {
         let clientID = SoundCloudClientID(settings: settings, session: session)
-        let client = SoundCloudClient(clientID: clientID, session: session)
-        self.init(client: client)
+        let client = SoundCloudClient(
+            clientID: clientID,
+            session: session,
+            auth: auth,
+            onAuthRejected: onAuthRejected
+        )
+        self.init(client: client, auth: auth)
     }
 
     // MARK: - Home
@@ -218,15 +237,33 @@ final class SoundCloudProvider: MusicProvider, Sendable {
 
     // MARK: - Account (pass 3)
 
-    /// Guests have no library; pass 3 sign-in will return likes, playlists,
-    /// albums and followed artists here.
+    /// The signed-in user's likes, playlists and albums.
+    ///
+    /// Requires a valid SoundCloud authorization; signed-out callers get
+    /// `.signInRequired`. When this provider holds an auth closure it is
+    /// checked first; otherwise the client enforces sign-in on the personal
+    /// requests it makes.
     func library() async throws -> LibrarySnapshot {
-        .empty
+        try await ensureSignedIn()
+        return try await client.library()
     }
 
-    /// Rating requires a signed-in account (pass 3).
+    /// Likes (`.liked`) or unlikes (`.none`) a track; `.disliked` is
+    /// unsupported (SoundCloud has no dislike API). Requires sign-in.
     func rate(trackID: String, rating: Rating) async throws {
-        throw ProviderError.signInRequired
+        try await ensureSignedIn()
+        let n = try SoundCloudID.parseNumeric(trackID, prefix: SoundCloudID.trackPrefix)
+        try await client.rate(trackID: String(n), rating: rating)
+    }
+
+    /// When an auth resolver is attached, reject signed-out or expired
+    /// sessions before any network work. Without one, the client's personal
+    /// requests enforce sign-in themselves.
+    private func ensureSignedIn() async throws {
+        guard let auth else { return }
+        guard let current = await auth(), current.isValid() else {
+            throw ProviderError.signInRequired
+        }
     }
 
     // MARK: - Playlist hydration

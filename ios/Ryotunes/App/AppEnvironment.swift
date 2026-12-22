@@ -10,6 +10,7 @@ final class AppEnvironment {
     let db: AppDatabase
     let settings: SettingsStore
     let library: LibraryStore
+    let soundCloudAuth: SoundCloudAuthController
     let providers: ProviderRegistry
     let playback: PlaybackController
 
@@ -28,7 +29,19 @@ final class AppEnvironment {
         let library = LibraryStore(db: db, settings: settings, musicRoot: musicRoot)
         self.library = library
 
-        let registeredProviders: [any MusicProvider] = [SoundCloudProvider(settings: settings)]
+        let authController = SoundCloudAuthController(settings: settings)
+        self.soundCloudAuth = authController
+        // Both closures capture the `@MainActor` controller (implicitly
+        // Sendable) and hop to the main actor to read/clear its state.
+        let soundCloud = SoundCloudProvider(
+            settings: settings,
+            auth: { await MainActor.run { authController.validAuth() } },
+            onAuthRejected: { await MainActor.run { authController.handleRejected() } }
+        )
+        let registeredProviders: [any MusicProvider] = [
+            soundCloud,
+            YouTubeProvider(settings: settings)
+        ]
         let registry = ProviderRegistry(providers: registeredProviders)
         self.providers = registry
 

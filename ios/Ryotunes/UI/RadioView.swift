@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// The Radio place for pass 1. Stations arrive with the providers pass, so
-/// the page says exactly that and points to the music that does play today.
+/// The Radio place: stations are not served yet, so the page says exactly that
+/// and points to the music that does play today.
 struct RadioView: View {
     let onOpenLibrary: () -> Void
 
@@ -10,14 +10,14 @@ struct RadioView: View {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
                     title: "Radio",
-                    lead: "Stations from SoundCloud and TIDAL, when the providers arrive."
+                    lead: "Stations, when they arrive."
                 )
                 .lithicReveal(0)
 
                 EmptyState(
                     systemImage: "dot.radiowaves.left.and.right",
                     title: "No stations yet",
-                    message: "Radio arrives with the providers pass. Until then, the music you imported plays from the library."
+                    message: "Stations are not available yet. Until then, the shelves on Home and the music you imported play as usual."
                 ) {
                     LithicPlaqueButton(
                         title: "Open library",

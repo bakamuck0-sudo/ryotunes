@@ -1,41 +1,57 @@
 import Foundation
 
-/// Guest (signed-out) SoundCloud api-v2 client.
+/// SoundCloud api-v2 client.
 ///
 /// Wraps an ephemeral `URLSession` configured with a Chrome user agent and a
-/// 60 s timeout. Every request carries the discovered `client_id`; 401/403
-/// invalidates the id and retries once, 404 maps to `.notFound`, 429 retries
-/// with bounded backoff, and 5xx/transport failures map to `.offline`.
+/// 60 s timeout. Every request carries a `client_id` (the signed-in auth's
+/// client id when valid, otherwise the discovered public id); 401/403 on a
+/// request that carried an `Authorization: OAuth` token reports the rejection
+/// and throws `.signInRequired`, while guest 401/403 invalidates the public id
+/// and retries once. 404 maps to `.notFound`, 429 retries with bounded
+/// backoff, and 5xx/transport failures map to `.offline`.
 ///
 /// Mirrors Go `internal/provider/soundcloud/soundcloud.go` (`getAbsolute`,
-/// `Resolve`, `chooseTranscoding`).
+/// `write`, `Resolve`, `chooseTranscoding`, `Library`, `Rate`).
 actor SoundCloudClient {
 
     static let defaultAPIBase = URL(string: "https://api-v2.soundcloud.com")!
     static let userAgent = SoundCloudClientID.userAgent
+    /// Maximum pages followed through `next_href` when collecting likes or
+    /// playlists (`library()` / `likes()`).
+    static let libraryPageCap = 10
 
     private let clientID: SoundCloudClientID
     private let session: URLSession
     private let apiBase: URL
     private let retryDelays: [TimeInterval]
+    private let auth: (@Sendable () async -> SoundCloudAuth?)?
+    private let onAuthRejected: (@Sendable () async -> Void)?
 
     /// - Parameters:
-    ///   - clientID: Shared client-id provider.
+    ///   - clientID: Shared public client-id provider.
     ///   - session: Injectable session (tests pass one backed by a
     ///     `URLProtocol` stub); defaults to an ephemeral session.
     ///   - apiBase: api-v2 origin; overridable for tests.
     ///   - retryDelays: Backoff schedule for 429 responses. One entry per
     ///     retry; defaults to 1 s, 2 s, 4 s.
+    ///   - auth: Resolves the current SoundCloud authorization (nil when
+    ///     signed out). Defaults to nil (guest-only client).
+    ///   - onAuthRejected: Called before throwing `.signInRequired` when a
+    ///     request that carried a token gets 401/403. Defaults to nil.
     init(
         clientID: SoundCloudClientID,
         session: URLSession? = nil,
         apiBase: URL = SoundCloudClient.defaultAPIBase,
-        retryDelays: [TimeInterval] = [1, 2, 4]
+        retryDelays: [TimeInterval] = [1, 2, 4],
+        auth: (@Sendable () async -> SoundCloudAuth?)? = nil,
+        onAuthRejected: (@Sendable () async () -> Void)? = nil
     ) {
         self.clientID = clientID
         self.session = session ?? SoundCloudClient.makeDefaultSession()
         self.apiBase = apiBase
         self.retryDelays = retryDelays
+        self.auth = auth
+        self.onAuthRejected = onAuthRejected
     }
 
     /// Ephemeral session with a 60 s timeout.
@@ -50,11 +66,16 @@ actor SoundCloudClient {
 
     /// GETs a path relative to the api-v2 origin (or an absolute `http(s)` URL)
     /// with the `client_id` query parameter added, and decodes the JSON body.
-    func get<T: Decodable>(_ path: String, query: [String: String] = [:]) async throws -> T {
+    ///
+    /// When `personal` is true the request requires a valid authorization and
+    /// throws `.signInRequired` without hitting the network when signed out.
+    /// Public requests carry `Authorization: OAuth <token>` only while a valid
+    /// (unexpired) authorization exists; an expired token is omitted.
+    func get<T: Decodable>(_ path: String, query: [String: String] = [:], personal: Bool = false) async throws -> T {
         guard let base = resolveBase(path) else {
             throw ProviderError.decoding("Invalid SoundCloud URL: \(path)")
         }
-        let data = try await perform(url: base, query: query)
+        let data = try await perform(url: base, query: query, personal: personal)
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
@@ -62,12 +83,14 @@ actor SoundCloudClient {
         }
     }
 
-    /// Resolves a fresh guest HLS stream for a numeric SoundCloud track id.
+    /// Resolves a fresh HLS stream for a numeric SoundCloud track id.
     ///
     /// `GET /tracks/{id}` → pick a playable HLS transcoding → GET the
     /// transcoding URL with `client_id` and `track_authorization` → decode
-    /// `{ "url": ... }`. Codec is `"aac"` for mp4/AAC transcodings and `"mp3"`
-    /// for mpeg ones.
+    /// `{ "url": ... }`. Both requests carry `Authorization: OAuth <token>`
+    /// when a valid authorization exists (Go does the same; signed-in accounts
+    /// get `hq` transcodings). Codec is `"aac"` for mp4/AAC transcodings and
+    /// `"mp3"` for mpeg ones.
     func resolveStream(trackID: Int64) async throws -> StreamInfo {
         let track: SCTrack = try await get("/tracks/\(trackID)")
         guard let chosen = Self.chooseTranscoding(track.transcodings) else {
@@ -92,6 +115,131 @@ actor SoundCloudClient {
         )
     }
 
+    // MARK: - Account (pass 3)
+
+    /// The signed-in user's numeric id as a string: from the stored auth when
+    /// present, otherwise `GET /me`.
+    func meID() async throws -> String {
+        if let current = await currentValidAuth(), !current.userID.isEmpty {
+            return current.userID
+        }
+        let me: SCUser = try await get("/me", personal: true)
+        guard me.id > 0 else {
+            throw ProviderError.decoding("SoundCloud /me returned no user id")
+        }
+        return String(me.id)
+    }
+
+    /// Likes (`.liked`), unlikes (`.none`) or rejects `.disliked` (SoundCloud
+    /// has no dislike API; mirrors Go `Rate`).
+    ///
+    /// - Parameters:
+    ///   - trackID: Numeric SoundCloud track id (the provider strips the
+    ///     `sc:track:` prefix).
+    ///   - rating: Desired rating.
+    func rate(trackID: String, rating: Rating) async throws {
+        guard await currentValidAuth() != nil else {
+            throw ProviderError.signInRequired
+        }
+        guard rating != .disliked else {
+            throw ProviderError.unsupported
+        }
+        let me = try await meID()
+        let path = "/users/\(me)/track_likes/\(trackID)"
+        switch rating {
+        case .liked:
+            try await write(method: "PUT", path: path)
+        case .none:
+            try await write(method: "DELETE", path: path)
+        case .disliked:
+            throw ProviderError.unsupported
+        }
+    }
+
+    /// Liked tracks from `GET /users/{me}/likes?limit=<limit>`, following
+    /// `next_href` for at most `libraryPageCap` pages.
+    func likes(limit: Int = 50) async throws -> [Track] {
+        let me = try await meID()
+        let tracks: [Track] = try await collectPages(
+            firstPath: "/users/\(me)/likes",
+            firstQuery: ["limit": String(max(1, limit))],
+            maxPages: Self.libraryPageCap,
+            nextHref: { (page: SCLibraryLikes) -> String? in page.nextHref },
+            elements: { (page: SCLibraryLikes) -> [Track] in page.tracks.map { $0.toTrack() } }
+        )
+        return tracks
+    }
+
+    /// The signed-in user's library: likes (envelope `{track: …}` or bare
+    /// tracks) plus playlists split by `is_album` into albums/playlists.
+    /// Requires a valid authorization (throws `.signInRequired` otherwise).
+    /// Followed artists are not fetched (the iOS snapshot leaves `artists`
+    /// empty, per the pass-3 contract).
+    func library() async throws -> LibrarySnapshot {
+        let me = try await meID()
+        let likedTracks: [Track] = try await collectPages(
+            firstPath: "/users/\(me)/likes",
+            firstQuery: ["limit": "50"],
+            maxPages: Self.libraryPageCap,
+            nextHref: { (page: SCLibraryLikes) -> String? in page.nextHref },
+            elements: { (page: SCLibraryLikes) -> [Track] in page.tracks.map { $0.toTrack() } }
+        )
+        let lists: [SCPlaylist] = try await collectPages(
+            firstPath: "/users/\(me)/playlists",
+            firstQuery: ["limit": "50"],
+            maxPages: Self.libraryPageCap,
+            nextHref: { (page: SCCollection<SCPlaylist>) -> String? in page.nextHref },
+            elements: { (page: SCCollection<SCPlaylist>) -> [SCPlaylist] in page.collection }
+        )
+        var albums: [BrowseItem] = []
+        var playlists: [BrowseItem] = []
+        for playlist in lists {
+            if playlist.isAlbum {
+                albums.append(playlist.toBrowseItem())
+            } else {
+                playlists.append(playlist.toBrowseItem())
+            }
+        }
+        return LibrarySnapshot(
+            likedTracks: likedTracks,
+            playlists: playlists,
+            albums: albums,
+            artists: []
+        )
+    }
+
+    /// Walks a `{collection, next_href}` endpoint up to `maxPages` pages.
+    private func collectPages<Page: Decodable, Element>(
+        firstPath: String,
+        firstQuery: [String: String],
+        maxPages: Int,
+        nextHref: (Page) -> String?,
+        elements: (Page) -> [Element]
+    ) async throws -> [Element] {
+        var result: [Element] = []
+        var next: String?
+        var pageIndex = 0
+        while pageIndex < maxPages {
+            let page: Page
+            if pageIndex == 0 {
+                page = try await get(firstPath, query: firstQuery, personal: true)
+            } else {
+                guard let href = next else { break }
+                page = try await get(href, personal: true)
+            }
+            pageIndex += 1
+            result.append(contentsOf: elements(page))
+            if let candidate = nextHref(page)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !candidate.isEmpty {
+                next = candidate
+            } else {
+                next = nil
+            }
+            if next == nil { break }
+        }
+        return result
+    }
+
     // MARK: - Core request loop
 
     private func resolveBase(_ path: String) -> URL? {
@@ -102,25 +250,53 @@ actor SoundCloudClient {
         return URL(string: normalized, relativeTo: apiBase)?.absoluteURL
     }
 
-    private func perform(url baseURL: URL, query: [String: String]) async throws -> Data {
-        var currentClientID = await clientID.clientID()
-        var didRetryAuth = false
+    /// The stored auth when it is still valid (expiry margin applied).
+    private func currentValidAuth() async -> SoundCloudAuth? {
+        guard let current = await auth?(), current.isValid() else { return nil }
+        return current
+    }
+
+    private func perform(url baseURL: URL, query: [String: String], personal: Bool = false) async throws -> Data {
+        var discoveredClientID: String?
+        var didRetryClientID = false
         var retryAttempt = 0
 
         while true {
-            let url = Self.buildURL(base: baseURL, query: query, clientID: currentClientID)
-            let (data, http) = try await fetch(url)
+            let validAuth = await currentValidAuth()
+            if personal, validAuth == nil {
+                throw ProviderError.signInRequired
+            }
+            let token = validAuth?.accessToken
+            let requestClientID: String
+            if let validAuth, SoundCloudClientID.isValidClientID(validAuth.clientID) {
+                // Signed-in requests use the auth's own client id (Go sets
+                // p.clientID = auth.ClientID); no public scrape needed.
+                requestClientID = validAuth.clientID
+            } else {
+                if discoveredClientID == nil {
+                    discoveredClientID = await clientID.clientID()
+                }
+                requestClientID = discoveredClientID ?? SoundCloudClientID.fallbackClientID
+            }
+            let url = Self.buildURL(base: baseURL, query: query, clientID: requestClientID)
+            let (data, http) = try await send(method: "GET", url: url, authorization: token)
             let status = http.statusCode
 
             switch status {
             case 200..<300:
                 return data
             case 401, 403:
+                if token != nil {
+                    // A request that carried a token was refused: the session
+                    // is no longer accepted (personal or public-with-auth).
+                    await onAuthRejected?()
+                    throw ProviderError.signInRequired
+                }
                 // Guest requests: refresh the client id once, then give up.
-                if !didRetryAuth {
-                    didRetryAuth = true
+                if !didRetryClientID {
+                    didRetryClientID = true
+                    discoveredClientID = nil
                     await clientID.invalidate()
-                    currentClientID = await clientID.clientID()
                     continue
                 }
                 throw ProviderError.http(status)
@@ -136,16 +312,7 @@ actor SoundCloudClient {
                     fallback: fallback
                 )
                 retryAttempt += 1
-                if delay > 0 {
-                    do {
-                        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    } catch {
-                        // Task.sleep only throws when the calling task was
-                        // cancelled: propagate cancellation, do not report the
-                        // caller's cancellation as being offline.
-                        throw CancellationError()
-                    }
-                }
+                try await sleepForRetry(delay)
                 continue
             case 500..<600:
                 throw ProviderError.offline
@@ -155,12 +322,80 @@ actor SoundCloudClient {
         }
     }
 
-    private func fetch(_ url: URL) async throws -> (Data, HTTPURLResponse) {
+    /// Authenticated write (PUT/DELETE) for `rate`: requires a valid auth and
+    /// maps 401/403 to `onAuthRejected()` + `.signInRequired`.
+    private func write(method: String, path: String) async throws {
+        guard let base = resolveBase(path) else {
+            throw ProviderError.decoding("Invalid SoundCloud URL: \(path)")
+        }
+        var discoveredClientID: String?
+        var retryAttempt = 0
+
+        while true {
+            guard let current = await currentValidAuth() else {
+                throw ProviderError.signInRequired
+            }
+            let requestClientID: String
+            if SoundCloudClientID.isValidClientID(current.clientID) {
+                requestClientID = current.clientID
+            } else {
+                if discoveredClientID == nil {
+                    discoveredClientID = await clientID.clientID()
+                }
+                requestClientID = discoveredClientID ?? SoundCloudClientID.fallbackClientID
+            }
+            let url = Self.buildURL(base: base, query: [:], clientID: requestClientID)
+            let (_, http) = try await send(method: method, url: url, authorization: current.accessToken)
+            let status = http.statusCode
+
+            switch status {
+            case 200..<300:
+                return
+            case 401, 403:
+                await onAuthRejected?()
+                throw ProviderError.signInRequired
+            case 404:
+                throw ProviderError.notFound
+            case 429:
+                guard retryAttempt < retryDelays.count else {
+                    throw ProviderError.http(429)
+                }
+                let fallback = retryDelays[retryAttempt]
+                let delay = Self.retryDelay(
+                    retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After"),
+                    fallback: fallback
+                )
+                retryAttempt += 1
+                try await sleepForRetry(delay)
+                continue
+            case 500..<600:
+                throw ProviderError.offline
+            default:
+                throw ProviderError.http(status)
+            }
+        }
+    }
+
+    private func sleepForRetry(_ delay: TimeInterval) async throws {
+        guard delay > 0 else { return }
+        do {
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        } catch {
+            // Task.sleep only throws when the calling task was cancelled:
+            // propagate cancellation, do not report it as being offline.
+            throw CancellationError()
+        }
+    }
+
+    private func send(method: String, url: URL, authorization: String?) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        request.httpMethod = method
         request.timeoutInterval = 60
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let authorization {
+            request.setValue("OAuth \(authorization)", forHTTPHeaderField: "Authorization")
+        }
         do {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
