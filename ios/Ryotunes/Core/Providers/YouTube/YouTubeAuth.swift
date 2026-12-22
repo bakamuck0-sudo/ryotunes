@@ -77,11 +77,13 @@ enum YouTubeAuthDefaults {
     static let signInTimeout: TimeInterval = 5 * 60
     /// Cookie poll interval while the sign-in sheet is up.
     static let pollInterval: TimeInterval = 1
-    /// Google's sign-in page for YouTube, continuing to YouTube Music after
-    /// login. Loading `music.youtube.com` directly just opens the web app in
-    /// guest mode (no visible login form in the embedded web view), so the
-    /// sheet starts on the account chooser instead.
-    static let signInURL = URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F&hl=en")!
+    /// Google's sign-in page for YouTube, continuing through YouTube's own
+    /// sign-in handshake (`www.youtube.com/signin?...&next=music.youtube.com`)
+    /// so Google also sets the `.youtube.com` cookies (`SAPISID`,
+    /// `__Secure-3PAPISID`, `LOGIN_INFO`) the InnerTube session needs. Loading
+    /// `music.youtube.com` directly (or continuing straight to it) just opens
+    /// the guest web app without those cookies.
+    static let signInURL = URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Den%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F&hl=en")!
     /// Origin bound into the SAPISIDHASH digest (Go `musicOrigin`).
     static let sapisidOrigin = "https://music.youtube.com"
     /// Signed-in account menu endpoint (relative to the InnerTube base).

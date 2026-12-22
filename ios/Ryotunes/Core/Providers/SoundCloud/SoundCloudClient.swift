@@ -256,6 +256,29 @@ actor SoundCloudClient {
         return current
     }
 
+    /// Confirms the stored session is still accepted by SoundCloud before a
+    /// 401/403 on another request is allowed to clear it: `GET /me` with the
+    /// same token. Returns true when the token still works (2xx or an
+    /// inconclusive transport failure) and false only when `/me` itself
+    /// refuses it (401/403).
+    private func sessionStillValid(_ auth: SoundCloudAuth) async -> Bool {
+        guard let base = resolveBase("/me") else { return true }
+        let requestClientID: String
+        if SoundCloudClientID.isValidClientID(auth.clientID) {
+            requestClientID = auth.clientID
+        } else {
+            requestClientID = await clientID.clientID() ?? SoundCloudClientID.fallbackClientID
+        }
+        let url = Self.buildURL(base: base, query: [:], clientID: requestClientID)
+        guard let (_, http) = try? await send(method: "GET", url: url, authorization: auth.accessToken) else {
+            return true
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            return false
+        }
+        return true
+    }
+
     private func perform(url baseURL: URL, query: [String: String], personal: Bool = false) async throws -> Data {
         var discoveredClientID: String?
         var didRetryClientID = false
@@ -288,12 +311,17 @@ actor SoundCloudClient {
                 return data
             case 401, 403:
                 if personal {
-                    // A personal request that carried a token was refused: the
-                    // session is no longer accepted (mirrors Go's recoverRejected
-                    // → expireAuth).
-                    if token != nil {
-                        await onAuthRejected?()
-                        throw ProviderError.signInRequired
+                    // A personal request that carried a token was refused.
+                    // Confirm with `GET /me` before clearing the session: one
+                    // refused call (e.g. a like the API rejects) must not log
+                    // the user out; only a refused `/me` ends the session.
+                    if let validAuth, token != nil {
+                        let isMe = baseURL.path.hasSuffix("/me")
+                        if isMe || !(await sessionStillValid(validAuth)) {
+                            await onAuthRejected?()
+                            throw ProviderError.signInRequired
+                        }
+                        throw ProviderError.http(status)
                     }
                     throw ProviderError.http(status)
                 }
@@ -359,6 +387,11 @@ actor SoundCloudClient {
             case 200..<300:
                 return
             case 401, 403:
+                // Confirm the session with `GET /me` before clearing it: a
+                // refused like/write must not log the user out on its own.
+                if await sessionStillValid(current) {
+                    throw ProviderError.http(status)
+                }
                 await onAuthRejected?()
                 throw ProviderError.signInRequired
             case 404:

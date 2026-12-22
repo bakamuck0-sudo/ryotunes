@@ -1734,6 +1734,69 @@ final class SoundCloudTests: XCTestCase {
         XCTAssertEqual(queryItems(of: apiRequests[1].url)["client_id"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     }
 
+    func testClientWrite403KeepsSessionWhenMeStillAcceptsToken() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            if request.httpMethod == "PUT" {
+                return self.stub(status: 403, body: #"{"error":"forbidden"}"#)
+            }
+            if request.url?.path.hasSuffix("/me") == true {
+                return self.stub(body: #"{"id": 7, "username": "Neon Artist"}"#)
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let session = makeStubbedSession()
+        let rejected = Counter()
+        let valid = makeAuth(token: "valid-token")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { valid },
+            onAuthRejected: { _ = rejected.next() }
+        )
+
+        // A refused like (PUT 403) is confirmed against /me (200): the session
+        // stays and the call fails with .http(403).
+        await expectProviderError(.http(403)) {
+            try await client.rate(trackID: "123", rating: .liked)
+        }
+        XCTAssertEqual(rejected.count(), 0)
+        let requests = log.requestSnapshot()
+        XCTAssertTrue(requests.contains { $0.httpMethod == "PUT" })
+        XCTAssertTrue(requests.contains { $0.url?.path.hasSuffix("/me") == true })
+    }
+
+    func testClientWrite403ClearsSessionWhenMeRefusesToken() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 401, body: #"{"error":"unauthorized"}"#)
+        }
+        let session = makeStubbedSession()
+        let rejected = Counter()
+        let valid = makeAuth(token: "dead-token")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { valid },
+            onAuthRejected: { _ = rejected.next() }
+        )
+
+        // /me refuses the token too, so the session is cleared.
+        await expectProviderError(.signInRequired) {
+            try await client.rate(trackID: "123", rating: .liked)
+        }
+        XCTAssertEqual(rejected.count(), 1)
+        XCTAssertTrue(log.requestSnapshot().contains { $0.url?.path.hasSuffix("/me") == true })
+    }
+
     func testClientPublic401WithExpiredAuthStillRediscoversClientID() async throws {
         let settings = try makeSettings()
         try seedClientID(settings)
