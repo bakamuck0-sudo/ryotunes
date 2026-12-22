@@ -317,7 +317,13 @@ actor SoundCloudClient {
                     // the user out; only a refused `/me` ends the session.
                     if let validAuth, token != nil {
                         let isMe = baseURL.path.hasSuffix("/me")
-                        if isMe || !(await sessionStillValid(validAuth)) {
+                        let stillValid: Bool
+                        if isMe {
+                            stillValid = false
+                        } else {
+                            stillValid = await sessionStillValid(validAuth)
+                        }
+                        if !stillValid {
                             await onAuthRejected?()
                             throw ProviderError.signInRequired
                         }
