@@ -175,11 +175,19 @@ enum LocalImporter {
             localPath: relativePath
         )
 
-        // 5. Upsert; delete the final copy if the database rejects the row.
+        // 5. Upsert; delete the final copy (and any cover we just wrote) if the
+        // database rejects the row.
         do {
             try upsert(track, mtime: mtime, fileSize: fileSize, db: db)
         } catch {
             try? fileManager.removeItem(at: finalURL)
+            if thumbnailURL != nil {
+                let coverURL = LocalPaths.coversRoot.appendingPathComponent(
+                    LocalScanner.coverFilename(forTrackID: trackID),
+                    isDirectory: false
+                )
+                try? fileManager.removeItem(at: coverURL)
+            }
             throw LocalImportError.databaseFailed(error.localizedDescription)
         }
 
@@ -344,13 +352,15 @@ final class LibraryStore {
     // MARK: - Loading
 
     /// Loads all local tracks ordered by title (case-insensitive) then id, and
-    /// deletes rows whose file no longer exists under `musicRoot`.
+    /// deletes rows whose file no longer exists under `musicRoot`. Also sweeps
+    /// leftover `.<uuid>.part` staging copies from interrupted imports.
     func reload() throws {
         let musicRoot = self.musicRoot
         let fileManager = FileManager.default
         if !fileManager.fileExists(atPath: musicRoot.path) {
             try? fileManager.createDirectory(at: musicRoot, withIntermediateDirectories: true)
         }
+        Self.sweepStaleStagingFiles(in: musicRoot, fileManager: fileManager)
 
         let loaded: [Track] = try db.dbQueue.write { database in
             let rows = try Row.fetchAll(database, sql: """
@@ -479,6 +489,31 @@ final class LibraryStore {
     }
 
     // MARK: - Row decoding
+
+    /// Best-effort removal of abandoned staging files (`.<uuid>.part`) directly
+    /// under `musicRoot`, left behind when an import was killed mid-copy. Only
+    /// regular files with that exact dot-prefixed, `.part`-suffixed name are
+    /// touched; anything else in the folder is left alone.
+    private nonisolated static func sweepStaleStagingFiles(in musicRoot: URL, fileManager: FileManager) {
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: musicRoot,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: []
+        ) else {
+            return
+        }
+        for entry in entries {
+            let name = entry.lastPathComponent
+            guard name.hasPrefix("."), name.hasSuffix(".part"), name.count > 5 else {
+                continue
+            }
+            guard let values = try? entry.resourceValues(forKeys: [.isRegularFileKey]),
+                  values.isRegularFile == true else {
+                continue
+            }
+            try? fileManager.removeItem(at: entry)
+        }
+    }
 
     private nonisolated static func track(from row: Row) -> Track {
         let id: String = row["id"]

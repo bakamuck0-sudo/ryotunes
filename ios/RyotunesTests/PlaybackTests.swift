@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import Ryotunes
 
@@ -562,5 +563,339 @@ final class PlaybackTests: XCTestCase {
         XCTAssertNil(engine.current)
         XCTAssertEqual(engine.shuffleOriginalIDs ?? [], [UUID]())
         XCTAssertNil(engine.nextIndex(manual: true))
+    }
+}
+
+/// `PlaybackController` restore / persist contract tests. They use a temporary
+/// SQLite database and music root with a tiny WAV file; restore stays paused so
+/// no audio session activation or real audio output is required.
+final class PlaybackControllerTests: XCTestCase {
+
+    // MARK: - Helpers
+
+    private func makeTempDirectory(_ label: String = "playback") throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ryotunes-\(label)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func makeSettings(in root: URL) throws -> (settings: SettingsStore, musicRoot: URL) {
+        let db = try AppDatabase.open(path: root.appendingPathComponent("ryotunes.sqlite").path)
+        let settings = SettingsStore(db: db)
+        let musicRoot = root.appendingPathComponent("Music", isDirectory: true)
+        try FileManager.default.createDirectory(at: musicRoot, withIntermediateDirectories: true)
+        return (settings, musicRoot)
+    }
+
+    /// Writes a small 16-bit PCM sine-wave WAV using only AVAudioFile /
+    /// AVAudioPCMBuffer, so it works in the simulator with no audio hardware.
+    private func writeTestWAV(to url: URL, duration: Double = 0.25, sampleRate: Double = 44100) throws {
+        let formatSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false
+        ]
+        let file = try AVAudioFile(forWriting: url, settings: formatSettings)
+        let format = file.processingFormat
+        let frameCount = AVAudioFrameCount(max(1, Int(sampleRate * duration)))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+            throw NSError(
+                domain: "PlaybackTests",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Could not allocate audio buffer"]
+            )
+        }
+        buffer.frameLength = frameCount
+        if let channels = buffer.floatChannelData {
+            let channelCount = Int(format.channelCount)
+            for channel in 0..<channelCount {
+                let samples = channels[channel]
+                for frame in 0..<Int(frameCount) {
+                    let phase = Float(frame) * 2 * Float.pi * 440 / Float(sampleRate)
+                    samples[frame] = sinf(phase) * 0.1
+                }
+            }
+        }
+        try file.write(from: buffer)
+    }
+
+    /// Local track whose `localPath` is `<name>.wav` under the test music root.
+    private func makeLocalTrack(_ name: String, duration: Double = 1.0) -> Track {
+        let relativePath = "\(name).wav"
+        return Track(
+            id: Track.localID(relativePath: relativePath),
+            title: name,
+            artists: ["Artist"],
+            album: "Album",
+            duration: duration,
+            source: .local,
+            localPath: relativePath
+        )
+    }
+
+    private func seedQueue(
+        settings: SettingsStore,
+        tracks: [Track],
+        currentIndex: Int?,
+        position: String?
+    ) throws {
+        let entries = tracks.map { QueueEntry(track: $0, origin: .context) }
+        let state = QueueState(
+            version: 1,
+            entries: entries,
+            currentIndex: currentIndex,
+            shuffle: false,
+            shuffleOriginalIDs: nil,
+            repeatMode: .off,
+            stopAfterCurrent: false
+        )
+        let data = try JSONEncoder().encode(state)
+        let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+        try settings.set(json, for: "queue_json")
+        try settings.set(currentIndex.map { String($0) }, for: "queue_index")
+        try settings.set(position, for: "queue_position")
+    }
+
+    private func persistedQueueState(_ settings: SettingsStore) throws -> QueueState {
+        let json = try XCTUnwrap(settings.string("queue_json"), "queue_json was not persisted")
+        let data = try XCTUnwrap(json.data(using: .utf8))
+        return try JSONDecoder().decode(QueueState.self, from: data)
+    }
+
+    /// Restore resolves the real asset duration asynchronously and clamps a
+    /// pending seek once it arrives; wait until that settles (or time out).
+    @MainActor
+    private func waitForDurationAndClamp(_ controller: PlaybackController, timeout: TimeInterval = 5.0) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let duration = controller.duration
+            let position = controller.position
+            if duration > 0, position >= 0, position <= duration + 0.001 {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    // MARK: - Restore
+
+    @MainActor
+    func testRestoreClampsSavedPositionAndRoundTripsQueueState() async throws {
+        let root = try makeTempDirectory("restore-clamp")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a"), makeLocalTrack("b")]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        try seedQueue(settings: env.settings, tracks: tracks, currentIndex: 1, position: "9999")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.current?.id, tracks[1].id)
+        XCTAssertEqual(controller.currentIndex, 1)
+        XCTAssertEqual(controller.queue.count, 2)
+        XCTAssertGreaterThan(controller.duration, 0)
+        XCTAssertGreaterThanOrEqual(controller.position, 0)
+        XCTAssertLessThanOrEqual(controller.position, controller.duration + 0.01)
+        XCTAssertNil(env.settings.string("queue_position"))
+
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.entries.count, 2)
+        XCTAssertEqual(state.entries.map(\.track.id), tracks.map(\.id))
+        XCTAssertEqual(state.currentIndex, 1)
+        XCTAssertEqual(env.settings.string("queue_index"), "1")
+    }
+
+    @MainActor
+    func testRestoreAppliesNormalSavedPositionAndClearsKey() async throws {
+        let root = try makeTempDirectory("restore-position")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let track = makeLocalTrack("a")
+        try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        try seedQueue(settings: env.settings, tracks: [track], currentIndex: 0, position: "0.1")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.current?.id, track.id)
+        XCTAssertEqual(controller.currentIndex, 0)
+        XCTAssertGreaterThan(controller.duration, 0)
+        XCTAssertGreaterThanOrEqual(controller.position, 0)
+        XCTAssertLessThanOrEqual(controller.position, controller.duration + 0.01)
+        XCTAssertLessThanOrEqual(controller.position, 0.11)
+        XCTAssertNil(env.settings.string("queue_position"))
+        XCTAssertEqual(env.settings.string("queue_index"), "0")
+        XCTAssertEqual(try persistedQueueState(env.settings).entries.count, 1)
+    }
+
+    @MainActor
+    func testRestoreDropsMissingLocalFileAndPersistsCleanedQueue() async throws {
+        let root = try makeTempDirectory("restore-missing")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a"), makeLocalTrack("b")]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        // Delete the current track's file: it must be dropped on restore and the
+        // surviving entry becomes current.
+        try FileManager.default.removeItem(at: env.musicRoot.appendingPathComponent("b.wav"))
+        try seedQueue(settings: env.settings, tracks: tracks, currentIndex: 1, position: "0.05")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.queue.map(\.track.id), [tracks[0].id])
+        XCTAssertEqual(controller.current?.id, tracks[0].id)
+        XCTAssertEqual(controller.currentIndex, 0)
+        XCTAssertGreaterThanOrEqual(controller.position, 0)
+        XCTAssertLessThanOrEqual(controller.position, controller.duration + 0.01)
+        XCTAssertNil(env.settings.string("queue_position"))
+
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.entries.map(\.track.id), [tracks[0].id])
+        XCTAssertEqual(state.currentIndex, 0)
+        XCTAssertEqual(env.settings.string("queue_index"), "0")
+    }
+
+    @MainActor
+    func testRestoreWithCorruptQueueJSONClearsState() async throws {
+        let root = try makeTempDirectory("restore-corrupt")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        try env.settings.set("{not valid json", for: "queue_json")
+        try env.settings.set("3", for: "queue_index")
+        try env.settings.set("42", for: "queue_position")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertTrue(controller.queue.isEmpty)
+        XCTAssertNil(controller.current)
+        XCTAssertNil(controller.currentIndex)
+        XCTAssertNil(env.settings.string("queue_json"))
+        XCTAssertNil(env.settings.string("queue_index"))
+        XCTAssertNil(env.settings.string("queue_position"))
+    }
+
+    // MARK: - removeTracks
+
+    @MainActor
+    func testRemoveTracksRemovesMatchingEntriesAndPersistsQueue() async throws {
+        let root = try makeTempDirectory("remove-tracks")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a"), makeLocalTrack("b"), makeLocalTrack("c")]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        try seedQueue(settings: env.settings, tracks: tracks, currentIndex: 1, position: "0")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        // Remove the entries around the current one; it stays current at index 0.
+        controller.removeTracks(ids: [tracks[0].id, tracks[2].id])
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.queue.map(\.track.id), [tracks[1].id])
+        XCTAssertEqual(controller.current?.id, tracks[1].id)
+        XCTAssertEqual(controller.currentIndex, 0)
+
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.entries.map(\.track.id), [tracks[1].id])
+        XCTAssertEqual(state.currentIndex, 0)
+        XCTAssertEqual(env.settings.string("queue_index"), "0")
+
+        // Removing the last entry clears the queue and persisted keys.
+        controller.removeTracks(ids: [tracks[1].id])
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertTrue(controller.queue.isEmpty)
+        XCTAssertNil(controller.current)
+        XCTAssertNil(controller.currentIndex)
+        XCTAssertNil(env.settings.string("queue_json"))
+        XCTAssertNil(env.settings.string("queue_index"))
+        XCTAssertNil(env.settings.string("queue_position"))
+    }
+
+    @MainActor
+    func testRemoveTracksBeforeCurrentKeepsCurrentAndUpdatesIndex() async throws {
+        let root = try makeTempDirectory("remove-before-current")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a"), makeLocalTrack("b"), makeLocalTrack("c")]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        try seedQueue(settings: env.settings, tracks: tracks, currentIndex: 2, position: "0")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        controller.removeTracks(ids: [tracks[0].id])
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.queue.map(\.track.id), [tracks[1].id, tracks[2].id])
+        XCTAssertEqual(controller.current?.id, tracks[2].id)
+        XCTAssertEqual(controller.currentIndex, 1)
+
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.entries.map(\.track.id), [tracks[1].id, tracks[2].id])
+        XCTAssertEqual(state.currentIndex, 1)
+        XCTAssertEqual(env.settings.string("queue_index"), "1")
+    }
+
+    // MARK: - Volume persistence
+
+    @MainActor
+    func testVolumePersistsDebouncedAndFlushesAtResetPoint() async throws {
+        let root = try makeTempDirectory("volume")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let track = makeLocalTrack("a")
+        try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        try seedQueue(settings: env.settings, tracks: [track], currentIndex: 0, position: "0")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        // Rapid drag ticks update the in-memory volume immediately but do not
+        // write SQLite synchronously.
+        for step in 1...5 {
+            controller.volume = Double(step) / 10.0
+        }
+        XCTAssertEqual(controller.volume, 0.5, accuracy: 0.0001)
+        XCTAssertNil(env.settings.string("volume"))
+
+        // The trailing debounce writes the final value after ~250 ms idle.
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(env.settings.string("volume"), "50")
+
+        // A flush point (clearing the queue resets the player) writes at once.
+        controller.volume = 0.42
+        controller.removeTracks(ids: [track.id])
+        XCTAssertEqual(env.settings.string("volume"), "42")
     }
 }

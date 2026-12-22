@@ -36,7 +36,7 @@ struct LibraryView: View {
                     ) {
                         showImporter = true
                     }
-                    .accessibilityHint(Text("Choose audio files from Files"))
+                    .accessibilityHint(Text("Choose audio files or folders from Files"))
                 }
                 .lithicReveal(0)
 
@@ -64,7 +64,7 @@ struct LibraryView: View {
                         ) {
                             showImporter = true
                         }
-                        .accessibilityHint(Text("Choose audio files from Files"))
+                        .accessibilityHint(Text("Choose audio files or folders from Files"))
                     }
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(2)
@@ -98,7 +98,7 @@ struct LibraryView: View {
         }
         .fileImporter(
             isPresented: $showImporter,
-            allowedContentTypes: [.audio],
+            allowedContentTypes: LocalScanner.supportedContentTypes,
             allowsMultipleSelection: true
         ) { result in
             LibraryView.handleImportSelection(result, library: library, overlayCenter: overlayCenter)
@@ -194,6 +194,7 @@ struct LibraryView: View {
     @MainActor
     private func requestDelete(_ track: Track) {
         let library = env.library
+        let playback = env.playback
         let overlayCenter = overlays
         let title = track.title
         overlayCenter.present(LithicDialogModel(
@@ -204,6 +205,7 @@ struct LibraryView: View {
                 LithicDialogAction(title: "Delete", kind: .danger) {
                     do {
                         try library.delete(track)
+                        playback.removeTracks(ids: [track.id])
                         overlayCenter.showPlacard("Deleted “\(title)”")
                     } catch {
                         let message = error.localizedDescription

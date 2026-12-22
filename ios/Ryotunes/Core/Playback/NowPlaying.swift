@@ -41,15 +41,21 @@ enum NowPlayingInfoBuilder {
 /// Loads local artwork referenced by `Track.thumbnailURL` when it is a file URL
 /// (or an absolute POSIX path) and caches the resulting `MPMediaItemArtwork`.
 /// Missing or unreadable artwork is remembered so repeated now-playing updates
-/// never hammer the filesystem. Main-actor use only (owned by PlaybackController).
+/// never hammer the filesystem. Disk reads and image decoding run off the main
+/// actor; the cache itself is main-actor isolated (owned by PlaybackController).
+@MainActor
 final class NowPlayingArtworkCache {
     private var cache: [String: MPMediaItemArtwork] = [:]
     private var missing: Set<String> = []
+    private var loading: Set<String> = []
 
-    func artwork(for track: Track) -> MPMediaItemArtwork? {
+    /// Returns cached artwork immediately. On a cache miss for a file candidate
+    /// the data is read and decoded off the main actor; `onLoaded` runs on the
+    /// main actor once artwork is available (never for known-missing keys).
+    func artwork(for track: Track, onLoaded: (@MainActor () -> Void)? = nil) -> MPMediaItemArtwork? {
         guard let thumbnail = track.thumbnailURL, !thumbnail.isEmpty else { return nil }
         if let cached = cache[thumbnail] { return cached }
-        if missing.contains(thumbnail) { return nil }
+        if missing.contains(thumbnail) || loading.contains(thumbnail) { return nil }
 
         let url: URL
         if let parsed = URL(string: thumbnail), parsed.isFileURL {
@@ -61,12 +67,21 @@ final class NowPlayingArtworkCache {
             return nil
         }
 
-        guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else {
-            missing.insert(thumbnail)
-            return nil
+        loading.insert(thumbnail)
+        Task.detached(priority: .utility) { [weak self] in
+            let data = try? Data(contentsOf: url)
+            let image = data.flatMap { UIImage(data: $0) }
+            await MainActor.run {
+                guard let self else { return }
+                self.loading.remove(thumbnail)
+                guard let image else {
+                    self.missing.insert(thumbnail)
+                    return
+                }
+                self.cache[thumbnail] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                onLoaded?()
+            }
         }
-        let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-        cache[thumbnail] = artwork
-        return artwork
+        return nil
     }
 }

@@ -222,8 +222,9 @@ Library, Settings, Search and Radio.
 - **Library** (`LibraryView.swift`): page head with spec strip (`Songs`,
   `Time`) and an Import plaque (quiet while the library is empty so the empty
   state's CTA is the one gold; gold once there are tracks). Import opens
-  `.fileImporter(allowedContentTypes: [.audio], allowsMultipleSelection: true)`;
-  picked URLs go to `env.library.importURLs` in a `Task`; imported songs raise
+  `.fileImporter(allowedContentTypes: LocalScanner.supportedContentTypes, allowsMultipleSelection: true)`
+  (every supported audio type plus `.folder`, so folders can be picked and are
+  enumerated recursively); picked URLs go to `env.library.importURLs` in a `Task`; imported songs raise
   a placard, failures raise a Lithic dialog listing each file and reason;
   cancellation is ignored. While `env.library.isImporting` the header shows
   the lapis working seal and "Importing files", and the import buttons show
@@ -233,7 +234,8 @@ Library, Settings, Search and Radio.
   Tap plays `env.playback.play(tracks: tracks, startingAt: index)`. Context
   menu: Play, Play next, Add to queue, Delete. Delete asks in a Lithic
   confirm ("Delete “Title”?" / consequence / Cancel + danger Delete), then
-  calls `env.library.delete(track)`, with a placard on success and an error
+  calls `env.library.delete(track)` and `env.playback.removeTracks(ids: [track.id])`
+  so the song also leaves the queue, with a placard on success and an error
   dialog on failure. Pull to refresh calls `env.library.reload()`. The empty
   state is `EmptyState` with a gold "Import music" plaque.
 - **Now Playing** (`NowPlayingView.swift`), full-screen cover: cover backdrop,

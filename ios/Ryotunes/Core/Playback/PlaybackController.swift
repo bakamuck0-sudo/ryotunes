@@ -25,11 +25,13 @@ final class PlaybackController {
 
     private static let previousRestartThreshold: Double = 5.0
     private static let positionPersistInterval: TimeInterval = 5.0
+    private static let volumePersistDelayNanoseconds: UInt64 = 250_000_000
     private static let tickInterval = CMTime(seconds: 0.25, preferredTimescale: 600)
 
     // MARK: - Dependencies and observable state
 
     private let settings: SettingsStore
+    private let musicRoot: URL
     private let artworkCache = NowPlayingArtworkCache()
 
     /// Source of truth for the queue. `@Observable` tracks mutations to this
@@ -62,6 +64,8 @@ final class PlaybackController {
     @ObservationIgnored private var audioSessionConfigured = false
     @ObservationIgnored private var wasPlayingBeforeInterruption = false
     @ObservationIgnored private var lastPositionPersistDate = Date.distantPast
+    @ObservationIgnored private var volumePersistTask: Task<Void, Never>?
+    @ObservationIgnored private var lastPersistedVolumePercent: Int?
 
     // MARK: - Public derived state
 
@@ -91,6 +95,10 @@ final class PlaybackController {
     }
 
     /// Playback volume, 0...1. Persisted as the integer percent setting "volume".
+    /// The AVPlayer volume updates immediately; persistence is trailing-debounced
+    /// (250 ms) and skipped when the rounded percent has not changed, so dragging
+    /// never blocks the main actor on SQLite writes. Pause/stop/restore flush the
+    /// final value immediately.
     var volume: Double {
         get { volumeStorage }
         set {
@@ -99,8 +107,7 @@ final class PlaybackController {
             guard clamped != volumeStorage else { return }
             volumeStorage = clamped
             player.volume = Float(clamped)
-            let percent = Int((clamped * 100).rounded())
-            try? settings.set(String(percent), for: Keys.volume)
+            scheduleVolumePersist()
         }
     }
 
@@ -109,10 +116,14 @@ final class PlaybackController {
     /// Loads the persisted volume and installs remote commands, audio-session
     /// observers and the periodic time observer. Does not activate the audio
     /// session and does not restore a queue (call `restore()` for that).
-    init(settings: SettingsStore) {
+    /// `musicRoot` resolves local track files (`localPath` relative paths).
+    init(settings: SettingsStore, musicRoot: URL = LocalPaths.musicRoot) {
         self.settings = settings
-        self.volumeStorage = Self.loadVolume(from: settings)
-        self.player.volume = Float(volumeStorage)
+        self.musicRoot = musicRoot
+        let loadedVolume = Self.loadVolume(from: settings)
+        self.volumeStorage = loadedVolume
+        self.lastPersistedVolumePercent = Int((loadedVolume * 100).rounded())
+        self.player.volume = Float(loadedVolume)
         self.player.actionAtItemEnd = .none
         installTimeObserver()
         installNotificationObservers()
@@ -121,10 +132,8 @@ final class PlaybackController {
 
     private static func loadVolume(from settings: SettingsStore) -> Double {
         var percent = 100
-        if let stored = settings.int(Keys.volume) {
-            percent = stored
-        } else if let raw = settings.string(Keys.volume)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  let parsed = Int(raw) {
+        if let raw = settings.string(Keys.volume)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Int(raw) {
             percent = parsed
         }
         let clamped = min(max(percent, 0), 100)
@@ -140,11 +149,14 @@ final class PlaybackController {
     /// duration is known), then clears `queue_position`.
     func restore() {
         guard engine.entries.isEmpty else { return }
+        flushVolume()
 
         guard let json = settings.string(Keys.queueJSON),
               let data = json.data(using: .utf8),
               var state = try? JSONDecoder().decode(QueueState.self, from: data) else {
-            try? settings.set(nil, for: Keys.queuePosition)
+            // Missing or corrupt queue state: drop the bad keys so the next
+            // launch starts clean instead of decoding garbage again.
+            clearPersistedQueueState()
             updateNowPlaying()
             return
         }
@@ -160,7 +172,7 @@ final class PlaybackController {
 
         var restored = QueueEngine()
         restored.restore(state: state, dropping: { entry in
-            !Self.isPlayableInPassOne(entry.track)
+            !self.isPlayableInPassOne(entry.track)
         })
         engine = restored
 
@@ -174,6 +186,8 @@ final class PlaybackController {
 
         engine.playEntry(at: index)
         let startPosition = savedPosition.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        // loadCurrentEntry persists the cleaned queue (dropped missing files,
+        // clamped index) through persistQueueState().
         loadCurrentEntry(autoplay: false, startPosition: startPosition)
         // queue_position is a one-shot restore value; consume it after applying.
         try? settings.set(nil, for: Keys.queuePosition)
@@ -292,6 +306,44 @@ final class PlaybackController {
         }
     }
 
+    /// Removes every queue entry whose `track.id` is in `ids` (used after the
+    /// library deletes local tracks). Rows are removed from the highest index
+    /// down so earlier indices stay valid. When the current entry was removed,
+    /// playback stops and the row that takes its place loads paused; when the
+    /// queue empties, player and persisted queue state are cleared. Persists
+    /// the updated queue and refreshes Now Playing.
+    func removeTracks(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let snapshot = engine.entries
+        guard snapshot.contains(where: { ids.contains($0.track.id) }) else { return }
+
+        let removedCurrent: Bool
+        if let index = engine.currentIndex, snapshot.indices.contains(index) {
+            removedCurrent = ids.contains(snapshot[index].track.id)
+        } else {
+            removedCurrent = false
+        }
+
+        for index in snapshot.indices.reversed() where ids.contains(snapshot[index].track.id) {
+            engine.remove(at: index)
+        }
+
+        if engine.entries.isEmpty {
+            resetPlayerState()
+            clearPersistedQueueState()
+            updateNowPlaying()
+            return
+        }
+
+        if removedCurrent {
+            lastError = nil
+            loadCurrentEntry(autoplay: false)
+        } else {
+            schedulePreload()
+            persistQueueState()
+        }
+    }
+
     /// Moves a queue row. The same entry stays current, so the loaded item is
     /// not reloaded even when the current row is the one moved.
     func moveInQueue(from: Int, to: Int) {
@@ -323,6 +375,7 @@ final class PlaybackController {
     private func pausePlayback() {
         player.pause()
         isPlaying = false
+        flushVolume()
         persistPosition(force: true)
         updateNowPlaying()
     }
@@ -371,7 +424,7 @@ final class PlaybackController {
         let item: AVPlayerItem
         if let preloaded = preloadedItem, preloadedIndex == index, preloadedEntryID == entry.entryID {
             item = preloaded
-        } else if let url = Self.mediaURL(for: entry.track) {
+        } else if let url = mediaURL(for: entry.track) {
             item = AVPlayerItem(url: url)
         } else {
             preloadedItem = nil
@@ -390,7 +443,6 @@ final class PlaybackController {
                 : "This source is not available yet."
             schedulePreload()
             persistQueueState()
-            updateNowPlaying()
             return
         }
 
@@ -418,7 +470,6 @@ final class PlaybackController {
         loadDuration(for: item, generation: gen, fallbackDuration: entry.track.duration)
         schedulePreload()
         persistQueueState()
-        updateNowPlaying()
     }
 
     private func loadDuration(for item: AVPlayerItem, generation gen: UInt64, fallbackDuration: Double) {
@@ -446,20 +497,30 @@ final class PlaybackController {
                 self.duration = fallbackDuration
             }
 
+            var updatedInfo = false
             if let pending = self.pendingSeek {
                 self.pendingSeek = nil
                 let upper = self.duration > 0 ? self.duration : max(0, pending)
                 let clamped = min(max(pending, 0), upper)
                 self.position = clamped
                 self.performSeek(to: clamped, updateInfo: true, persist: false)
-                if self.resumeAfterPendingSeek {
-                    self.resumeAfterPendingSeek = false
-                    self.activateAudioSession()
-                    self.player.play()
-                    self.isPlaying = true
-                    self.updateNowPlaying()
-                }
-            } else {
+                updatedInfo = true
+            } else if self.duration > 0, self.position > self.duration {
+                // A user seek arrived while the real duration was loading and
+                // was clamped against the fallback; clamp it again now.
+                self.position = self.duration
+            }
+
+            // Media-services reset resume is independent of pendingSeek: a user
+            // seek may have superseded the pending seek, but playback still
+            // resumes once the duration is known.
+            if self.resumeAfterPendingSeek {
+                self.resumeAfterPendingSeek = false
+                self.activateAudioSession()
+                self.player.play()
+                self.isPlaying = true
+                self.updateNowPlaying()
+            } else if !updatedInfo {
                 self.updateNowPlaying()
             }
         }
@@ -470,6 +531,9 @@ final class PlaybackController {
         let finiteTarget = seconds.isFinite ? seconds : 0
         let upper = duration > 0 ? duration : max(0, finiteTarget)
         let clamped = min(max(finiteTarget, 0), upper)
+        // An explicit seek supersedes any seek queued by restore / media reset,
+        // so a late loadDuration cannot override the user's target.
+        pendingSeek = nil
         position = clamped
         isSeeking = true
         seekSequence &+= 1
@@ -484,7 +548,9 @@ final class PlaybackController {
             }
         }
         if persist {
-            persistPosition(force: false)
+            // A paused seek is a deliberate position: persist it immediately.
+            // While playing the periodic tick throttles position writes.
+            persistPosition(force: !isPlaying)
         }
         if updateInfo {
             updateNowPlaying()
@@ -506,7 +572,7 @@ final class PlaybackController {
         if preloadedIndex == next, preloadedEntryID == entry.entryID, preloadedItem != nil {
             return
         }
-        guard let url = Self.mediaURL(for: entry.track) else {
+        guard let url = mediaURL(for: entry.track) else {
             preloadedItem = nil
             preloadedIndex = nil
             preloadedEntryID = nil
@@ -572,9 +638,9 @@ final class PlaybackController {
             _ = engine.advanceForCompletion()
             player.pause()
             isPlaying = false
+            flushVolume()
             persistPosition(force: true)
             persistQueueState()
-            updateNowPlaying()
             return
         }
 
@@ -595,6 +661,7 @@ final class PlaybackController {
             // End of queue with repeat off: pause at the end.
             player.pause()
             isPlaying = false
+            flushVolume()
             persistPosition(force: true)
             updateNowPlaying()
         }
@@ -604,11 +671,48 @@ final class PlaybackController {
         guard gen == generation,
               let current = currentItem,
               ObjectIdentifier(current) == itemID else { return }
-        lastError = message ?? "Playback failed."
+        let failureMessage = message ?? "Playback failed."
+        lastError = failureMessage
         player.pause()
         isPlaying = false
+        flushVolume()
         persistPosition(force: true)
+
+        if engine.stopAfterCurrent {
+            // One-shot stop: consume the flag and stop on the failed row.
+            _ = engine.advanceForCompletion()
+            discardFailedItem()
+            persistQueueState()
+            return
+        }
+
+        if let nextIndex = engine.nextIndex(manual: true) {
+            // Skip past the failed row and load the next one paused. Never
+            // autoplay here: with repeat-all every broken file would loop.
+            startTrack(at: nextIndex, autoplay: false)
+            lastError = failureMessage
+            return
+        }
+
+        // No next row: clear the failed item so resume reloads it from scratch.
+        discardFailedItem()
         updateNowPlaying()
+    }
+
+    /// Drops the failed AVPlayer item while keeping the queue row selected so
+    /// the next play attempt reloads it. Bumps the generation so late duration
+    /// loads or seek completions from the failed item are ignored.
+    private func discardFailedItem() {
+        generation &+= 1
+        seekSequence &+= 1
+        removeItemObservers()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        currentItem = nil
+        pendingSeek = nil
+        resumeAfterPendingSeek = false
+        isSeeking = false
+        isPlaying = false
     }
 
     // MARK: - Periodic time observer
@@ -710,6 +814,7 @@ final class PlaybackController {
             if isPlaying {
                 player.pause()
                 isPlaying = false
+                flushVolume()
                 persistPosition(force: true)
                 updateNowPlaying()
             }
@@ -747,6 +852,11 @@ final class PlaybackController {
         let wasPlaying = isPlaying
         let resumePosition = position
         let hadTrack = engine.current != nil
+
+        // The reset invalidates the audio session's configuration: reconfigure
+        // the category before the next play.
+        audioSessionConfigured = false
+        flushVolume()
 
         generation &+= 1
         seekSequence &+= 1
@@ -841,6 +951,13 @@ final class PlaybackController {
             center.playbackState = .stopped
             return
         }
+        let trackID = track.id
+        let artwork = artworkCache.artwork(for: track, onLoaded: { @MainActor [weak self] in
+            // Artwork finished decoding off-main: refresh Now Playing only if
+            // this track is still current.
+            guard let self, self.current?.id == trackID else { return }
+            self.updateNowPlaying()
+        })
         let info = NowPlayingInfoBuilder.info(
             track: track,
             elapsed: position,
@@ -848,7 +965,7 @@ final class PlaybackController {
             isPlaying: isPlaying,
             queueIndex: engine.currentIndex,
             queueCount: engine.entries.count,
-            artwork: artworkCache.artwork(for: track)
+            artwork: artwork
         )
         center.nowPlayingInfo = info
         center.playbackState = isPlaying ? .playing : .paused
@@ -857,6 +974,10 @@ final class PlaybackController {
     // MARK: - Persistence
 
     private func persistQueueState() {
+        // Keep lock-screen/Control Center metadata in sync with queue edits
+        // (reorder, shuffle, insert, remove, track deletion). Not called from
+        // the periodic tick, so this adds no per-tick cost.
+        defer { updateNowPlaying() }
         let state = engine.makeState()
         guard let data = try? JSONEncoder().encode(state),
               let json = String(data: data, encoding: .utf8) else {
@@ -869,6 +990,32 @@ final class PlaybackController {
         } else {
             try? settings.set(nil, for: Keys.queueIndex)
         }
+    }
+
+    private func scheduleVolumePersist() {
+        volumePersistTask?.cancel()
+        volumePersistTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.volumePersistDelayNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.volumePersistTask = nil
+            self.persistVolumeIfNeeded()
+        }
+    }
+
+    /// Writes the rounded volume percent only when it differs from the last
+    /// persisted value.
+    private func persistVolumeIfNeeded() {
+        let percent = Int((volumeStorage * 100).rounded())
+        guard percent != lastPersistedVolumePercent else { return }
+        lastPersistedVolumePercent = percent
+        try? settings.set(String(percent), for: Keys.volume)
+    }
+
+    /// Cancels a pending debounced volume write and persists the final value.
+    private func flushVolume() {
+        volumePersistTask?.cancel()
+        volumePersistTask = nil
+        persistVolumeIfNeeded()
     }
 
     private func persistPosition(force: Bool) {
@@ -891,6 +1038,7 @@ final class PlaybackController {
     // MARK: - Reset helpers
 
     private func resetPlayerState() {
+        flushVolume()
         generation &+= 1
         seekSequence &+= 1
         removeItemObservers()
@@ -918,9 +1066,9 @@ final class PlaybackController {
         return Track.relativePath(fromLocalID: track.id)
     }
 
-    private static func mediaURL(for track: Track) -> URL? {
-        guard track.isLocal, let relative = localRelativePath(for: track) else { return nil }
-        guard let url = LocalPaths.resolve(relativePath: relative, under: LocalPaths.musicRoot) else {
+    private func mediaURL(for track: Track) -> URL? {
+        guard track.isLocal, let relative = Self.localRelativePath(for: track) else { return nil }
+        guard let url = LocalPaths.resolve(relativePath: relative, under: musicRoot) else {
             return nil
         }
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
@@ -929,7 +1077,7 @@ final class PlaybackController {
 
     /// Pass 1 plays local files only; providers (YouTube, SoundCloud, TIDAL,
     /// radio) are not implemented yet, so those entries are dropped on restore.
-    private static func isPlayableInPassOne(_ track: Track) -> Bool {
+    private func isPlayableInPassOne(_ track: Track) -> Bool {
         mediaURL(for: track) != nil
     }
 }

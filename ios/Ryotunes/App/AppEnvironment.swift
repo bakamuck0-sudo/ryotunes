@@ -19,7 +19,7 @@ final class AppEnvironment {
         self.settings = settings
         let library = LibraryStore(db: db, settings: settings, musicRoot: musicRoot)
         self.library = library
-        let playback = PlaybackController(settings: settings)
+        let playback = PlaybackController(settings: settings, musicRoot: musicRoot)
         self.playback = playback
         try library.reload()
         playback.restore()
