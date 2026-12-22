@@ -26,6 +26,10 @@ actor SoundCloudClient {
     private let retryDelays: [TimeInterval]
     private let auth: (@Sendable () async -> SoundCloudAuth?)?
     private let onAuthRejected: (@Sendable () async -> Void)?
+    /// Optional browser-context write transport (hidden `WKWebView` fetch).
+    /// `rate` tries it first for likes/unlikes and falls back to the
+    /// URLSession `write` path when it returns nil.
+    private let webAction: (@Sendable (_ method: String, _ url: URL, _ token: String) async -> Int?)?
 
     /// - Parameters:
     ///   - clientID: Shared public client-id provider.
@@ -38,13 +42,19 @@ actor SoundCloudClient {
     ///     signed out). Defaults to nil (guest-only client).
     ///   - onAuthRejected: Called before throwing `.signInRequired` when a
     ///     request that carried a token gets 401/403. Defaults to nil.
+    ///   - webAction: Optional browser-context transport for `rate` writes
+    ///     (runs the PUT/DELETE as a page-context `fetch` inside a hidden
+    ///     `WKWebView`, carrying the DataDome/session cookies). Called with
+    ///     `(method, url, token)`; returns the HTTP status or nil to fall
+    ///     back to the URLSession write. Defaults to nil.
     init(
         clientID: SoundCloudClientID,
         session: URLSession? = nil,
         apiBase: URL = SoundCloudClient.defaultAPIBase,
         retryDelays: [TimeInterval] = [1, 2, 4],
         auth: (@Sendable () async -> SoundCloudAuth?)? = nil,
-        onAuthRejected: (@Sendable () async -> Void)? = nil
+        onAuthRejected: (@Sendable () async -> Void)? = nil,
+        webAction: (@Sendable (_ method: String, _ url: URL, _ token: String) async -> Int?)? = nil
     ) {
         self.clientID = clientID
         self.session = session ?? SoundCloudClient.makeDefaultSession()
@@ -52,6 +62,7 @@ actor SoundCloudClient {
         self.retryDelays = retryDelays
         self.auth = auth
         self.onAuthRejected = onAuthRejected
+        self.webAction = webAction
     }
 
     /// Ephemeral session with a 60 s timeout.
@@ -138,21 +149,77 @@ actor SoundCloudClient {
     ///     `sc:track:` prefix).
     ///   - rating: Desired rating.
     func rate(trackID: String, rating: Rating) async throws {
-        guard await currentValidAuth() != nil else {
+        guard let current = await currentValidAuth() else {
             throw ProviderError.signInRequired
         }
         guard rating != .disliked else {
             throw ProviderError.unsupported
         }
-        let me = try await meID()
-        let path = "/users/\(me)/track_likes/\(trackID)"
+        let method: String
         switch rating {
         case .liked:
-            try await write(method: "PUT", path: path)
+            method = "PUT"
         case .none:
-            try await write(method: "DELETE", path: path)
+            method = "DELETE"
         case .disliked:
             throw ProviderError.unsupported
+        }
+        let me = try await meID()
+        let path = "/users/\(me)/track_likes/\(trackID)"
+        // Likes/unlikes go through the injected browser-context transport
+        // first: SoundCloud's write endpoints are behind DataDome, which
+        // rejects plain URLSession requests with 403. When the transport is
+        // absent or fails to produce a status (nil), fall back to the
+        // URLSession write below.
+        if webAction != nil {
+            let handled = try await performWebAction(method: method, path: path, current: current)
+            if handled {
+                return
+            }
+        }
+        try await write(method: method, path: path)
+    }
+
+    /// Runs a like/unlike write through `webAction` (the hidden-`WKWebView`
+    /// fetch). Returns `true` when the request succeeded; throws the mapped
+    /// `ProviderError` for a non-2xx status; returns `false` when no transport
+    /// is configured or it produced no status, so the caller falls back to
+    /// `write`.
+    private func performWebAction(
+        method: String,
+        path: String,
+        current: SoundCloudAuth
+    ) async throws -> Bool {
+        guard let webAction else { return false }
+        guard let base = resolveBase(path) else {
+            throw ProviderError.decoding("Invalid SoundCloud URL: \(path)")
+        }
+        let requestClientID: String
+        if SoundCloudClientID.isValidClientID(current.clientID) {
+            requestClientID = current.clientID
+        } else {
+            requestClientID = await clientID.clientID() ?? SoundCloudClientID.fallbackClientID
+        }
+        let url = Self.buildURL(base: base, query: [:], clientID: requestClientID)
+        guard let status = await webAction(method, url, current.accessToken) else {
+            return false
+        }
+        switch status {
+        case 200..<300:
+            return true
+        case 401, 403:
+            // Same rule as the URLSession write: confirm the session with
+            // `GET /me` before clearing it, so a refused like cannot log the
+            // user out on its own.
+            if await sessionStillValid(current) {
+                throw ProviderError.http(status)
+            }
+            await onAuthRejected?()
+            throw ProviderError.signInRequired
+        case 404:
+            throw ProviderError.notFound
+        default:
+            throw ProviderError.http(status)
         }
     }
 

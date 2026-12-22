@@ -241,6 +241,10 @@ struct SCPlaylist: Decodable, Sendable {
     let releaseDate: String?
     let duration: Int64
     let description: String?
+    /// Secret token of a private/secret playlist (`"s-..."`); required as the
+    /// `secret_token` query parameter to fetch the playlist, otherwise the
+    /// API answers 404. Empty/blank values decode as nil.
+    let secretToken: String?
     let tracks: [SCTrack]
 
     private enum CodingKeys: String, CodingKey {
@@ -250,6 +254,7 @@ struct SCPlaylist: Decodable, Sendable {
         case setType = "set_type"
         case trackCount = "track_count"
         case releaseDate = "release_date"
+        case secretToken = "secret_token"
     }
 
     init(from decoder: Decoder) throws {
@@ -269,6 +274,12 @@ struct SCPlaylist: Decodable, Sendable {
         releaseDate = scOptionalString(c, .releaseDate)
         duration = scInt64(c, .duration)
         description = scOptionalString(c, .description)
+        if let secret = scOptionalString(c, .secretToken),
+           !secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            secretToken = secret
+        } else {
+            secretToken = nil
+        }
     }
 }
 
@@ -455,8 +466,35 @@ enum SoundCloudID {
 
     static func track(_ n: Int64) -> String { trackPrefix + String(n) }
     static func user(_ n: Int64) -> String { userPrefix + String(n) }
-    static func playlist(_ n: Int64) -> String { playlistPrefix + String(n) }
+    /// `sc:playlist:<n>` for public playlists, `sc:playlist:<n>~<secret>`
+    /// when the playlist carries a `secret_token`.
+    static func playlist(_ n: Int64, secret: String? = nil) -> String {
+        let base = playlistPrefix + String(n)
+        guard let secret, !secret.isEmpty else { return base }
+        return base + "~" + secret
+    }
     static func system(_ permalink: String) -> String { systemPrefix + permalink }
+
+    /// Parses `sc:playlist:<n>` or `sc:playlist:<n>~<secret>` into the numeric
+    /// playlist id and the optional `secret_token`. The numeric part follows
+    /// `parseNumeric` rules; a present secret must be non-empty and free of
+    /// whitespace/control characters. Any malformed id throws `.notFound`.
+    static func parsePlaylistID(_ id: String) throws -> (number: Int64, secret: String?) {
+        guard id.hasPrefix(playlistPrefix) else { throw ProviderError.notFound }
+        let remainder = String(id.dropFirst(playlistPrefix.count))
+        let parts = remainder.split(separator: "~", maxSplits: 1, omittingEmptySubsequences: false)
+        let numericPart = String(parts[0])
+        let number = try parseNumeric(playlistPrefix + numericPart, prefix: playlistPrefix)
+        guard parts.count > 1 else {
+            return (number, nil)
+        }
+        let secret = String(parts[1])
+        guard !secret.isEmpty,
+              !secret.unicodeScalars.contains(where: { $0.value <= 32 || $0.value == 127 }) else {
+            throw ProviderError.notFound
+        }
+        return (number, secret)
+    }
 
     /// Strips `prefix` and parses a positive base-10 integer; a missing
     /// prefix, empty/non-digit body, overflow or zero throws `.notFound`.
@@ -566,7 +604,7 @@ extension SCPlaylist {
             subtitle = playlistSubtitle
         }
         return BrowseItem(
-            id: SoundCloudID.playlist(id),
+            id: SoundCloudID.playlist(id, secret: secretToken),
             kind: kind,
             title: title,
             subtitle: subtitle,
@@ -578,7 +616,7 @@ extension SCPlaylist {
     /// Full playlist page from the hydrated track list.
     func toPlaylistPage(tracks: [SCTrack]) -> PlaylistPage {
         PlaylistPage(
-            id: SoundCloudID.playlist(id),
+            id: SoundCloudID.playlist(id, secret: secretToken),
             title: title,
             subtitle: playlistSubtitle,
             thumbnailURL: SoundCloudID.artworkURL(artworkURL),

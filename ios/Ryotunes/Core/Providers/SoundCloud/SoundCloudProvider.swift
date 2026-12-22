@@ -47,18 +47,23 @@ final class SoundCloudProvider: MusicProvider, Sendable {
     ///   - onAuthRejected: Called when SoundCloud refuses the stored token
     ///     (401/403 on a request that carried it), e.g.
     ///     `SoundCloudAuthController.handleRejected()`.
+    ///   - webAction: Optional browser-context transport for `rate` writes
+    ///     (hidden `WKWebView` fetch carrying the session/DataDome cookies);
+    ///     passed through to `SoundCloudClient`.
     convenience init(
         settings: SettingsStore? = nil,
         session: URLSession? = nil,
         auth: (@Sendable () async -> SoundCloudAuth?)? = nil,
-        onAuthRejected: (@Sendable () async -> Void)? = nil
+        onAuthRejected: (@Sendable () async -> Void)? = nil,
+        webAction: (@Sendable (_ method: String, _ url: URL, _ token: String) async -> Int?)? = nil
     ) {
         let clientID = SoundCloudClientID(settings: settings, session: session)
         let client = SoundCloudClient(
             clientID: clientID,
             session: session,
             auth: auth,
-            onAuthRejected: onAuthRejected
+            onAuthRejected: onAuthRejected,
+            webAction: webAction
         )
         self.init(client: client, auth: auth)
     }
@@ -160,11 +165,13 @@ final class SoundCloudProvider: MusicProvider, Sendable {
         return raw.toTrack()
     }
 
-    /// Playlist (`sc:playlist:<n>`) or system playlist
-    /// (`sc:system:<permalink>`, fetched from
+    /// Playlist (`sc:playlist:<n>` or `sc:playlist:<n>~<secret>`) or system
+    /// playlist (`sc:system:<permalink>`, fetched from
     /// `/system-playlists/soundcloud%3Asystem-playlists%3A<permalink>`).
-    /// Embedded track stubs without a `user` are hydrated via `/tracks?ids=`
-    /// in chunks of 50.
+    /// Private/secret playlists carry a `secret_token` (`~<secret>` suffix)
+    /// that is sent as the `secret_token` query parameter; without it the API
+    /// answers 404. Embedded track stubs without a `user` are hydrated via
+    /// `/tracks?ids=` in chunks of 50.
     func playlist(id: String) async throws -> PlaylistPage {
         if id.hasPrefix(SoundCloudID.systemPrefix) {
             let suffix = String(id.dropFirst(SoundCloudID.systemPrefix.count))
@@ -186,10 +193,27 @@ final class SoundCloudProvider: MusicProvider, Sendable {
             let tracks = try await hydrate(raw.tracks)
             return raw.toPlaylistPage(tracks: tracks)
         }
-        let n = try SoundCloudID.parseNumeric(id, prefix: SoundCloudID.playlistPrefix)
-        let raw: SCPlaylist = try await client.get("/playlists/\(n)")
+        let parsed = try SoundCloudID.parsePlaylistID(id)
+        var query: [String: String] = [:]
+        if let secret = parsed.secret {
+            query["secret_token"] = secret
+        }
+        let raw: SCPlaylist = try await client.get("/playlists/\(parsed.number)", query: query)
         let tracks = try await hydrate(raw.tracks)
-        return raw.toPlaylistPage(tracks: tracks)
+        let page = raw.toPlaylistPage(tracks: tracks)
+        // Keep the requested secret on the page id even when the response
+        // omitted `secret_token`, so reopening the page from its own id keeps
+        // working for private playlists.
+        if raw.secretToken == nil, let secret = parsed.secret {
+            return PlaylistPage(
+                id: SoundCloudID.playlist(raw.id, secret: secret),
+                title: page.title,
+                subtitle: page.subtitle,
+                thumbnailURL: page.thumbnailURL,
+                tracks: page.tracks
+            )
+        }
+        return page
     }
 
     /// Artist page: `/users/{id}` plus `/tracks`, `/albums` and

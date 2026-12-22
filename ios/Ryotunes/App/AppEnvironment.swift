@@ -14,6 +14,8 @@ final class AppEnvironment {
     let playlists: PlaylistStore
     let lyrics: LyricsService
     let soundCloudAuth: SoundCloudAuthController
+    /// Hidden `WKWebView` used for SoundCloud like/unlike writes (DataDome).
+    let soundCloudWebAction: SoundCloudWebAction
     let tidalAuth: TidalAuthController
     let youtubeAuth: YouTubeAuthController
     let providers: ProviderRegistry
@@ -43,12 +45,21 @@ final class AppEnvironment {
 
         let authController = SoundCloudAuthController(settings: settings)
         self.soundCloudAuth = authController
+        // Hidden WKWebView that runs like/unlike writes in the soundcloud.com
+        // page context (DataDome rejects plain URLSession writes with 403).
+        // Created here on the main actor; the `@Sendable` closure captures the
+        // implicitly-Sendable `@MainActor` object and hops with `await`.
+        let webAction = SoundCloudWebAction()
+        self.soundCloudWebAction = webAction
         // Both closures capture the `@MainActor` controller (implicitly
         // Sendable) and hop to the main actor to read/clear its state.
         let soundCloud = SoundCloudProvider(
             settings: settings,
             auth: { await MainActor.run { authController.validAuth() } },
-            onAuthRejected: { await MainActor.run { authController.handleRejected() } }
+            onAuthRejected: { await MainActor.run { authController.handleRejected() } },
+            webAction: { method, url, token in
+                await webAction.fetch(method: method, url: url, token: token)
+            }
         )
         let tidalController = TidalAuthController(settings: settings)
         self.tidalAuth = tidalController

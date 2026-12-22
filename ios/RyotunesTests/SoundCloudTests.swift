@@ -93,6 +93,30 @@ private final class Counter: @unchecked Sendable {
     }
 }
 
+/// Records calls made to the injected `webAction` transport.
+private final class WebActionRecorder: @unchecked Sendable {
+    struct Call {
+        let method: String
+        let url: URL
+        let token: String
+    }
+
+    private let lock = NSLock()
+    private var calls: [Call] = []
+
+    func record(method: String, url: URL, token: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        calls.append(Call(method: method, url: url, token: token))
+    }
+
+    func snapshot() -> [Call] {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
+    }
+}
+
 /// Minimal provider used to check registry routing and ordering.
 private struct DummyProvider: MusicProvider {
     let id: ProviderID
@@ -495,6 +519,30 @@ final class SoundCloudTests: XCTestCase {
         XCTAssertEqual(solo.toBrowseItem().subtitle, "1 track")
     }
 
+    func testDecodePrivatePlaylistCarriesSecretToken() throws {
+        let privateMix = try decode(
+            SCPlaylist.self,
+            #"{"id": 55, "kind": "playlist", "title": "Secret Mix", "user": {"id": 7, "username": "Neon Artist"}, "secret_token": "s-abc", "track_count": 1, "tracks": []}"#
+        )
+        XCTAssertEqual(privateMix.secretToken, "s-abc")
+        XCTAssertEqual(privateMix.toBrowseItem().id, "sc:playlist:55~s-abc")
+        XCTAssertEqual(privateMix.toPlaylistPage(tracks: []).id, "sc:playlist:55~s-abc")
+
+        let publicMix = try decode(
+            SCPlaylist.self,
+            #"{"id": 55, "kind": "playlist", "title": "Public", "secret_token": "", "track_count": 1, "tracks": []}"#
+        )
+        XCTAssertNil(publicMix.secretToken)
+        XCTAssertEqual(publicMix.toBrowseItem().id, "sc:playlist:55")
+
+        let absent = try decode(
+            SCPlaylist.self,
+            #"{"id": 55, "kind": "playlist", "title": "Absent", "tracks": []}"#
+        )
+        XCTAssertNil(absent.secretToken)
+        XCTAssertEqual(absent.toBrowseItem().id, "sc:playlist:55")
+    }
+
     func testDecodeSystemPlaylistMapping() throws {
         let system = try decode(SCSystemPlaylist.self, Fixture.systemPlaylist)
         XCTAssertEqual(system.tracks.count, 1)
@@ -591,6 +639,42 @@ final class SoundCloudTests: XCTestCase {
         }
         XCTAssertThrowsError(try SoundCloudID.parseNumeric("sc:user:7", prefix: SoundCloudID.trackPrefix)) { error in
             XCTAssertEqual(error as? ProviderError, .notFound)
+        }
+    }
+
+    func testPlaylistIDsCarrySecretToken() throws {
+        XCTAssertEqual(SoundCloudID.playlist(55), "sc:playlist:55")
+        XCTAssertEqual(SoundCloudID.playlist(55, secret: nil), "sc:playlist:55")
+        XCTAssertEqual(SoundCloudID.playlist(55, secret: ""), "sc:playlist:55")
+        XCTAssertEqual(SoundCloudID.playlist(55, secret: "s-abc"), "sc:playlist:55~s-abc")
+
+        let plain = try SoundCloudID.parsePlaylistID("sc:playlist:55")
+        XCTAssertEqual(plain.number, 55)
+        XCTAssertNil(plain.secret)
+        let privateMix = try SoundCloudID.parsePlaylistID("sc:playlist:55~s-abc")
+        XCTAssertEqual(privateMix.number, 55)
+        XCTAssertEqual(privateMix.secret, "s-abc")
+        XCTAssertEqual(SoundCloudID.playlist(privateMix.number, secret: privateMix.secret), "sc:playlist:55~s-abc")
+
+        let badIDs = [
+            "55",
+            "sc:track:55",
+            "sc:user:55",
+            "sc:playlist:",
+            "sc:playlist:abc",
+            "sc:playlist:0",
+            "sc:playlist:-5",
+            "sc:playlist:55~",
+            "sc:playlist:55~s abc",
+            "sc:playlist:55~s\nabc",
+            "sc:playlist:55~s\tabc",
+            "sc:playlist:~s-abc",
+            "sc:playlist:abc~s-abc"
+        ]
+        for bad in badIDs {
+            XCTAssertThrowsError(try SoundCloudID.parsePlaylistID(bad), "id \(bad)") { error in
+                XCTAssertEqual(error as? ProviderError, .notFound, "id \(bad)")
+            }
         }
     }
 
@@ -1287,6 +1371,51 @@ final class SoundCloudTests: XCTestCase {
         XCTAssertEqual(secondIDs.map { String($0) }, ["51", "52"])
     }
 
+    func testProviderPlaylistSendsSecretTokenAndKeepsID() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let call = Counter()
+        let playlistBody = """
+        {"id": 77, "kind": "playlist", "title": "Private Mix", "secret_token": "s-secret", "user": {"id": 7, "username": "Neon Artist"}, "track_count": 1, "tracks": [{"id": 10, "kind": "track", "title": "Embedded", "user": {"id": 7, "username": "Neon Artist"}}]}
+        """
+        let bodyWithoutSecret = """
+        {"id": 77, "kind": "playlist", "title": "Private Mix", "user": {"id": 7, "username": "Neon Artist"}, "track_count": 1, "tracks": [{"id": 10, "kind": "track", "title": "Embedded", "user": {"id": 7, "username": "Neon Artist"}}]}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.path == "/playlists/77" {
+                // A private playlist answers 404 unless secret_token matches.
+                guard self.queryItems(of: url)["secret_token"] == "s-secret" else {
+                    return self.stub(status: 404, body: "{}")
+                }
+                // The first response carries secret_token; the second omits it
+                // to prove the requested secret is preserved on the page id.
+                if call.next() == 1 {
+                    return self.stub(body: playlistBody)
+                }
+                return self.stub(body: bodyWithoutSecret)
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+        let page = try await provider.playlist(id: "sc:playlist:77~s-secret")
+
+        XCTAssertEqual(page.id, "sc:playlist:77~s-secret")
+        XCTAssertEqual(page.title, "Private Mix")
+        XCTAssertEqual(page.tracks.map(\.title), ["Embedded"])
+        let request = try XCTUnwrap(log.snapshot().first)
+        XCTAssertEqual(request.path, "/playlists/77")
+        XCTAssertEqual(queryItems(of: request)["secret_token"], "s-secret")
+        XCTAssertEqual(queryItems(of: request)["client_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+        let fallback = try await provider.playlist(id: "sc:playlist:77~s-secret")
+        XCTAssertEqual(fallback.id, "sc:playlist:77~s-secret")
+        XCTAssertEqual(fallback.title, "Private Mix")
+        XCTAssertEqual(fallback.tracks.map(\.title), ["Embedded"])
+    }
+
     func testProviderSystemPlaylistUsesEncodedPathAndHydrates() async throws {
         let settings = try makeSettings()
         try seedClientID(settings)
@@ -1797,6 +1926,176 @@ final class SoundCloudTests: XCTestCase {
         XCTAssertTrue(log.requestSnapshot().contains { $0.url?.path.hasSuffix("/me") == true })
     }
 
+    func testClientRateWebActionSuccessSkipsURLSession() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 500, body: "should not be called")
+        }
+        let session = makeStubbedSession()
+        let recorder = WebActionRecorder()
+        let auth = makeAuth(token: "web-token", userID: "7")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { auth },
+            webAction: { method, url, token in
+                recorder.record(method: method, url: url, token: token)
+                return 204
+            }
+        )
+
+        try await client.rate(trackID: "123", rating: .liked)
+        try await client.rate(trackID: "123", rating: .none)
+
+        XCTAssertTrue(log.snapshot().isEmpty)
+        let calls = recorder.snapshot()
+        XCTAssertEqual(calls.map(\.method), ["PUT", "DELETE"])
+        XCTAssertEqual(calls.map(\.token), ["web-token", "web-token"])
+        for call in calls {
+            XCTAssertEqual(call.url.host, "api-v2.soundcloud.com")
+            XCTAssertEqual(call.url.path, "/users/7/track_likes/123")
+            XCTAssertEqual(queryItems(of: call.url)["client_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        }
+    }
+
+    func testClientRateWebAction403KeepsSessionWhenMeStillAcceptsToken() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            if request.url?.path.hasSuffix("/me") == true {
+                return self.stub(body: #"{"id": 7, "username": "Neon Artist"}"#)
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let session = makeStubbedSession()
+        let rejected = Counter()
+        let auth = makeAuth(token: "web-token", userID: "7")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { auth },
+            onAuthRejected: { _ = rejected.next() },
+            webAction: { _, _, _ in 403 }
+        )
+
+        // The web action's 403 is confirmed against /me (200): the session
+        // stays and the call fails with .http(403), never touching URLSession
+        // with a PUT.
+        await expectProviderError(.http(403)) {
+            try await client.rate(trackID: "123", rating: .liked)
+        }
+        XCTAssertEqual(rejected.count(), 0)
+        let requests = log.requestSnapshot()
+        XCTAssertTrue(requests.contains { $0.url?.path.hasSuffix("/me") == true })
+        XCTAssertFalse(requests.contains { $0.httpMethod == "PUT" })
+    }
+
+    func testClientRateWebAction403ClearsSessionWhenMeRefusesToken() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 401, body: #"{"error":"unauthorized"}"#)
+        }
+        let session = makeStubbedSession()
+        let rejected = Counter()
+        let auth = makeAuth(token: "dead-token", userID: "7")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { auth },
+            onAuthRejected: { _ = rejected.next() },
+            webAction: { _, _, _ in 403 }
+        )
+
+        // /me refuses the token too, so the session is cleared.
+        await expectProviderError(.signInRequired) {
+            try await client.rate(trackID: "123", rating: .liked)
+        }
+        XCTAssertEqual(rejected.count(), 1)
+        XCTAssertTrue(log.requestSnapshot().contains { $0.url?.path.hasSuffix("/me") == true })
+        XCTAssertFalse(log.requestSnapshot().contains { $0.httpMethod == "PUT" })
+    }
+
+    func testClientRateWebActionNilFallsBackToURLSessionWrite() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: "{}")
+        }
+        let session = makeStubbedSession()
+        let webCalls = Counter()
+        let auth = makeAuth(token: "web-token", userID: "7")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { auth },
+            webAction: { _, _, _ in
+                _ = webCalls.next()
+                return nil
+            }
+        )
+
+        try await client.rate(trackID: "123", rating: .liked)
+        try await client.rate(trackID: "123", rating: .none)
+
+        XCTAssertEqual(webCalls.count(), 2)
+        let requests = log.requestSnapshot()
+        XCTAssertEqual(requests.map { $0.httpMethod ?? "" }, ["PUT", "DELETE"])
+        for request in requests {
+            XCTAssertEqual(request.url?.path, "/users/7/track_likes/123")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "OAuth web-token")
+        }
+    }
+
+    func testClientRateWebActionMaps404AndOtherStatuses() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: "{}")
+        }
+        let session = makeStubbedSession()
+        let auth = makeAuth(token: "web-token", userID: "7")
+        let clientID = SoundCloudClientID(settings: settings, session: session)
+
+        let missing = SoundCloudClient(
+            clientID: clientID,
+            session: session,
+            retryDelays: [],
+            auth: { auth },
+            webAction: { _, _, _ in 404 }
+        )
+        await expectProviderError(.notFound) {
+            try await missing.rate(trackID: "123", rating: .liked)
+        }
+
+        let failing = SoundCloudClient(
+            clientID: clientID,
+            session: session,
+            retryDelays: [],
+            auth: { auth },
+            webAction: { _, _, _ in 503 }
+        )
+        await expectProviderError(.http(503)) {
+            try await failing.rate(trackID: "123", rating: .liked)
+        }
+        XCTAssertTrue(log.snapshot().isEmpty)
+    }
+
     func testClientPublic401WithExpiredAuthStillRediscoversClientID() async throws {
         let settings = try makeSettings()
         try seedClientID(settings)
@@ -1996,6 +2295,41 @@ final class SoundCloudTests: XCTestCase {
         XCTAssertEqual(queryItems(of: likesRequests[1].url)["client_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         let playlistsRequest = try XCTUnwrap(requests.first { $0.url?.path == "/users/7/playlists" })
         XCTAssertEqual(queryItems(of: playlistsRequest.url)["limit"], "50")
+    }
+
+    func testClientLibraryPrivatePlaylistCarriesSecretInBrowseID() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let playlistsBody = """
+        {"collection":[
+          {"id": 55, "kind": "playlist", "title": "Secret Mix", "user": {"id": 7, "username": "Neon Artist"}, "is_album": false, "secret_token": "s-abc", "track_count": 2},
+          {"id": 56, "kind": "playlist", "title": "Public Mix", "user": {"id": 7, "username": "Neon Artist"}, "is_album": false, "track_count": 1}
+        ],"next_href":null}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            switch url.path {
+            case "/users/7/likes":
+                return self.stub(body: #"{"collection":[],"next_href":null}"#)
+            case "/users/7/playlists":
+                return self.stub(body: playlistsBody)
+            default:
+                return self.stub(status: 404, body: "{}")
+            }
+        }
+        let session = makeStubbedSession()
+        let auth = makeAuth(token: "lib-token", userID: "7")
+        let client = SoundCloudClient(
+            clientID: SoundCloudClientID(settings: settings, session: session),
+            session: session,
+            retryDelays: [],
+            auth: { auth }
+        )
+
+        let snapshot = try await client.library()
+        XCTAssertEqual(snapshot.playlists.map(\.id), ["sc:playlist:55~s-abc", "sc:playlist:56"])
     }
 
     func testClientLikesPaginationStopsAtCap() async throws {
