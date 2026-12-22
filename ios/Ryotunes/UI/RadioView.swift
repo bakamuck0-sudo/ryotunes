@@ -140,9 +140,17 @@ struct RadioView: View {
             beginSearch(trimmed, debounce: true)
         }
         .onDisappear {
+            let wasSearching = isSearching
             searchTask?.cancel()
             searchTask = nil
             generation &+= 1
+            isSearching = false
+            // A search that was still debouncing or in flight was cancelled:
+            // clear the searching state so returning to the tab can start it
+            // again from `startLoadIfNeeded` instead of staying stuck.
+            if searchPhase == .searching || wasSearching {
+                searchPhase = .idle
+            }
         }
         .animation(reduceMotion ? nil : LithicMotion.quickAnimation, value: homeState)
         .animation(reduceMotion ? nil : LithicMotion.quickAnimation, value: searchPhase)
@@ -323,7 +331,7 @@ struct RadioView: View {
             )
             LithicSlab(inset: 0) {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { pair in
+                    ForEach(Array(items.enumerated()), id: \.offset) { pair in
                         topStationRow(pair.element, index: pair.offset, isLast: pair.offset == items.count - 1)
                     }
                 }
@@ -360,7 +368,7 @@ struct RadioView: View {
             LithicSectionHead(title: "Stations", mark: LithicOrdinal.mark(1, of: 1))
             LithicSlab(inset: 0) {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(results.enumerated()), id: \.element.id) { pair in
+                    ForEach(Array(results.enumerated()), id: \.offset) { pair in
                         searchStationRow(pair.element, index: pair.offset, isLast: pair.offset == results.count - 1)
                     }
                 }
@@ -555,15 +563,35 @@ struct RadioView: View {
 
     @MainActor
     private func startLoadIfNeeded() async {
-        guard !hasStartedLoad else { return }
-        hasStartedLoad = true
-        loadGeneration &+= 1
-        let gen = loadGeneration
-        let provider = env.providers.provider(for: .radio)
-        homeState = .loading
-        let outcome = await RadioView.fetchHome(provider: provider)
-        guard gen == loadGeneration else { return }
-        applyHome(outcome)
+        if !hasStartedLoad {
+            hasStartedLoad = true
+            loadGeneration &+= 1
+            let gen = loadGeneration
+            let provider = env.providers.provider(for: .radio)
+            homeState = .loading
+            let outcome = await RadioView.fetchHome(provider: provider)
+            guard gen == loadGeneration else { return }
+            if case .cancelled = outcome {
+                // The view disappeared mid-load: let the next appearance try
+                // again instead of leaving the loading slab up forever.
+                hasStartedLoad = false
+                return
+            }
+            applyHome(outcome)
+        }
+        resumeSearchIfNeeded()
+    }
+
+    /// Re-runs an active query whose search was cancelled when the view
+    /// disappeared (its phase was reset to `.idle`). A search showing results
+    /// or a failure is left alone so returning to the tab keeps what was on
+    /// screen.
+    @MainActor
+    private func resumeSearchIfNeeded() {
+        let trimmed = trimmedQuery
+        guard trimmed.count >= Self.minimumQueryLength else { return }
+        guard searchPhase == .idle else { return }
+        beginSearch(trimmed, debounce: false)
     }
 
     @MainActor

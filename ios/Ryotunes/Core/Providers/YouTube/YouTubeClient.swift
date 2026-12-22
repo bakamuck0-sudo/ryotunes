@@ -22,6 +22,10 @@ struct YTClientConfig: Sendable, Equatable {
     let packageName: String?
     let friendlyName: String?
     let loginRequired: Bool
+    /// Whether InnerTube accepts a browser session for this client (Go
+    /// `clientConfig.loginSupported`): only WEB_REMIX here. Player clients
+    /// (VISIONOS / ANDROID_VR_*) never carry session headers.
+    let loginSupported: Bool
     let signature: Bool
 
     init(
@@ -40,6 +44,7 @@ struct YTClientConfig: Sendable, Equatable {
         packageName: String? = nil,
         friendlyName: String? = nil,
         loginRequired: Bool = false,
+        loginSupported: Bool = false,
         signature: Bool = false
     ) {
         self.key = key
@@ -57,6 +62,7 @@ struct YTClientConfig: Sendable, Equatable {
         self.packageName = packageName
         self.friendlyName = friendlyName
         self.loginRequired = loginRequired
+        self.loginSupported = loginSupported
         self.signature = signature
     }
 
@@ -100,6 +106,7 @@ extension YTClientConfig {
         version: "1.20260213.01.00",
         id: "67",
         userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        loginSupported: true,
         signature: true
     )
 
@@ -165,13 +172,16 @@ extension YTClientConfig {
 /// (404 → `.notFound`, 429 after retries → `.http(429)`, 5xx/transport →
 /// `.offline`).
 ///
-/// When an auth provider returns a session with a `SAPISID` cookie, every
-/// request carries `Cookie: <cookieHeader>` and `Authorization: SAPISIDHASH
-/// <epoch>_<sha1>` (personalized home, personal writes). `authenticated: true`
+/// When an auth provider returns a session with a `SAPISID` cookie, requests
+/// from a `loginSupported` client (WEB_REMIX) carry `Cookie: <cookieHeader>`
+/// and `Authorization: SAPISIDHASH <epoch>_<sha1>` (personalized home,
+/// personal writes). Player clients (VISIONOS / ANDROID_VR_*) are not
+/// `loginSupported` and never carry session headers. `authenticated: true`
 /// calls throw `.signInRequired` without hitting the network when signed out;
 /// a 401 on a request that carried a session reports the rejection through
-/// `onAuthRejected` and throws `.signInRequired` (403 stays `.http(403)`:
-/// YouTube also answers 403 for its bot gate).
+/// `onAuthRejected` and throws `.signInRequired` (a 401 on a non-loginSupported
+/// player request stays `.http(401)` and never signs the user out; 403 stays
+/// `.http(403)`: YouTube also answers 403 for its bot gate).
 actor YouTubeClient {
 
     /// Settings key holding the cached visitorData string (documented in
@@ -337,9 +347,12 @@ actor YouTubeClient {
     /// JSON object. Adds `context` (client identity, visitorData, request,
     /// user.lockedSafetyMode=false) and the browser/InnerTube headers.
     ///
-    /// When a signed-in session with a `SAPISID` cookie exists, the request
-    /// carries `Cookie` + `Authorization: SAPISIDHASH …` (even when
-    /// `authenticated` is false, so home/search personalize like Go). With
+    /// When a signed-in session with a `SAPISID` cookie exists and the client
+    /// is `loginSupported` (WEB_REMIX), the request carries `Cookie` +
+    /// `Authorization: SAPISIDHASH …` (even when `authenticated` is false, so
+    /// home/search personalize like Go). Player clients are not
+    /// `loginSupported`: their requests never carry session headers, and a 401
+    /// on them throws `.http(401)` without calling `onAuthRejected`. With
     /// `authenticated: true` a missing session throws `.signInRequired`
     /// without touching the network. A 401 on a request that carried a
     /// session calls `onAuthRejected` and throws `.signInRequired`; 403 keeps
@@ -364,6 +377,11 @@ actor YouTubeClient {
         if authenticated && usableAuth == nil {
             throw ProviderError.signInRequired
         }
+        // Session headers are only attached for loginSupported clients; a 401
+        // on an authenticated call or one that carried the session reports
+        // the rejection. Player requests are neither, so their 401 stays
+        // `.http(401)` and must not sign the user out.
+        let sessionAttached = client.loginSupported && usableAuth != nil
         let visitorData = await currentVisitorData()
         var payload = body
         payload["context"] = client.context(visitorData: visitorData)
@@ -432,7 +450,9 @@ actor YouTubeClient {
                 }
                 return dictionary
             case 401, 403:
-                if http.statusCode == 401, usableAuth != nil {
+                if http.statusCode == 401,
+                   usableAuth != nil,
+                   authenticated || sessionAttached {
                     await onAuthRejected?()
                     throw ProviderError.signInRequired
                 }
@@ -483,9 +503,10 @@ actor YouTubeClient {
         return URL(string: base + endpoint + separator + "prettyPrint=false")
     }
 
-    /// Applies the InnerTube headers for `client` (Go `setHeaders`) and, when
-    /// `auth` carries a `SAPISID` cookie, the `Cookie` and
-    /// `Authorization: SAPISIDHASH …` headers.
+    /// Applies the InnerTube headers for `client` (Go `setHeaders`) and, only
+    /// when `client.loginSupported` and `auth` carries a `SAPISID` cookie, the
+    /// `Cookie` and `Authorization: SAPISIDHASH …` headers. Non-loginSupported
+    /// player clients never send session headers.
     static func applyHeaders(
         to request: inout URLRequest,
         client: YTClientConfig,
@@ -506,7 +527,7 @@ actor YouTubeClient {
         if let visitorData, !visitorData.isEmpty {
             request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
-        if let auth {
+        if client.loginSupported, let auth {
             let cookieHeader = auth.cookieHeader(now: now)
             if !cookieHeader.isEmpty {
                 request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")

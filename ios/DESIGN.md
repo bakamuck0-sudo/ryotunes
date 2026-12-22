@@ -30,12 +30,19 @@ role (`Design/LithicTypography.swift`), `BrowseCopy.libraryProviders`
 
 Pass 5 replaces the Radio placeholder with the real directory page over the
 Radio Browser provider and adds a like toggle beside the Now Playing title for
-signed-in SoundCloud, TIDAL and YouTube Music accounts. Nothing new was added
-to `Design/`: Radio reuses the page head, search field, slabs, section heads,
-empty states, browse copy and overlays, with a private `StationRow` in
-`RadioView.swift`; Now Playing's like plaque is a private `NowPlayingLikeButton`
-in `NowPlayingView.swift`. Sections 4 and 6 record the screens, their states
-and the risks.
+signed-in SoundCloud, TIDAL and YouTube Music accounts. The pass 5 follow-up
+closes the loop on YouTube Music: Settings gains a `SettingsYouTubeSection`
+(so `YouTubeAuthController.signIn()` / `signOut()` are reachable), and the
+Library place now shows YouTube Music's liked songs, playlists, albums and
+artists alongside SoundCloud's and TIDAL's (`BrowseCopy.libraryProviders`
+becomes `[.soundcloud, .tidal, .youtube]`, and `LibraryView` maps `.youtube`
+to `env.youtubeAuth.isSignedIn` and loads it with the others). No new shared
+component was added to `Design/`: Radio reuses the page head, search field,
+slabs, section heads, empty states, browse copy and overlays with a private
+`StationRow` in `RadioView.swift`; Now Playing's like plaque is a private
+`NowPlayingLikeButton` in `NowPlayingView.swift`; the YouTube Music account
+slab is a private `SettingsYouTubeSection` in `SettingsView.swift`. Sections 4
+and 6 record the screens, their states and the risks.
 
 ## 1. What was ported and from where
 
@@ -200,8 +207,9 @@ Library, Settings, Search and Radio.
     "YouTube Music", "TIDAL"), item kind titles ("Song", "Album", "Playlist",
     "Artist", "Station"), the Home/Search provider order
     (`catalogProviders = [.soundcloud, .youtube]`), the Library provider order
-    (`libraryProviders = [.soundcloud, .tidal]`, pass 4: the providers whose
-    accounts keep a library), the fallback error line
+    (`libraryProviders = [.soundcloud, .tidal, .youtube]`; pass 4 added
+    SoundCloud and TIDAL, the pass 5 follow-up adds YouTube Music), the
+    fallback error line
     ("Could not reach <provider>. Check your connection and try again.") and
     the Search invitation line. `LithicOrdinal.mark(_:of:)` formats section
     marks ("02 / 07").
@@ -399,12 +407,13 @@ Library, Settings, Search and Radio.
     load/error slabs and section heads carry the labels and hints described
     under "Browse parts" and "Detail parts".
 - **Library** (`LibraryView.swift`, provider sections and own stack in
-  pass 4): the page lives in its own `NavigationStack(path: $path)` like
+  pass 4, YouTube Music added in the pass 5 follow-up): the page lives in its
+  own `NavigationStack(path: $path)` like
   Home, with `.lithicPaperBackground()` on the scroll and
   `BrowseDestinationView` as the destination, so playlist, album and artist
   cards push `PlaylistDetailView` / `ArtistDetailView` inside the place. Page
-  head ("Library", "Your music on this iPhone, and your likes on SoundCloud
-  and TIDAL.", spec strip `Songs` / `Time` counting local songs) with an
+  head ("Library", "Your music on this iPhone, and your likes on SoundCloud,
+  TIDAL and YouTube Music.", spec strip `Songs` / `Time` counting local songs) with an
   Import plaque (quiet while the library is empty so the empty state's CTA is
   the one gold; gold once there are tracks). Import opens
   `.fileImporter(allowedContentTypes: LocalScanner.supportedContentTypes, allowsMultipleSelection: true)`
@@ -432,23 +441,29 @@ Library, Settings, Search and Radio.
     / "Files you import are copied into Ryotunes and stay on this iPhone,
     ready to play." with a line "Import music" plaque) so the provider's
     likes are not pushed below the fold.
-  - **Provider libraries (pass 4).** After local music come the providers in
-    `BrowseCopy.libraryProviders` order, SoundCloud then TIDAL. Each group
-    opens with a `LithicProviderMark` kicker and a `lineWash` hairline, like
-    Home's provider blocks, and is one of:
-    - Signed out (`env.soundCloudAuth.isSignedIn` / `env.tidalAuth.isSignedIn`
-      false): a compact slab with the quiet line "Sign in to SoundCloud in
-      Settings to see your likes." (or TIDAL). No fake data and no request is
-      made. TIDAL's likes line is the only TIDAL content until sign-in.
+  - **Provider libraries (pass 4; YouTube Music added in the pass 5
+    follow-up).** After local music come the providers in
+    `BrowseCopy.libraryProviders` order: SoundCloud, TIDAL then YouTube Music.
+    Each group opens with a `LithicProviderMark` kicker and a `lineWash`
+    hairline, like Home's provider blocks, and is one of:
+    - Signed out (`env.soundCloudAuth.isSignedIn`,
+      `env.tidalAuth.isSignedIn` or `env.youtubeAuth.isSignedIn` false): a
+      compact slab with the quiet line "Sign in to SoundCloud in Settings to
+      see your likes." (or TIDAL, or YouTube Music). No fake data and no
+      request is made. TIDAL's likes line is the only TIDAL content until
+      sign-in, and the YouTube Music line the only YouTube Music content.
     - Signed in and loading: `LithicLoadSlab` "Loading SoundCloud library" /
-      "Fetching your likes and playlists from SoundCloud." (or TIDAL).
+      "Fetching your likes and playlists from SoundCloud." (or TIDAL). YouTube
+      Music reads liked songs plus three collections, so its line is "Fetching
+      your liked songs, playlists and albums from YouTube Music."
     - Provider not registered: `LithicErrorSlab` "SoundCloud is not
       available" / "This iPhone has no SoundCloud source to ask. Your library
       still plays." (no retry).
     - Failed: `LithicErrorSlab` "Could not load your SoundCloud library" with
       `BrowseCopy.errorMessage(for:provider:)` and a "Try again" plaque that
       reloads only that provider (per-provider retry token, like Home).
-    - Loaded: a numbered section "Liked on SoundCloud" (or TIDAL) holding a
+    - Loaded: a numbered section "Liked on SoundCloud" (or TIDAL, or YouTube
+      Music) holding a
       `LithicSlab(inset: 0)` of `LithicTrackRow`s (tap plays the liked tracks
       from that row, context menu Play / Play next / Add to queue, current
       track highlighted) or, when nothing is liked, a compact slab note
@@ -456,19 +471,23 @@ Library, Settings, Search and Radio.
       albums and playlists you like on SoundCloud show up here." when no
       shelves follow). Then one `LithicBrowseShelf` per non-empty list:
       "Playlists", "Albums", and "Artists" (TIDAL favorites include artists;
-      SoundCloud's split playlists are albums). Cards push
+      SoundCloud's split playlists are albums; YouTube Music's library grids
+      fill all three, with its liked songs in VLLM). Cards push
       `PlaylistDetailView` (albums with `isAlbum: true`) or
       `ArtistDetailView` through `open(_:)`, which appends the `BrowseRoute`
-      to `path`.
+      to `path`; YouTube album ids (`MPRE…` / `OLAK…`) and `VL…` playlist ids
+      go to `YouTubeProvider.playlist(id:)` unchanged, and artist ids (`UC…`)
+      to `artist(id:)`.
     - Numbering runs over the whole page like Home: local music is 1, then
       each loaded provider's liked section and non-empty shelves
-      (`01 / 05` … `05 / 05`); signed-out, loading, failed and empty-provider
+      (`01 / NN` … `NN / NN`; with all three providers loaded a page can reach
+      `12 / 12`); signed-out, loading, failed and empty-provider
       groups add no numbered sections. Provider groups are not part of the
       page's Reveal (they arrive with the load), matching Home.
     - Loading: `.task` on the scroll calls `startLoadIfNeeded()`, which bumps
       `loadGeneration` and starts an unstructured `Task { @MainActor in ... }`
       (`loadTask`, owned by `@State`, so pushing a detail page does not
-      cancel a provider still in flight). `runLoad` asks both providers
+      cancel a provider still in flight). `runLoad` asks all three providers
       concurrently with `async let` on a `nonisolated static fetchLibrary`
       (`LibraryFetchOutcome`: loaded / failed / unavailable / signedOut /
       cancelled); outcomes apply only when the task was not cancelled and
@@ -478,9 +497,9 @@ Library, Settings, Search and Radio.
       the cached snapshots (`hasStartedLoad`).
     - Pull to refresh: `.refreshable` calls `reloadAll()`, which reloads the
       local library from disk (with the existing "Could not refresh the
-      library" dialog on failure) and then re-asks both signed-in providers
+      library" dialog on failure) and then re-asks every signed-in provider
       without flashing the loading slabs. A refresh never hides the local
-      section, and one provider failing never hides the other or the local
+      section, and one provider failing never hides the others or the local
       library.
     - Motion and accessibility: provider state changes animate on the quick
       curve unless `accessibilityReduceMotion` is on; loading and error slabs
@@ -555,21 +574,24 @@ Library, Settings, Search and Radio.
   - `.task(id: reloadToken)`, the same `Phase` pattern and quick-curve
     animation as `PlaylistDetailView`.
 - **Settings** (`SettingsView.swift`): page head ("Settings", "How Ryotunes
-  plays, your SoundCloud and TIDAL accounts, what it keeps on this iPhone,
-  and which Ryotunes this is.", `Version`, `Songs`). Playback 01 (Volume bound
+  plays, your SoundCloud, TIDAL and YouTube Music accounts, what it keeps on
+  this iPhone, and which Ryotunes this is.", `Version`, `Songs`). Six sections
+  marked `01 / 06` … `06 / 06`: Playback 01 (Volume bound
   to `playback.volume` with live percentage), SoundCloud 02 (the account slab
-  below), TIDAL 03 (the device-code account slab below), Library 04 (real
+  below), TIDAL 03 (the device-code account slab below), YouTube Music 04 (the
+  account slab below), Library 05 (real
   song count, total time, storage facts, note that imported files are copied
-  into Ryotunes' folder), About 05 (app, version from the bundle with 1.0.0
-  fallback, design, motto and gloss, colophon note). No non-functional
-  controls.
+  into Ryotunes' folder), About 06 (app, version from the bundle with 1.0.0
+  fallback, design, motto and gloss, colophon note). The Reveal order is head
+  0, Playback 1, SoundCloud 2, TIDAL 3, YouTube Music 4, then Library and About
+  at 4 (the helper caps at the fifth block). No non-functional controls.
   - **SoundCloud account (pass 3).** `SettingsSoundCloudSection` is a slab
     that reads `env.soundCloudAuth`. Signed out: a row "Not signed in" with
     "Sign in to reach your likes and private playlists, with high quality
     streams. Guest listening works without an account." and a gold
     "Sign in to SoundCloud" plaque (each account slab keeps one gold action:
-    Sign in to SoundCloud, Sign in to TIDAL, or Open TIDAL while a code is
-    waiting; the rest of Settings stays quiet). While
+    Sign in to SoundCloud, Sign in to TIDAL, Open TIDAL while a code is
+    waiting, or Sign in to YouTube Music; the rest of Settings stays quiet). While
     the sign-in sheet is up the plaque shows the working seal, is disabled
     and reads "Waiting for SoundCloud" (`@State isSigningIn`). The action is
     `Task { @MainActor in ... }`: `try await env.soundCloudAuth.signIn()`
@@ -637,6 +659,40 @@ Library, Settings, Search and Radio.
       `dangerLine` small "Sign out" plaque calling `env.tidalAuth.signOut()`
       with the placard "Signed out of TIDAL". No confirmation: signing back
       in is one tap.
+  - **YouTube Music account (pass 5 follow-up).** `SettingsYouTubeSection` is a
+    slab that reads `env.youtubeAuth` and opens YouTube Music's own page in a
+    sheet through `YouTubeAuthController.signIn()`.
+    - Signed out: a row "Not signed in" with "Sign in to reach your liked
+      music, playlists and albums on YouTube Music. Guest listening and search
+      work without an account." and a gold "Sign in to YouTube Music" plaque
+      (`person.crop.circle`). While the sheet is up the plaque shows the
+      working seal, is disabled and reads "Waiting for YouTube Music…"
+      (`@State isSigningIn`). The action is `Task { @MainActor in ... }`:
+      `try await env.youtubeAuth.signIn()`, then the placard "Signed in as
+      <displayName>" (or "Signed in to YouTube Music" when YouTube sent no
+      name) and a selection haptic. `CancellationError` is silent (the sheet
+      was closed or swiped away without finishing). Any other error raises a
+      Lithic dialog "Could not sign in to YouTube Music":
+      `ProviderError.http(403)` (YouTube's bot/network gate on the account
+      proof) reads "Google blocked sign-in from this network (403). Try again
+      later or on another network."; `ProviderError.offline` (the five-minute
+      timeout) reads "Sign-in did not finish in time. Check your connection
+      and try again. Google also blocks sign-in on some networks.";
+      `ProviderError.unavailable` (no sheet could be presented) reads
+      "Sign-in could not open its page. Close any open sheet and try again.";
+      anything else uses `ProviderError.userMessage`, falling back to "Sign-in
+      did not finish. Check your connection and try again.".
+    - Signed in: facts `Account` (`displayName`, or "Signed in"), `Email` when
+      `env.youtubeAuth.auth?.email` is non-empty and `Channel` when
+      `env.youtubeAuth.auth?.channelID` is non-empty (the `UC…` id from the
+      account menu; the stored session carries the id, not the handle), a
+      hairline, "Likes, playlists and albums are read from this account. Sign
+      out to browse YouTube Music as a guest." and a `dangerLine` small "Sign
+      out" plaque calling `env.youtubeAuth.signOut()` with the placard "Signed
+      out of YouTube Music". No confirmation: signing back in is one tap.
+      `signOut()` clears the stored session and the `youtube_auth` key at once
+      and deletes the YouTube/Google cookies in the background (the next
+      `signIn()` awaits that cleanup before presenting the sheet).
 - **Search** (`SearchView.swift`): the real search over the chosen source.
   Page head ("Search", "Find any song on <source> and play it here.", `Source
   <source>`), the source switch (below), the enabled `LithicSearchField`
@@ -862,7 +918,9 @@ absent the title block is unchanged.
   that account is signed in: `.soundcloud` with `env.soundCloudAuth.isSignedIn`,
   `.tidal` with `env.tidalAuth.isSignedIn`, `.youtube` with
   `env.youtubeAuth.isSignedIn`. Local files, radio, Spotify and signed-out
-  providers show no heart at all.
+  providers show no heart at all. The YouTube Music account is connected from
+  Settings ("Sign in to YouTube Music", pass 5 follow-up); that one sign-in
+  makes its likes, the Library sections and the heart reachable.
 - **Look.** `LithicIconButtonStyle` at 44 pt with a 19 pt glyph: unliked is
   the quiet outline `heart` in `fg2`; liked is the solid `sel` plaque with an
   `onSel` `heart.fill` (the same on-state shuffle and repeat wear). The
@@ -925,7 +983,7 @@ ios/Ryotunes/Design/
   SeekBar.swift             TimeFormat, Track helpers, SeekBar
   TransportControls.swift   play/pause, toggle transport, step buttons
   LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists
-  LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card + style, browse shelf (pass 3; libraryProviders, pass 4)
+  LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card + style, browse shelf (pass 3; libraryProviders pass 4, YouTube Music added in the pass 5 follow-up)
   LithicDetail.swift        detail bar, detail head, loading slab, error slab (pass 3)
   LithicPaper.swift         LithicPaperBackground + lithicPaperBackground() for pages inside a NavigationStack (pass 3)
 ios/Ryotunes/UI/
@@ -934,10 +992,10 @@ ios/Ryotunes/UI/
   BrowseRoute.swift         BrowseRoute (playlist/album, artist) + BrowseDestinationView shared by Home's and Library's stacks (pass 4)
   PlaylistDetailView.swift  PlaylistDetailView (playlist and album pages)
   ArtistDetailView.swift    ArtistDetailView (top songs, album and playlist shelves)
-  LibraryView.swift         LibraryView (local music, SoundCloud and TIDAL library sections, NavigationStack), import/delete flows
+  LibraryView.swift         LibraryView (local music, SoundCloud, TIDAL and YouTube Music library sections, NavigationStack), import/delete flows
   NowPlayingView.swift      NowPlayingView and its private sections (like plaque, pass 5)
   MiniPlayerBar.swift       MiniPlayerBar
-  SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsSoundCloudSection, SettingsTidalSection, TidalDeviceCodePanel
+  SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsSoundCloudSection, SettingsTidalSection, SettingsYouTubeSection, TidalDeviceCodePanel
   SearchView.swift          SearchView (source chips), SearchSpecStrip
   RadioView.swift           RadioView (top stations, station search, StationRow; pass 5)
 ios/DESIGN.md               this file
@@ -1164,9 +1222,11 @@ third-party packages. Points to watch on the first macOS build:
   `kind == .album` (so `BrowseRoute` sets `isAlbum: true`); if a provider
   returns an album in the playlists list, it opens as a playlist page. The
   section marks (`01 / NN` …) recount as each provider lands, like Home.
-- **Library page head copy.** The lead now names SoundCloud and TIDAL
-  ("Your music on this iPhone, and your likes on SoundCloud and TIDAL.")
-  while the `Songs` and `Time` facts still count local songs only; the local
+- **Library page head copy.** The lead named SoundCloud and TIDAL in pass 4
+  ("Your music on this iPhone, and your likes on SoundCloud and TIDAL.") and
+  now also names YouTube Music (pass 5 follow-up: "…on SoundCloud, TIDAL and
+  YouTube Music."), while the `Songs` and `Time` facts still count local songs
+  only; the local
   section is numbered first and titled "Local music" so the numbers stay
   honest. When local music is empty and a provider is signed in, the local
   section shrinks to a compact note with a line "Import music" plaque; the
@@ -1262,10 +1322,76 @@ third-party packages. Points to watch on the first macOS build:
 - **Radio placeholder copy is gone.** CI launches the app on Home and Search
   (`-uiPlace search`), not Radio; the old "No stations yet" strings no longer
   exist in `RadioView.swift`. Home's `.station` card dialog ("Stations are not
-  ready yet") was left untouched because Home only asks SoundCloud and YouTube
-  Music for shelves; no provider returns station items there.
+  ready yet") was left untouched because Home only asks SoundCloud, YouTube
+  Music and TIDAL for shelves; no provider returns station items there.
 - **SF Symbols added in pass 5.** `heart` and `heart.fill` (iOS 13+) are the
   only new names; `dot.radiowaves.left.and.right`, `magnifyingglass`,
   `music.note.list`, `exclamationmark.triangle` and the context-menu symbols
   are already used elsewhere. A missing name renders an empty glyph rather
   than failing the build.
+
+### Pass 5 follow-up risks (Settings YouTube Music + Library YouTube Music)
+
+- **`YouTubeAuthController` surface.** `SettingsYouTubeSection` reads
+  `env.youtubeAuth.isSignedIn`, `.displayName`, `.auth?.email`,
+  `.auth?.channelID` and calls `signIn()` / `signOut()` from
+  `Core/Providers/YouTube/YouTubeAuth.swift` (`auth` is `private(set) var
+  auth: YouTubeAuth?`, so the two optional facts read it the way
+  `SettingsTidalSection` reads `env.tidalAuth.auth?.countryCode`). `signIn()`
+  throws `CancellationError` (sheet cancelled or swiped away),
+  `ProviderError.offline` (five-minute timeout), `ProviderError.http(403)`
+  (the account-menu proof was blocked; the lane keeps the cookies and closes
+  the sheet) or `ProviderError.unavailable` (no presenter); `signOut()` is
+  synchronous and clears the cookies in the background. Any rename there must
+  be mirrored in `SettingsYouTubeSection`.
+- **Sign-in error copy.** The failure dialog deliberately does not use the
+  provider's generic `userMessage` for the two YouTube-specific failures: a
+  403 names Google's block ("Google blocked sign-in from this network (403).
+  Try again later or on another network."), the timeout names the wait and
+  mentions that Google also blocks some networks, and
+  `ProviderError.unavailable` from `signIn()` (no sheet could be presented,
+  not an unplayable track) gets its own line. Other provider errors keep
+  `userMessage` and the generic fallback. The `.http(403)` case is harmless if
+  the auth lane keeps the older behaviour (403 → adopt without details or a
+  timeout). Check on device that the sheet opens over Settings, that
+  Cancel/swipe ends with no dialog, and that a blocked or timed-out sign-in
+  lands back on the signed-out slab with the dialog.
+- **Account facts.** `Account` is `displayName` (`accountName ?? email`),
+  `Email` and `Channel` appear only when the stored session carries them
+  (YouTube's account menu may be unreachable during sign-in, in which case
+  the session is adopted with no details and the slab shows just "Signed in").
+  `Channel` shows the `UC…` browse id, which wraps in `LithicFacts`' value
+  column; check it at accessibility sizes. `signOut()` flips the slab and the
+  Library's YouTube Music group back to their signed-out lines on the next
+  render; the background cookie clear does not block the placard.
+- **Settings numbering.** Six sections now carry `01 / 06` … `06 / 06`
+  (Playback, SoundCloud, TIDAL, YouTube Music, Library, About), and the page
+  lead names all three accounts. The Reveal helper caps at index 4, so YouTube
+  Music, Library and About share the last reveal step. The page got one slab
+  taller; check the colophon still sits below the About slab and that the
+  three signed-out account slabs each keep exactly one gold plaque.
+- **Library's third provider.** `BrowseCopy.libraryProviders` is now
+  `[.soundcloud, .tidal, .youtube]`; `LibraryView.isSignedIn(.youtube)` reads
+  `env.youtubeAuth.isSignedIn`; `runLoad` has a third `async let` and applies
+  all three outcomes behind the same generation guard. Signed-out YouTube
+  Music shows the quiet "Sign in to YouTube Music in Settings to see your
+  likes." line and makes no request; signed in, it loads VLLM liked songs and
+  the playlists/albums/artists grids, and `.signInRequired` mid-call lands as
+  `.signedOut` (quiet line) like the other providers. Section numbering counts
+  only loaded providers, so a full page (local + three loaded providers, with
+  TIDAL's and YouTube's artists shelves) can reach `12 / 12`; check the marks
+  recount as each provider lands and that a failing YouTube grid shows its own
+  error slab with "Try again" without hiding SoundCloud, TIDAL or local music.
+- **YouTube library cards.** Playlist cards (`VL…`), album cards (`MPRE…` /
+  `OLAK…`) and artist cards (`UC…`) push `PlaylistDetailView` /
+  `ArtistDetailView` inside Library's stack through the same `BrowseRoute`;
+  `YouTubeProvider.playlist(id:)` browses the id unchanged and `artist(id:)`
+  browses the channel id. Verify in the simulator that YouTube liked rows play
+  as a queue from the tapped row (the liked tracks come from VLLM and carry
+  raw video ids as `Track.id`) and that the liked section's context menu
+  (Play / Play next / Add to queue) works with the YouTube provider.
+- **Pull to refresh and retry with three providers.** `reloadAll()` awaits
+  all three `fetchLibrary` calls; `retry(provider)` still reloads only the
+  failing provider. Confirm a pull while one provider is slow does not flash
+  the loading slabs and that the third outcome is applied in the same
+  generation as the other two (a stale generation drops all three).

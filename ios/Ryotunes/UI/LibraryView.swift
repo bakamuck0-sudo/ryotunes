@@ -34,7 +34,8 @@ private struct ProviderLibraryShelf: Identifiable {
 
 /// The Library place: every imported local track as a Lithic slab of ruled
 /// rows, then what the signed-in providers keep for the reader (SoundCloud
-/// likes and playlists, TIDAL favorites and playlists). The page lives in its
+/// likes and playlists, TIDAL favorites and playlists, YouTube Music liked
+/// songs with playlists, albums and artists). The page lives in its
 /// own NavigationStack so playlist, album and artist cards push their pages
 /// inside the place; import, delete, pull to refresh and the local empty state
 /// keep working as before, and each provider keeps its own loading, error and
@@ -119,7 +120,7 @@ struct LibraryView: View {
     private func pageHead(tracks: [Track], importing: Bool) -> some View {
         LithicPageHead(
             title: "Library",
-            lead: "Your music on this iPhone, and your likes on SoundCloud and TIDAL.",
+            lead: "Your music on this iPhone, and your likes on SoundCloud, TIDAL and YouTube Music.",
             facts: [
                 SpecFact(label: "Songs", value: TimeFormat.count(tracks.count)),
                 SpecFact(label: "Time", value: TimeFormat.clock(tracks.reduce(0) { $0 + $1.duration }))
@@ -246,7 +247,7 @@ struct LibraryView: View {
             case .idle, .loading:
                 LithicLoadSlab(
                     title: "Loading \(name) library",
-                    detail: "Fetching your likes and playlists from \(name)."
+                    detail: loadingDetail(for: provider, name: name)
                 )
             case .unavailable:
                 LithicErrorSlab(
@@ -264,6 +265,16 @@ struct LibraryView: View {
             case .signedOut:
                 signedOutLine(name)
             }
+        }
+    }
+
+    /// What the loading slab says the provider is fetching. YouTube Music's
+    /// library call reads liked songs plus three collections, so its line
+    /// names them; SoundCloud and TIDAL keep the shorter line.
+    private func loadingDetail(for provider: ProviderID, name: String) -> String {
+        switch provider {
+        case .youtube: return "Fetching your liked songs, playlists and albums from \(name)."
+        default: return "Fetching your likes and playlists from \(name)."
         }
     }
 
@@ -355,6 +366,7 @@ struct LibraryView: View {
         switch provider {
         case .soundcloud: return env.soundCloudAuth.isSignedIn
         case .tidal: return env.tidalAuth.isSignedIn
+        case .youtube: return env.youtubeAuth.isSignedIn
         default: return false
         }
     }
@@ -429,8 +441,8 @@ struct LibraryView: View {
         }
     }
 
-    /// Pull to refresh: reloads the local library from disk, then both
-    /// providers' libraries without flashing the loading slabs.
+    /// Pull to refresh: reloads the local library from disk, then every
+    /// signed-in provider's library without flashing the loading slabs.
     @MainActor
     private func reloadAll() async {
         reloadLocal()
@@ -462,10 +474,16 @@ struct LibraryView: View {
             registry: registry,
             isSignedIn: signedIn.contains(.tidal)
         )
-        let (soundCloudOutcome, tidalOutcome) = await (soundCloud, tidal)
+        async let youtube = LibraryView.fetchLibrary(
+            providerID: .youtube,
+            registry: registry,
+            isSignedIn: signedIn.contains(.youtube)
+        )
+        let (soundCloudOutcome, tidalOutcome, youtubeOutcome) = await (soundCloud, tidal, youtube)
         guard !Task.isCancelled, gen == loadGeneration else { return }
         apply(soundCloudOutcome, to: .soundcloud)
         apply(tidalOutcome, to: .tidal)
+        apply(youtubeOutcome, to: .youtube)
     }
 
     @MainActor

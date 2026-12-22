@@ -2037,6 +2037,30 @@ final class YouTubeTests: XCTestCase {
         XCTAssertEqual(contentPlayback["signatureTimestamp"] as? Int, 20402)
     }
 
+    func testResolveStreamOmitsSessionHeadersEvenWhenSignedIn() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: self.playerResponse(formats: """
+            {"itag": 141, "url": "https://rr1.googlevideo.com/videoplayback?itag=141&expire=1766400000", "mimeType": "audio/mp4; codecs=\\"mp4a.40.2\\"", "bitrate": 256000, "audioQuality": "AUDIO_QUALITY_HIGH", "audioChannels": 2}
+            """))
+        }
+        let auth = makeTestAuth()
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+        let stream = try await provider.resolveStream(Track(id: "vid123", title: "X", source: .youtube))
+        XCTAssertEqual(queryItems(of: stream.url)["itag"], "141")
+        XCTAssertEqual(stream.headers["User-Agent"], YTClientConfig.visionOS.userAgent)
+
+        // The signed-in session is not attached to the VISIONOS player request.
+        let request = try XCTUnwrap(log.snapshot().first)
+        XCTAssertEqual(request.url?.path, "/youtubei/v1/player")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-YouTube-Client-Name"), "101")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+    }
+
     func testResolveStreamFallsBackAcrossClientsAndToHLS() async throws {
         let settings = try makeSettings()
         try seedVisitor(settings)
@@ -2290,6 +2314,32 @@ final class YouTubeTests: XCTestCase {
         XCTAssertEqual(auth.cookieHeader(), "PREF=f6=400; SAPISID=live-sapisid")
     }
 
+    func testCookieHeaderIgnoresNonMusicYouTubeHostsForPrecedence() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let future = now.addingTimeInterval(3600)
+        let cookies: [YouTubeAuth.Cookie] = [
+            YouTubeAuth.Cookie(name: "SAPISID", value: "www-sapisid", domain: "www.youtube.com", path: "/", expiresAt: future, secure: true),
+            YouTubeAuth.Cookie(name: "SAPISID", value: "m-sapisid", domain: "m.youtube.com", path: "/", expiresAt: future, secure: true),
+            YouTubeAuth.Cookie(name: "SAPISID", value: "root-sapisid", domain: ".youtube.com", path: "/", expiresAt: future, secure: true)
+        ]
+
+        // A www/m.youtube.com cookie is never sent to music.youtube.com and
+        // cannot shadow the .youtube.com cookie even though its host is longer.
+        XCTAssertEqual(YouTubeAuth.sapisidValue(from: cookies, now: now), "root-sapisid")
+        XCTAssertEqual(YouTubeAuth.cookieHeader(from: cookies, now: now), "SAPISID=root-sapisid")
+
+        // Cookies scoped only to www/m.youtube.com are ignored entirely.
+        XCTAssertNil(YouTubeAuth.sapisidValue(from: [cookies[0], cookies[1]], now: now))
+        XCTAssertEqual(YouTubeAuth.cookieHeader(from: [cookies[0], cookies[1]], now: now), "")
+
+        // music.youtube.com still wins over .youtube.com.
+        let withMusic = cookies + [
+            YouTubeAuth.Cookie(name: "SAPISID", value: "music-sapisid", domain: "music.youtube.com", path: "/", expiresAt: future, secure: true)
+        ]
+        XCTAssertEqual(YouTubeAuth.sapisidValue(from: withMusic, now: now), "music-sapisid")
+        XCTAssertEqual(YouTubeAuth.cookieHeader(from: withMusic, now: now), "SAPISID=music-sapisid")
+    }
+
     func testAuthJSONRoundTripAndHTTPCookieSnapshot() throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let expiry = Date(timeIntervalSince1970: 4_000_000_000)
@@ -2376,6 +2426,59 @@ final class YouTubeTests: XCTestCase {
         // A blank name is treated as missing.
         let blank = try parseJSON(#"{"activeAccountHeaderRenderer": {"accountName": {"simpleText": "   "}}}"#)
         XCTAssertNil(YouTubeParser.accountMenu(from: blank).accountName)
+    }
+
+    func testAccountMenuStatusClassificationAndBlockedOutcome() async throws {
+        // 401 is a rejected cookie; 403 is a blocked request (bot/network
+        // gate) and must never clear cookies; 2xx is ok; anything else is
+        // adopted without account details.
+        XCTAssertEqual(YouTubeAuthController.classifyAccountMenuStatus(200), .ok)
+        XCTAssertEqual(YouTubeAuthController.classifyAccountMenuStatus(204), .ok)
+        XCTAssertEqual(YouTubeAuthController.classifyAccountMenuStatus(401), .rejected)
+        XCTAssertEqual(YouTubeAuthController.classifyAccountMenuStatus(403), .blocked)
+        XCTAssertEqual(YouTubeAuthController.classifyAccountMenuStatus(404), .unavailable)
+        XCTAssertEqual(YouTubeAuthController.classifyAccountMenuStatus(500), .unavailable)
+
+        let settings = try makeSettings()
+        let session = makeStubbedSession()
+        let controller = await MainActor.run {
+            YouTubeAuthController(settings: settings, session: session)
+        }
+        let auth = makeTestAuth()
+        let log = YTRequestLog()
+
+        // 403 account_menu with cookies set: the proof outcome is `.blocked`,
+        // not `.rejected`, so sign-in keeps the cookies and throws .http(403).
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 403, body: "{}")
+        }
+        let blocked = try await controller.fetchAccountMenu(auth: auth)
+        XCTAssertEqual(blocked, .blocked)
+        XCTAssertNotEqual(blocked, .rejected)
+        let blockedRequest = try XCTUnwrap(log.snapshot().first)
+        XCTAssertEqual(blockedRequest.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+        XCTAssertTrue((blockedRequest.value(forHTTPHeaderField: "Authorization") ?? "").hasPrefix("SAPISIDHASH "))
+
+        // 401 account_menu stays `.rejected` (clear cookies + reload).
+        YTStubURLProtocol.handler = { _ in self.stub(status: 401, body: "{}") }
+        let rejected = try await controller.fetchAccountMenu(auth: auth)
+        XCTAssertEqual(rejected, .rejected)
+
+        // A readable 2xx answer yields the parsed account menu.
+        YTStubURLProtocol.handler = { _ in self.stub(body: YTFIxture.accountMenuResponse) }
+        let success = try await controller.fetchAccountMenu(auth: auth)
+        XCTAssertEqual(success, .success(YouTubeAccountMenu(
+            accountName: "Neon Listener",
+            email: "neon@example.com",
+            channelHandle: "@neon",
+            channelID: "UCchannel1"
+        )))
+
+        // Any other status is `.unavailable` so sign-in adopts the cookies.
+        YTStubURLProtocol.handler = { _ in self.stub(status: 500, body: "{}") }
+        let unavailable = try await controller.fetchAccountMenu(auth: auth)
+        XCTAssertEqual(unavailable, .unavailable)
     }
 
     // MARK: - Auth: client headers and rejection
@@ -2529,6 +2632,83 @@ final class YouTubeTests: XCTestCase {
         XCTAssertEqual(counter.current(), 1)
     }
 
+    func testLoginSupportedGatingOnSessionHeaders() {
+        XCTAssertTrue(YTClientConfig.webRemix.loginSupported)
+        for config in YTClientConfig.streamClients {
+            XCTAssertFalse(config.loginSupported, config.key)
+        }
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let auth = YouTubeAuth(
+            cookies: [
+                YouTubeAuth.Cookie(name: "SAPISID", value: "TEST_SAPISID", domain: ".youtube.com", path: "/", expiresAt: now.addingTimeInterval(86_400), secure: true),
+                YouTubeAuth.Cookie(name: "PREF", value: "f1=1", domain: ".youtube.com", path: "/", expiresAt: nil, secure: false)
+            ],
+            updatedAt: now
+        )
+        let url = URL(string: "https://music.youtube.com/youtubei/v1/player?prettyPrint=false")!
+
+        // Player clients never carry Cookie or Authorization, even signed in.
+        for config in YTClientConfig.streamClients {
+            var request = URLRequest(url: url)
+            YouTubeClient.applyHeaders(to: &request, client: config, visitorData: "CgtSeededVisitor", auth: auth, now: now)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"), config.key)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"), config.key)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-YouTube-Client-Name"), config.id)
+        }
+
+        // WEB_REMIX still sends both headers.
+        var web = URLRequest(url: url)
+        YouTubeClient.applyHeaders(to: &web, client: .webRemix, visitorData: "CgtSeededVisitor", auth: auth, now: now)
+        XCTAssertEqual(web.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+        XCTAssertEqual(
+            web.value(forHTTPHeaderField: "Authorization"),
+            "SAPISIDHASH 1700000000_71310cf19f96316399a5d529250337b88ddb02c4"
+        )
+    }
+
+    func testPlayerRequest401DoesNotCallOnAuthRejected() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(status: 401, body: "{}")
+        }
+        let counter = YTCounter()
+        let auth = makeTestAuth()
+        let client = YouTubeClient(
+            settings: settings,
+            session: makeStubbedSession(),
+            retryDelays: [],
+            auth: { auth },
+            onAuthRejected: { _ = counter.next() }
+        )
+
+        // Player clients are not loginSupported: no session headers are sent,
+        // and a 401 stays `.http(401)` without signing the user out.
+        for config in YTClientConfig.streamClients {
+            await expectProviderError(.http(401)) {
+                _ = try await client.post("player", body: ["videoId": "vid123"], client: config)
+            }
+        }
+        XCTAssertEqual(counter.current(), 0)
+        XCTAssertEqual(log.count(), 3)
+        for request in log.snapshot() {
+            XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        }
+
+        // The same 401 on WEB_REMIX (loginSupported) still reports rejection.
+        await expectProviderError(.signInRequired) {
+            _ = try await client.post("browse", body: ["browseId": "VLLM"], client: .webRemix, authenticated: true)
+        }
+        XCTAssertEqual(counter.current(), 1)
+        let webRequest = try XCTUnwrap(log.snapshot().last)
+        XCTAssertEqual(webRequest.value(forHTTPHeaderField: "Cookie"), "PREF=f1=1; SAPISID=TEST_SAPISID")
+        XCTAssertTrue((webRequest.value(forHTTPHeaderField: "Authorization") ?? "").hasPrefix("SAPISIDHASH "))
+    }
+
     func testClientAccountMenuAndBrowseMore() async throws {
         let settings = try makeSettings()
         try seedVisitor(settings)
@@ -2648,7 +2828,7 @@ final class YouTubeTests: XCTestCase {
         XCTAssertEqual(log.bodyObject(at: 5)["browseId"] as? String, "FEmusic_library_corpus_track_artists")
     }
 
-    func testProviderLibraryGridFailureAbortsSnapshot() async throws {
+    func testProviderLibraryGridFailureIsTolerated() async throws {
         let settings = try makeSettings()
         try seedVisitor(settings)
         let log = YTRequestLog()
@@ -2665,13 +2845,21 @@ final class YouTubeTests: XCTestCase {
         }
         let auth = makeTestAuth()
         let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
-        // The albums grid fails (500 → .offline) while its list is empty, so
-        // the whole library call throws like Go `Library`.
-        await expectProviderError(.offline) {
-            _ = try await provider.library()
-        }
+        // Liked tracks exist and the albums/artists grids fail (500 → .offline):
+        // a failing grid is tolerated and left empty; the rest of the snapshot
+        // still loads.
+        let snapshot = try await provider.library()
+        XCTAssertEqual(snapshot.likedTracks.map { $0.id }, ["liked2"])
+        XCTAssertEqual(snapshot.playlists.map { $0.id }, ["VLPLliked2"])
+        XCTAssertTrue(snapshot.albums.isEmpty)
+        XCTAssertTrue(snapshot.artists.isEmpty)
         let browseIDs = (0..<log.count()).map { log.bodyObject(at: $0)["browseId"] as? String ?? "" }
-        XCTAssertEqual(browseIDs, ["VLLM", "FEmusic_liked_playlists", "FEmusic_liked_albums"])
+        XCTAssertEqual(browseIDs, [
+            "VLLM",
+            "FEmusic_liked_playlists",
+            "FEmusic_liked_albums",
+            "FEmusic_library_corpus_track_artists"
+        ])
     }
 
     func testProviderLibraryStopsOnRepeatedContinuationToken() async throws {
@@ -2738,6 +2926,12 @@ final class YouTubeTests: XCTestCase {
             XCTAssertEqual(target.count, 1)
             XCTAssertEqual(clientContext(body)["clientName"] as? String, "WEB_REMIX")
         }
+
+        // An empty videoID is rejected before any network call.
+        await expectProviderError(.notFound) {
+            try await provider.rate(trackID: "   ", rating: .liked)
+        }
+        XCTAssertEqual(log.count(), 3)
     }
 
     func testProviderHomeSignedInSendsSessionCookies() async throws {

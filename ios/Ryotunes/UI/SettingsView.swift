@@ -2,8 +2,9 @@ import SwiftUI
 import UIKit
 
 /// Settings: only what is real. Volume bound to the playback controller, the
-/// SoundCloud and TIDAL accounts, the library's actual counts, and the app's
-/// own facts with a colophon in the Lithic voice. No switches that do nothing.
+/// SoundCloud, TIDAL and YouTube Music accounts, the library's actual counts,
+/// and the app's own facts with a colophon in the Lithic voice. No switches
+/// that do nothing.
 struct SettingsView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
@@ -18,7 +19,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
                     title: "Settings",
-                    lead: "How Ryotunes plays, your SoundCloud and TIDAL accounts, what it keeps on this iPhone, and which Ryotunes this is.",
+                    lead: "How Ryotunes plays, your SoundCloud, TIDAL and YouTube Music accounts, what it keeps on this iPhone, and which Ryotunes this is.",
                     facts: [
                         SpecFact(label: "Version", value: version),
                         SpecFact(label: "Songs", value: TimeFormat.count(tracks.count))
@@ -28,7 +29,7 @@ struct SettingsView: View {
 
                 // MARK: Playback
 
-                LithicSectionHead(title: "Playback", mark: "01 / 05")
+                LithicSectionHead(title: "Playback", mark: "01 / 06")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(1)
                 LithicSlab {
@@ -39,7 +40,7 @@ struct SettingsView: View {
 
                 // MARK: SoundCloud
 
-                LithicSectionHead(title: "SoundCloud", mark: "02 / 05")
+                LithicSectionHead(title: "SoundCloud", mark: "02 / 06")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(2)
                 SettingsSoundCloudSection()
@@ -48,16 +49,25 @@ struct SettingsView: View {
 
                 // MARK: TIDAL
 
-                LithicSectionHead(title: "TIDAL", mark: "03 / 05")
+                LithicSectionHead(title: "TIDAL", mark: "03 / 06")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(3)
                 SettingsTidalSection()
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(3)
 
+                // MARK: YouTube Music
+
+                LithicSectionHead(title: "YouTube Music", mark: "04 / 06")
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(4)
+                SettingsYouTubeSection()
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                    .lithicReveal(4)
+
                 // MARK: Library
 
-                LithicSectionHead(title: "Library", mark: "04 / 05")
+                LithicSectionHead(title: "Library", mark: "05 / 06")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 LithicSlab {
@@ -81,7 +91,7 @@ struct SettingsView: View {
 
                 // MARK: About
 
-                LithicSectionHead(title: "About", mark: "05 / 05")
+                LithicSectionHead(title: "About", mark: "06 / 06")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 LithicSlab {
@@ -604,5 +614,172 @@ private struct TidalDeviceCodePanel: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text("Your TIDAL code: \(code.userCode)"))
+    }
+}
+
+/// The YouTube Music account slab: signed out, a gold "Sign in to YouTube
+/// Music" plaque that opens YouTube Music's own page in a sheet (the plaque
+/// shows the working seal and says it is waiting while the sheet is up);
+/// signed in, the account name, email and channel when YouTube sent them, and
+/// a "Sign out" plaque. Every outcome is told: a placard on success, a Lithic
+/// dialog on failure, and silence when the sheet was simply closed without
+/// finishing. Guest listening, Home and Search need no account; likes, the
+/// Library and the like plaque in Now Playing do.
+private struct SettingsYouTubeSection: View {
+    @Environment(AppEnvironment.self) private var env
+    @Environment(LithicOverlayCenter.self) private var overlays
+    @Environment(\.lithicTheme) private var theme
+
+    @State private var isSigningIn = false
+
+    var body: some View {
+        LithicSlab {
+            if env.youtubeAuth.isSignedIn {
+                signedIn
+            } else {
+                signedOut
+            }
+        }
+    }
+
+    // MARK: States
+
+    private var signedOut: some View {
+        VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+            VStack(alignment: .leading, spacing: 2) {
+                LithicText("Not signed in", role: .row, color: theme.colors.fg)
+                LithicText(
+                    "Sign in to reach your liked music, playlists and albums on YouTube Music. Guest listening and search work without an account.",
+                    role: .detail,
+                    color: theme.colors.fg2
+                )
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                LithicPlaqueButton(
+                    title: isSigningIn ? "Waiting for YouTube Music…" : "Sign in to YouTube Music",
+                    systemImage: "person.crop.circle",
+                    tier: .gold,
+                    size: .regular,
+                    busy: isSigningIn
+                ) {
+                    signIn()
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var signedIn: some View {
+        VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+            LithicFacts(rows: accountFacts)
+            LithicHairline(color: theme.colors.vein)
+            LithicText(
+                "Likes, playlists and albums are read from this account. Sign out to browse YouTube Music as a guest.",
+                role: .caption,
+                color: theme.colors.fg3
+            )
+            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                LithicPlaqueButton(
+                    title: "Sign out",
+                    systemImage: "rectangle.portrait.and.arrow.right",
+                    tier: .dangerLine,
+                    size: .small
+                ) {
+                    signOut()
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    // MARK: Facts
+
+    private var accountFacts: [LithicFact] {
+        var rows: [LithicFact] = [LithicFact(label: "Account", value: accountName)]
+        if let email = emailLabel {
+            rows.append(LithicFact(label: "Email", value: email))
+        }
+        if let channel = channelLabel {
+            rows.append(LithicFact(label: "Channel", value: channel))
+        }
+        return rows
+    }
+
+    private var accountName: String {
+        let name = env.youtubeAuth.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "Signed in" : name
+    }
+
+    private var emailLabel: String? {
+        let email = env.youtubeAuth.auth?.email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return email.isEmpty ? nil : email
+    }
+
+    /// The `UC…` channel id from the account menu. The stored session carries
+    /// the id rather than the handle, so that is what the slab names.
+    private var channelLabel: String? {
+        let channel = env.youtubeAuth.auth?.channelID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return channel.isEmpty ? nil : channel
+    }
+
+    // MARK: Actions
+
+    @MainActor
+    private func signIn() {
+        guard !isSigningIn else { return }
+        isSigningIn = true
+        let auth = env.youtubeAuth
+        let overlayCenter = overlays
+        Task { @MainActor in
+            defer { isSigningIn = false }
+            do {
+                try await auth.signIn()
+                let name = auth.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if name.isEmpty {
+                    overlayCenter.showPlacard("Signed in to YouTube Music")
+                } else {
+                    overlayCenter.showPlacard("Signed in as \(name)")
+                }
+                LithicHaptics.select()
+            } catch is CancellationError {
+                // The sheet was closed without finishing: nothing to report.
+            } catch {
+                overlayCenter.present(LithicDialogModel(
+                    title: "Could not sign in to YouTube Music",
+                    message: failureMessage(for: error),
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
+            }
+        }
+    }
+
+    @MainActor
+    private func signOut() {
+        env.youtubeAuth.signOut()
+        overlays.showPlacard("Signed out of YouTube Music")
+        LithicHaptics.select()
+    }
+
+    /// A short honest line for a failed sign-in. `ProviderError.http(403)` is
+    /// YouTube's bot/network gate on the account proof, so it names Google's
+    /// block plainly; `ProviderError.offline` is the five-minute timeout;
+    /// `ProviderError.unavailable` from `signIn()` means no sheet could be
+    /// presented, so the provider's "isn't available to play" line is not used.
+    private func failureMessage(for error: Error) -> String {
+        guard let providerError = error as? ProviderError else {
+            return "Sign-in did not finish. Check your connection and try again."
+        }
+        switch providerError {
+        case .http(let status) where status == 403:
+            return "Google blocked sign-in from this network (403). Try again later or on another network."
+        case .offline:
+            return "Sign-in did not finish in time. Check your connection and try again. Google also blocks sign-in on some networks."
+        case .unavailable:
+            return "Sign-in could not open its page. Close any open sheet and try again."
+        default:
+            return providerError.userMessage
+        }
     }
 }

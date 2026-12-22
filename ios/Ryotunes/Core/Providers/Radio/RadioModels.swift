@@ -83,6 +83,11 @@ enum RadioText {
         }
         return trimmed
     }
+
+    /// True when `url` is an absolute `https` URL (case-insensitive scheme).
+    static func isHTTPS(_ url: String) -> Bool {
+        URLComponents(string: url)?.scheme?.lowercased() == "https"
+    }
 }
 
 // MARK: - Station
@@ -254,19 +259,25 @@ struct RadioStationJSON: Decodable, Sendable {
     }
 
     /// Normalizes the row per the Go reference (`normalizeStation`):
-    /// - requires a valid 8-4-4-4-12 hex UUID, a non-empty name and an
-    ///   http(s) stream URL (`url_resolved` preferred, `url` fallback);
+    /// - requires a valid 8-4-4-4-12 hex UUID (lowercased for canonical ids),
+    ///   a non-empty name and an http(s) stream URL. Among `url_resolved` and
+    ///   `url` an https candidate is preferred; the first valid http
+    ///   candidate is the fallback;
     /// - trims text fields, drops control characters, uppercases `codec`,
     ///   clamps `bitrate` to `>= 0`;
     /// - drops a non-http(s) favicon; empty optional text becomes `nil`.
     func normalized() -> RadioStation? {
-        let uuid = (stationuuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let uuid = (stationuuid ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         guard RadioID.isValidUUID(uuid) else { return nil }
 
         let cleanedName = RadioText.clean(name, max: 200)
         guard !cleanedName.isEmpty else { return nil }
 
-        guard let streamURL = RadioText.httpURL(url_resolved) ?? RadioText.httpURL(url) else {
+        let candidates = [url_resolved, url].compactMap { RadioText.httpURL($0) }
+        let streamURL = candidates.first(where: RadioText.isHTTPS) ?? candidates.first
+        guard let streamURL else {
             return nil
         }
 

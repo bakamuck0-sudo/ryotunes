@@ -11,9 +11,9 @@ enum BrowseCopy {
     static let catalogProviders: [ProviderID] = [.soundcloud, .youtube]
 
     /// The providers whose account libraries the Library place shows, in
-    /// display order. YouTube Music has no account on this iPhone yet, so it
-    /// is not among them.
-    static let libraryProviders: [ProviderID] = [.soundcloud, .tidal]
+    /// display order. Each provider's `library()` is read only while its own
+    /// account is signed in (pass 5 adds YouTube Music).
+    static let libraryProviders: [ProviderID] = [.soundcloud, .tidal, .youtube]
 
     static func providerName(_ id: ProviderID) -> String {
         switch id {

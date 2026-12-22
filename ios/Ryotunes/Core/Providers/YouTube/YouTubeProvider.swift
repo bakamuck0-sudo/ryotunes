@@ -5,9 +5,10 @@ import Foundation
 /// Implements the catalogue surface over InnerTube WEB_REMIX: home shelves,
 /// track search with continuation, track/playlist/album/artist pages, related
 /// (radio) tracks and stream resolution through the player client chain with
-/// JavaScriptCore cipher solving. When a signed-in session exists the client
-/// attaches `Cookie` + `SAPISIDHASH` headers (personal home, personal
-/// library); `library()` and `rate()` require sign-in and throw
+/// JavaScriptCore cipher solving. When a signed-in session exists the
+/// WEB_REMIX catalogue requests attach `Cookie` + `SAPISIDHASH` headers
+/// (personal home, personal library); the player stream chain never carries
+/// session headers. `library()` and `rate()` require sign-in and throw
 /// `.signInRequired` when signed out.
 ///
 /// Mirrors Go `internal/provider/youtube/{browse,parser,stream,write}.go`.
@@ -250,7 +251,8 @@ final class YouTubeProvider: MusicProvider, Sendable {
     /// pages) and the three account grids `FEmusic_liked_playlists`,
     /// `FEmusic_liked_albums` and `FEmusic_library_corpus_track_artists`
     /// (each with continuations). Throws `.signInRequired` when signed out;
-    /// a failing grid aborts the snapshot (like Go) when its list is empty.
+    /// a grid whose first page fails is tolerated and left empty instead of
+    /// aborting the snapshot.
     func library() async throws -> LibrarySnapshot {
         let likedRoot = try await client.post(
             "browse",
@@ -292,9 +294,11 @@ final class YouTubeProvider: MusicProvider, Sendable {
     /// Likes (`.liked` → `like/like`), dislikes (`.disliked` →
     /// `like/dislike`) or clears (`.none` → `like/removelike`) a track's
     /// rating. Body `{"target": {"videoId": "<videoId>"}}`; ids are raw
-    /// videoIds (Go `Rate`). Throws `.signInRequired` when signed out.
+    /// videoIds (Go `Rate`). An empty id throws `.notFound` before any
+    /// request; throws `.signInRequired` when signed out.
     func rate(trackID: String, rating: Rating) async throws {
         let videoID = trackID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !videoID.isEmpty else { throw ProviderError.notFound }
         let endpoint: String
         switch rating {
         case .liked:
@@ -312,9 +316,10 @@ final class YouTubeProvider: MusicProvider, Sendable {
         )
     }
 
-    /// Loads the three account card grids. Mirrors Go `Library`: a grid that
-    /// fails aborts the snapshot when its list is still empty; otherwise the
-    /// remaining grids are skipped and the partial snapshot is kept.
+    /// Loads the three account card grids. A grid whose first page fails is
+    /// tolerated: its list stays empty and the remaining grids still load
+    /// (`.signInRequired` from the likes call itself is thrown before this
+    /// runs; cancellation still propagates).
     private func libraryGrids() async throws -> (playlists: [BrowseItem], albums: [BrowseItem], artists: [BrowseItem]) {
         var playlists: [BrowseItem] = []
         var albums: [BrowseItem] = []
@@ -325,22 +330,18 @@ final class YouTubeProvider: MusicProvider, Sendable {
             "FEmusic_library_corpus_track_artists"
         ]
         for (index, gridID) in targets.enumerated() {
+            let items: [BrowseItem]
             do {
-                let items = try await libraryGrid(gridID)
-                switch index {
-                case 0: playlists = items
-                case 1: albums = items
-                default: artists = items
-                }
+                items = try await libraryGrid(gridID)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                switch index {
-                case 0: if playlists.isEmpty { throw error }
-                case 1: if albums.isEmpty { throw error }
-                default: if artists.isEmpty { throw error }
-                }
-                break
+                continue
+            }
+            switch index {
+            case 0: playlists = items
+            case 1: albums = items
+            default: artists = items
             }
         }
         return (playlists, albums, artists)

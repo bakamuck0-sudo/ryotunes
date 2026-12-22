@@ -107,10 +107,11 @@ extension YouTubeAuth {
     }
 
     /// `Cookie` header for a request to `music.youtube.com`: the non-expired
-    /// `youtube.com` cookies (google.com cookies are kept in the snapshot for
-    /// completeness but never sent to YouTube), duplicate names resolved in
-    /// favour of the most-specific host (longer path breaks ties, like Go
-    /// `youtubeCookieHeader`), sorted by name.
+    /// cookies that apply to `music.youtube.com` (google.com cookies and
+    /// `www.youtube.com` / `m.youtube.com` cookies are kept in the snapshot
+    /// for completeness but never sent to the Music host), duplicate names
+    /// resolved in favour of the most-specific host (longer path breaks ties,
+    /// like Go `youtubeCookieHeader`), sorted by name.
     func cookieHeader(now: Date = Date()) -> String {
         Self.cookieHeader(from: cookies, now: now)
     }
@@ -157,19 +158,29 @@ extension YouTubeAuth {
         return expiresAt <= now
     }
 
+    /// True for cookie domains that apply to `music.youtube.com`: the
+    /// registrable `youtube.com` domain and the `music.youtube.com` host
+    /// (with or without the leading dot). A cookie scoped to
+    /// `www.youtube.com` or `m.youtube.com` is never sent to the Music host
+    /// and must not shadow a `.youtube.com` cookie.
+    static func appliesToMusicYouTube(_ domain: String) -> Bool {
+        let host = normalizedHost(domain)
+        return host == "youtube.com" || host == "music.youtube.com"
+    }
+
     /// Host specificity used to pick between same-named cookies: the length
     /// of the host without its leading dot (Go `youtubeCookieHeader`).
     static func hostSpecificity(_ domain: String) -> Int {
         normalizedHost(domain).count
     }
 
-    /// Non-expired cookies for `youtube.com`, deduplicated by name with the
-    /// most-specific host (then longest path) winning.
+    /// Non-expired cookies that apply to `music.youtube.com`, deduplicated by
+    /// name with the most-specific host (then longest path) winning.
     private static func selectedCookies(from cookies: [Cookie], now: Date) -> [String: Cookie] {
         var selected: [String: Cookie] = [:]
         for cookie in cookies {
             guard !cookie.name.isEmpty,
-                  isYouTubeCookieDomain(cookie.domain),
+                  appliesToMusicYouTube(cookie.domain),
                   !isExpired(cookie, now: now) else {
                 continue
             }
@@ -238,6 +249,28 @@ extension YouTubeAuth {
     }
 }
 
+/// Outcome of proving a candidate cookie session against
+/// `account/account_menu` during sign-in.
+enum AccountMenuOutcome: Equatable {
+    case success(YouTubeAccountMenu)
+    /// 401: the cookie itself was refused; clear cookies and reload the
+    /// sign-in page.
+    case rejected
+    /// 403: YouTube refused the request (bot/network gate), not the cookie;
+    /// keep the cookies, stop polling and report `.http(403)`.
+    case blocked
+    /// Unreachable or unreadable: adopt the session without account details.
+    case unavailable
+}
+
+/// Classification of the HTTP status of the `account/account_menu` proof.
+enum AccountMenuStatusClass: Equatable {
+    case ok
+    case rejected
+    case blocked
+    case unavailable
+}
+
 // MARK: - Auth controller
 
 /// Owns the YouTube Music sign-in state (`youtube_auth` settings key) and runs
@@ -248,8 +281,11 @@ extension YouTubeAuth {
 /// `WKWebsiteDataStore.default()`, polls its cookie store for `SAPISID` /
 /// `__Secure-3PAPISID` on `youtube.com`, proves the session with
 /// `account/account_menu` (Cookie + `Authorization: SAPISIDHASH …`), adopts
-/// the snapshot and dismisses the sheet. Cancelling throws `CancellationError`;
-/// the 5 minute timeout throws `ProviderError.offline`.
+/// the snapshot and dismisses the sheet. A 401 from the proof clears the
+/// cookies and reloads the sign-in page; a 403 (bot/network gate) keeps the
+/// cookies, dismisses the sheet and throws `ProviderError.http(403)`.
+/// Cancelling throws `CancellationError`; the 5 minute timeout throws
+/// `ProviderError.offline`.
 ///
 /// Mirrors the `SoundCloudAuthController` pattern (and the browser-handoff part
 /// of Go `internal/provider/youtube/auth.go`).
@@ -352,7 +388,9 @@ final class YouTubeAuthController {
     ///
     /// - Throws: `CancellationError` when the user cancels or dismisses the
     ///   sheet; `ProviderError.offline` when no sign-in completes within
-    ///   5 minutes; `ProviderError.unavailable` when there is no presenter.
+    ///   5 minutes; `ProviderError.http(403)` when the account-menu proof is
+    ///   blocked (cookies are kept); `ProviderError.unavailable` when there is
+    ///   no presenter.
     func signIn() async throws {
         // A stale cookie from an earlier session must never be presented to
         // the sign-in page: await any pending sign-out cleanup and clear
@@ -406,6 +444,12 @@ final class YouTubeAuthController {
                         rejectedSapisids.insert(sapisid)
                         await Self.clearYouTubeCookies()
                         sheet.reloadSignInPage()
+                    case .blocked:
+                        // 403 is YouTube's bot/network gate, not a bad cookie:
+                        // keep the cookies, dismiss the sheet and stop polling
+                        // so the user can retry later on another network.
+                        sheet.close()
+                        throw ProviderError.http(403)
                     case .unavailable:
                         // The account menu was unreachable or unreadable: adopt
                         // the session with no account details.
@@ -429,17 +473,25 @@ final class YouTubeAuthController {
         }
     }
 
-    private enum AccountMenuOutcome {
-        case success(YouTubeAccountMenu)
-        case rejected
-        case unavailable
+    /// Classifies the HTTP status of the `account/account_menu` proof:
+    /// 2xx → `.ok`; 401 → `.rejected` (stale cookie: clear + reload);
+    /// 403 → `.blocked` (bot/network gate: keep cookies, abort with
+    /// `.http(403)`); anything else → `.unavailable` (adopt without account
+    /// details).
+    nonisolated static func classifyAccountMenuStatus(_ statusCode: Int) -> AccountMenuStatusClass {
+        switch statusCode {
+        case 200..<300: return .ok
+        case 401: return .rejected
+        case 403: return .blocked
+        default: return .unavailable
+        }
     }
 
     /// `POST account/account_menu` with the candidate session's cookies and
-    /// SAPISIDHASH headers. 401/403 means the candidate session was refused;
-    /// any other failure is reported as `.unavailable` so sign-in can still
-    /// adopt the cookies without account details.
-    private func fetchAccountMenu(auth: YouTubeAuth) async throws -> AccountMenuOutcome {
+    /// SAPISIDHASH headers. 401 → `.rejected`; 403 → `.blocked`; any other
+    /// failure is reported as `.unavailable` so sign-in can still adopt the
+    /// cookies without account details.
+    func fetchAccountMenu(auth: YouTubeAuth) async throws -> AccountMenuOutcome {
         let base = YouTubeClient.defaultAPIBase.absoluteString
         guard let url = URL(string: base + YouTubeAuthDefaults.accountMenuEndpoint + "?prettyPrint=false") else {
             return .unavailable
@@ -476,16 +528,18 @@ final class YouTubeAuthController {
         }
         let data = result.0
         guard let http = result.1 as? HTTPURLResponse else { return .unavailable }
-        switch http.statusCode {
-        case 200..<300:
+        switch Self.classifyAccountMenuStatus(http.statusCode) {
+        case .ok:
             guard let object = try? JSONSerialization.jsonObject(with: data, options: []),
                   let root = object as? [String: Any] else {
                 return .unavailable
             }
             return .success(YouTubeParser.accountMenu(from: root))
-        case 401, 403:
+        case .rejected:
             return .rejected
-        default:
+        case .blocked:
+            return .blocked
+        case .unavailable:
             return .unavailable
         }
     }

@@ -327,11 +327,11 @@ final class RadioTests: XCTestCase {
         )
 
         // Invalid url_resolved falls back to url; non-http favicon dropped;
-        // missing optional fields are nil.
+        // missing optional fields are nil; the UUID is lowercased.
         XCTAssertEqual(
             stations[1],
             RadioStation(
-                uuid: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+                uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
                 name: "Fallback FM",
                 url: "http://stream.example.org/fallback",
                 favicon: nil,
@@ -386,6 +386,46 @@ final class RadioTests: XCTestCase {
         XCTAssertEqual(station.codec, "AAC")
         XCTAssertEqual(station.bitrate, 0)
         XCTAssertEqual(station.votes, 7)
+    }
+
+    func testNormalizePrefersHTTPSStreamCandidateAndLowercasesUUID() throws {
+        let json = """
+        [
+          {
+            "stationuuid": "ABCDEF01-2345-6789-ABCD-EF0123456789",
+            "name": "HTTPS Fallback",
+            "url_resolved": "http://stream.example.org/plain",
+            "url": "https://stream.example.org/secure"
+          },
+          {
+            "stationuuid": "ABCDEF01-2345-6789-ABCD-EF0123456789",
+            "name": "HTTPS Resolved",
+            "url_resolved": "HTTPS://stream.example.org/secure",
+            "url": "http://stream.example.org/plain"
+          },
+          {
+            "stationuuid": "ABCDEF01-2345-6789-ABCD-EF0123456789",
+            "name": "HTTP Only",
+            "url_resolved": "http://stream.example.org/plain",
+            "url": "http://stream.example.org/other"
+          }
+        ]
+        """
+        let rows = try JSONDecoder().decode([RadioStationJSON].self, from: Data(json.utf8))
+        let stations = rows.compactMap { $0.normalized() }
+        XCTAssertEqual(stations.count, 3)
+
+        // An https candidate wins over an http url_resolved, whichever field
+        // it came from; the UUID is canonicalized to lowercase.
+        XCTAssertEqual(stations[0].url, "https://stream.example.org/secure")
+        XCTAssertEqual(stations[0].uuid, "abcdef01-2345-6789-abcd-ef0123456789")
+        XCTAssertEqual(stations[1].url, "HTTPS://stream.example.org/secure")
+        XCTAssertEqual(stations[1].uuid, "abcdef01-2345-6789-abcd-ef0123456789")
+
+        // No https candidate: the first valid http candidate (url_resolved)
+        // is still used.
+        XCTAssertEqual(stations[2].url, "http://stream.example.org/plain")
+        XCTAssertEqual(stations[2].uuid, "abcdef01-2345-6789-abcd-ef0123456789")
     }
 
     // MARK: - Mapping
@@ -490,7 +530,7 @@ final class RadioTests: XCTestCase {
         XCTAssertEqual(shelf.title, "Top stations")
         XCTAssertEqual(shelf.items.map { $0.id }, [
             "RYOTUNES_RADIO:11111111-2222-3333-4444-555555555555",
-            "RYOTUNES_RADIO:AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+            "RYOTUNES_RADIO:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         ])
         XCTAssertTrue(shelf.items.allSatisfy { $0.kind == .station && $0.provider == .radio })
         XCTAssertEqual(shelf.items.first?.title, "Example FM")
@@ -646,10 +686,10 @@ final class RadioTests: XCTestCase {
         XCTAssertEqual(log.count(), 1)
 
         // Cache lookup is case-insensitive on the UUID: the lowercase id hits
-        // the cached station stored under its original uppercase UUID.
+        // the cached station, whose UUID was normalized to lowercase.
         let lower = try await provider.track(id: "RYOTUNES_RADIO:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
         XCTAssertEqual(lower.title, "Fallback FM")
-        XCTAssertEqual(lower.id, "RYOTUNES_RADIO:AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+        XCTAssertEqual(lower.id, "RYOTUNES_RADIO:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
         XCTAssertEqual(log.count(), 1)
     }
 
@@ -678,7 +718,7 @@ final class RadioTests: XCTestCase {
 
         let provider = makeProvider()
         let track = try await provider.track(id: "RYOTUNES_RADIO:" + uuid)
-        XCTAssertEqual(track.id, "RYOTUNES_RADIO:AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+        XCTAssertEqual(track.id, "RYOTUNES_RADIO:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
         XCTAssertEqual(track.title, "Fallback FM")
         XCTAssertNil(track.thumbnailURL)
 
