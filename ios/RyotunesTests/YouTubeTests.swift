@@ -2312,8 +2312,11 @@ final class YouTubeTests: XCTestCase {
         // google.com cookies stay in the snapshot but are never sent to YouTube.
         XCTAssertEqual(decoded.cookies.count, 2)
 
-        // HTTPCookie → YouTubeAuth snapshot.
-        let sapisid = try makeHTTPCookie(name: "SAPISID", value: "http-sapisid", domain: ".youtube.com", expires: expiry, secure: true)
+        // HTTPCookie → YouTubeAuth snapshot. HTTPCookie clamps far-future
+        // expiries (CFNetwork caps cookie lifetime at ~400 days), so the
+        // snapshot check uses a near-term expiry.
+        let cookieExpiry = now.addingTimeInterval(3600)
+        let sapisid = try makeHTTPCookie(name: "SAPISID", value: "http-sapisid", domain: ".youtube.com", expires: cookieExpiry, secure: true)
         let google = try makeHTTPCookie(name: "SID", value: "google-sid", domain: ".google.com")
         let other = try makeHTTPCookie(name: "tracker", value: "x", domain: ".example.com")
         let account = YouTubeAccountMenu(
@@ -2327,7 +2330,7 @@ final class YouTubeTests: XCTestCase {
         XCTAssertEqual(snapshot.cookies.map { $0.domain }, [".google.com", ".youtube.com"])
         XCTAssertEqual(snapshot.cookies.first(where: { $0.name == "SAPISID" })?.secure, true)
         let storedExpiry = try XCTUnwrap(snapshot.cookies.first(where: { $0.name == "SAPISID" })?.expiresAt)
-        XCTAssertEqual(storedExpiry.timeIntervalSince1970, expiry.timeIntervalSince1970, accuracy: 1)
+        XCTAssertEqual(storedExpiry.timeIntervalSince1970, cookieExpiry.timeIntervalSince1970, accuracy: 1)
         XCTAssertNil(snapshot.cookies.first(where: { $0.name == "SID" })?.expiresAt)
         XCTAssertEqual(snapshot.accountName, "Neon Listener")
         XCTAssertEqual(snapshot.email, "neon@example.com")
