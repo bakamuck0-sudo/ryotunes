@@ -147,14 +147,20 @@ Application Support/Ryotunes/              dataRoot (excluded from backup)
 ├── Music/                                 musicRoot (excluded from backup)
 │   ├── <imported audio files>             flat, sanitized final names
 │   └── .<uuid>.part                       transient staging copies
-└── Covers/                                coversRoot
-    └── <sha256(trackID)>.jpg              extracted embedded artwork
+├── Covers/                                coversRoot
+│   └── <sha256(trackID)>.jpg              extracted embedded artwork
+└── CipherCache/                           YouTube player-JS cache (pass 3)
+    ├── current_hash.txt                   player hash of the cached script
+    └── player_<hash>.js                   cached base.js (6 h TTL)
 ```
 
 - `LocalPaths.dataRoot` = `Application Support/Ryotunes`
 - `LocalPaths.musicRoot` = `.../Ryotunes/Music`
 - `LocalPaths.coversRoot` = `.../Ryotunes/Covers`
 - `LocalPaths.databaseURL` = `.../Ryotunes/ryotunes.sqlite`
+- `CipherCache/` is written by `YouTubeCipherSolver` (`Core/Providers/YouTube/YouTubeCipher.swift`):
+  the YouTube player script used for signature / `n` deciphering, refreshed after 6 hours
+  or when evaluation fails (cache invalidated + refetched once).
 - `Music/`, the database directory, imported files, and cover files are marked
   `isExcludedFromBackup = true` (new files under an excluded directory do not
   reliably inherit the flag, so the importer marks each staged/final/cover file).
@@ -269,16 +275,16 @@ discovered API client id in the `settings` table. Sign-in is deferred to pass 3.
 | Key | Type / values | Written by | Notes |
 |---|---|---|---|
 | `soundcloud_client_id` | 32-character alphanumeric string (`^[A-Za-z0-9]{32}$`) | `SoundCloudClientID` (`SoundCloudClientID.swift`) | Cache of the public api-v2 `client_id` scraped from `soundcloud.com` / `a-v2.sndcdn.com` assets (or adopted from `soundcloud_auth` in pass 3). Only valid ids are persisted; a stored value that fails validation is ignored and rediscovered. `invalidate()` (on HTTP 401/403) deletes the row and the in-memory cache so the next request rediscovers. When scraping fails, `SoundCloudClientID` returns the built-in fallback id (`3uJIGBRwdofKn6QKzONvDxUM1Vs4bTv9`) **without** writing it here, so a later invalidate/relaunch retries discovery. When `SoundCloudClientID` is constructed without a `SettingsStore`, the id is cached in memory only. |
-| `soundcloud_auth` | JSON object: `{"accessToken": String, "clientID": String, "expiresAt": Int (Unix seconds), "username": String?, "userID": Int64?, "subject": String?}` | Reserved — pass 3 only | Mirrors Go's `soundcloud_auth` (`internal/provider/soundcloud/auth.go`: `access_token`, `client_id`, `expires_at`, `username`, `user_id`, `subject`), using the iOS camelCase keys listed here. **Not written or read in pass 2**; guest playback resolves fresh HLS URLs per play and no `stream_url_cache` is used. |
+| `soundcloud_auth` | JSON object (`SoundCloudAuth` — see the pass 3 table below) | `SoundCloudAuthController` (pass 3) | Added in pass 3; see "Pass 3 settings keys". |
 
-Pass 2 adds no new tables and no new GRDB migration; both keys live in the
+Pass 2 adds no new tables and no new GRDB migration; the keys live in the
 existing `settings` key/value table.
 
 ## Pass 3 settings keys
 
 | Key | Type / values | Written by | Notes |
 |---|---|---|---|
-| `soundcloud_auth` | JSON object `{"accessToken", "clientID", "expiresAt", "username", "userID", "subject"}` (`SoundCloudAuth`, JSONEncoder default date encoding) | `SoundCloudAuthController` (`Core/Providers/SoundCloud/SoundCloudAuth.swift`) | Written after the WKWebView sign-in proves the `oauth_token` cookie via `GET /me`; read on launch; cleared by `signOut()` or `handleRejected()` (401/403 on a personal request). |
+| `soundcloud_auth` | JSON object `{"accessToken": String, "clientID": String, "expiresAt": Date, "username": String, "userID": String, "subject": String?}` (`SoundCloudAuth`; JSONEncoder default date encoding = seconds since 2001-01-01) | `SoundCloudAuthController` (`Core/Providers/SoundCloud/SoundCloudAuth.swift`) | Written after the WKWebView sign-in proves the `oauth_token` cookie via `GET /me`; read on launch; cleared by `signOut()` or `handleRejected()` (401/403 on a personal request). Mirrors Go's `soundcloud_auth` (`internal/provider/soundcloud/auth.go`) with camelCase keys. |
 | `youtube_visitor_data` | opaque visitor string from `music.youtube.com/sw.js_data` | `YouTubeClient` (`Core/Providers/YouTube/YouTubeClient.swift`) | InnerTube `visitorData`; sent as `context.client.visitorData` and `X-Goog-Visitor-Id`. Refreshed at most every 5 minutes and healed once on a bot-gate response. |
 
 Pass 3 adds no new tables and no new GRDB migration.
