@@ -1,0 +1,157 @@
+# Codemagic CI for the native iOS port (free personal plan: 250 macOS M2 min/month).
+# Mirrors .github/workflows/ios.yml but runs on Apple Silicon (much faster).
+# Xcode 16.4 is pinned because it ships iOS 17.5 + 18.5 simulator runtimes;
+# the app's deployment target is iOS 17.0.
+workflows:
+  ios-unsigned:
+    name: Ryotunes — test, unsigned IPA, screenshot
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 16.4
+      vars:
+        XCODE_PROJECT: ios/Ryotunes.xcodeproj
+        XCODE_SCHEME: Ryotunes
+        SPM_CACHE_DIR: ios/SourcePackages
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: ios
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Show Xcode version
+        script: xcodebuild -version
+
+      - name: Install XcodeGen
+        script: |
+          set -euo pipefail
+          curl -fsSL -o "$CM_BUILD_DIR/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q -o "$CM_BUILD_DIR/xcodegen.zip" -d "$CM_BUILD_DIR/xcodegen"
+          echo "export PATH=\"$CM_BUILD_DIR/xcodegen/xcodegen/bin:\$PATH\"" >> "$CM_ENV"
+          "$CM_BUILD_DIR/xcodegen/xcodegen/bin/xcodegen" --version
+
+      - name: Generate Xcode project
+        script: |
+          set -euo pipefail
+          cd ios
+          xcodegen generate
+
+      - name: Resolve Swift packages
+        script: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -clonedSourcePackagesDirPath "$SPM_CACHE_DIR"
+
+      - name: Select iPhone simulator
+        script: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          def version_key(version):
+              return tuple(int(part) for part in version.split(".") if part.isdigit())
+          candidates = []
+          for runtime, devices in data.items():
+              if "SimRuntime.iOS-" not in runtime:
+                  continue
+              version = runtime.rsplit("iOS-", 1)[-1].replace("-", ".")
+              for device in devices:
+                  name = device.get("name", "")
+                  if device.get("isAvailable", False) and name.startswith("iPhone"):
+                      candidates.append((version_key(version), name, device["udid"]))
+          if not candidates:
+              sys.exit("no available iPhone simulator found")
+          candidates.sort(reverse=True)
+          print(candidates[0][2])
+          ')
+          echo "Selected simulator UDID: $UDID"
+          echo "export SIM_UDID=$UDID" >> "$CM_ENV"
+
+      - name: Run unit tests on simulator
+        script: |
+          set -euo pipefail
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath ios/build \
+            -clonedSourcePackagesDirPath "$SPM_CACHE_DIR" \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
+      - name: Build unsigned device app
+        script: |
+          set -euo pipefail
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build-device \
+            -clonedSourcePackagesDirPath "$SPM_CACHE_DIR" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Verify Info.plist (background audio)
+        script: |
+          set -euo pipefail
+          PLIST="ios/build-device/Build/Products/Release-iphoneos/Ryotunes.app/Info.plist"
+          plutil -p "$PLIST"
+          python3 - "$PLIST" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as handle:
+              info = plistlib.load(handle)
+          modes = info.get("UIBackgroundModes", [])
+          if "audio" not in modes:
+              sys.exit(f"UIBackgroundModes missing audio: {modes!r}")
+          if info.get("CFBundleIdentifier") != "dev.ryoku.ryotunes.ios":
+              sys.exit(f"unexpected CFBundleIdentifier: {info.get('CFBundleIdentifier')!r}")
+          print("Info.plist verified:", info["CFBundleIdentifier"], modes)
+          PY
+
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          cd ios
+          rm -rf Payload Ryotunes-unsigned.ipa
+          mkdir Payload
+          cp -R build-device/Build/Products/Release-iphoneos/Ryotunes.app Payload/
+          zip -qry Ryotunes-unsigned.ipa Payload
+          unzip -l Ryotunes-unsigned.ipa | head -20
+
+      - name: Boot simulator and capture screenshot (best effort)
+        script: |
+          set -euo pipefail
+          APP="ios/build/Build/Products/Debug-iphonesimulator/Ryotunes.app"
+          if [ -z "${SIM_UDID:-}" ] || [ ! -d "$APP" ]; then
+            echo "Simulator app or UDID missing; skipping screenshot"
+            exit 0
+          fi
+          run_limited() {
+            local secs="$1"; shift
+            "$@" &
+            local pid=$!
+            ( sleep "$secs"; kill -9 "$pid" 2>/dev/null ) &
+            local watcher=$!
+            wait "$pid" 2>/dev/null || true
+            kill "$watcher" 2>/dev/null || true
+          }
+          run_limited 45 xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
+          run_limited 150 xcrun simctl bootstatus "$SIM_UDID" -b || true
+          run_limited 60 xcrun simctl install "$SIM_UDID" "$APP" || true
+          run_limited 60 xcrun simctl launch "$SIM_UDID" dev.ryoku.ryotunes.ios || true
+          sleep 4
+          run_limited 60 xcrun simctl io "$SIM_UDID" screenshot ios/screenshot.png || true
+          ls -l ios/screenshot.png || true
+
+    artifacts:
+      - ios/Ryotunes-unsigned.ipa
+      - ios/screenshot.png

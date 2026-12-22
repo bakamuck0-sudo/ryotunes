@@ -46,9 +46,10 @@ with `ios/build/`, `ios/build-device/`, `ios/Payload/`, `ios/*.ipa`,
 
 ## Continuous integration
 
-[`.github/workflows/ios.yml`](../.github/workflows/ios.yml) runs on `macos-15` for
-pushes to the `ios` branch, pull requests touching `ios/**` or the workflow, and
-manual `workflow_dispatch`:
+[`.github/workflows/ios.yml`](../.github/workflows/ios.yml) runs on `macos-26-intel`
+for pushes to the `ios` branch, pull requests touching `ios/**` or the workflow, and
+manual `workflow_dispatch` (the arm64 hosted pool was capacity-starved in Dec 2026;
+the Intel pool starts immediately):
 
 1. installs XcodeGen and generates `Ryotunes.xcodeproj`
 2. resolves GRDB and runs `xcodebuild ... test` on the newest available iPhone
@@ -64,6 +65,16 @@ manual `workflow_dispatch`:
 Download the IPA from the workflow run's **Artifacts** section on GitHub (requires
 being signed in to GitHub). The IPA is unsigned — it must be re-signed on-device
 or by a sideloading tool before it will install.
+
+### Codemagic (Apple Silicon, faster)
+
+[`codemagic.yaml`](../codemagic.yaml) at the repo root mirrors the same steps on a
+free Codemagic personal plan (`mac_mini_m2`, 250 macOS min/month, Xcode 16.4 with
+iOS 17.5/18.5 simulators). To enable it: sign in to <https://codemagic.io> with
+GitHub, install the **Codemagic CI/CD** GitHub App on the fork, add the
+`ryotunes` application, pick the `codemagic.yaml` configuration and create the
+webhook. Artifacts (`Ryotunes-unsigned.ipa`, `screenshot.png`) appear on the build
+page; `cancel_previous_builds` stops superseded runs to save minutes.
 
 ## Local Mac build
 
