@@ -188,7 +188,13 @@ jobs:
           run_limited 60 xcrun simctl launch "$UDID" dev.ryoku.ryotunes.ios
           sleep 4
           run_limited 60 xcrun simctl io "$UDID" screenshot ios/screenshot.png
-          ls -l ios/screenshot.png
+          # Second capture: relaunch straight into the Search place (launch hook in RootView).
+          run_limited 30 xcrun simctl terminate "$UDID" dev.ryoku.ryotunes.ios 2>/dev/null || true
+          sleep 1
+          run_limited 60 xcrun simctl launch "$UDID" dev.ryoku.ryotunes.ios -uiPlace search
+          sleep 3
+          run_limited 60 xcrun simctl io "$UDID" screenshot ios/screenshot-search.png
+          ls -l ios/screenshot.png ios/screenshot-search.png
 
       - name: Upload screenshot (best effort)
         if: success()
@@ -196,6 +202,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ryotunes-screenshot
-          path: ios/screenshot.png
+          path: |
+            ios/screenshot.png
+            ios/screenshot-search.png
           retention-days: 14
           if-no-files-found: ignore

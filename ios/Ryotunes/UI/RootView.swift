@@ -101,9 +101,21 @@ struct RootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var place: LithicPlace = .home
+    @State private var place: LithicPlace = RootView.launchPlace()
     @State private var showNowPlaying = false
     @State private var overlays = LithicOverlayCenter()
+
+    /// Screenshot / UI-automation hook: launching with `-uiPlace search`
+    /// (and any other `LithicPlace` raw value) opens that place immediately.
+    /// Normal launches still start on Home.
+    private static func launchPlace() -> LithicPlace {
+        let args = ProcessInfo.processInfo.arguments
+        if let flag = args.firstIndex(of: "-uiPlace"), flag + 1 < args.count,
+           let requested = LithicPlace(rawValue: args[flag + 1]) {
+            return requested
+        }
+        return .home
+    }
 
     private var theme: LithicTheme {
         LithicTheme.system(colorScheme)

@@ -151,8 +151,15 @@ workflows:
           run_limited 60 xcrun simctl launch "$SIM_UDID" dev.ryoku.ryotunes.ios || true
           sleep 4
           run_limited 60 xcrun simctl io "$SIM_UDID" screenshot ios/screenshot.png || true
-          ls -l ios/screenshot.png || true
+          # Second capture: relaunch straight into the Search place (launch hook in RootView).
+          run_limited 30 xcrun simctl terminate "$SIM_UDID" dev.ryoku.ryotunes.ios 2>/dev/null || true
+          sleep 1
+          run_limited 60 xcrun simctl launch "$SIM_UDID" dev.ryoku.ryotunes.ios -uiPlace search || true
+          sleep 3
+          run_limited 60 xcrun simctl io "$SIM_UDID" screenshot ios/screenshot-search.png || true
+          ls -l ios/screenshot.png ios/screenshot-search.png || true
 
     artifacts:
       - ios/Ryotunes-unsigned.ipa
       - ios/screenshot.png
+      - ios/screenshot-search.png
