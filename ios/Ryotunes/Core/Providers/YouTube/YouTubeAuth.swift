@@ -637,6 +637,10 @@ private final class YouTubeSignInSheet: NSObject, WKNavigationDelegate, WKUIDele
     private var sleepTask: Task<Void, Never>?
     private var presentedController: UIViewController?
     private var webView: WKWebView?
+    private var popupController: UIViewController?
+    private var popupWebView: WKWebView?
+
+    private static let safariUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     func present(from presenter: UIViewController) {
         let configuration = WKWebViewConfiguration()
@@ -650,7 +654,7 @@ private final class YouTubeSignInSheet: NSObject, WKNavigationDelegate, WKUIDele
         // A full mobile Safari UA: Google's account page refuses sign-in from
         // embedded web views whose UA lacks the Safari token ("This browser or
         // app may not be secure").
-        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+        webView.customUserAgent = Self.safariUserAgent
         webView.translatesAutoresizingMaskIntoConstraints = false
         self.webView = webView
 
@@ -723,6 +727,7 @@ private final class YouTubeSignInSheet: NSObject, WKNavigationDelegate, WKUIDele
         isClosed = true
         sleepTask?.cancel()
         sleepTask = nil
+        dismissPopup()
         webView?.navigationDelegate = nil
         webView?.stopLoading()
         if let controller = presentedController, controller.presentingViewController != nil {
@@ -777,19 +782,82 @@ private final class YouTubeSignInSheet: NSObject, WKNavigationDelegate, WKUIDele
 
     // MARK: WKUIDelegate
 
-    /// Google sign-in can call `window.open` (popup). Load the popup URL in the
-    /// same web view so the OAuth flow completes and sets cookies in the
-    /// shared cookie store.
+    /// Google sign-in can call `window.open` (popup). Return a child WKWebView
+    /// (built with the supplied configuration) in its own sheet so the popup
+    /// keeps its `window.opener` link and can close itself when done.
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+        guard !isClosed, !isCancelled, !isDismissed else { return nil }
+        let host = popupController ?? presentedController
+        guard let host, host.presentingViewController != nil || host.presentedViewController != nil else {
+            return nil
         }
-        return nil
+        let child = WKWebView(frame: .zero, configuration: configuration)
+        child.uiDelegate = self
+        child.navigationDelegate = self
+        child.customUserAgent = Self.safariUserAgent
+        child.translatesAutoresizingMaskIntoConstraints = false
+
+        let controller = UIViewController()
+        controller.view.backgroundColor = .systemBackground
+        controller.modalPresentationStyle = .pageSheet
+
+        let closeButton = UIButton(type: .system)
+        closeButton.setTitle("Close", for: .normal)
+        closeButton.titleLabel?.font = UIFont.preferredFont(forTextStyle: .body)
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.addTarget(self, action: #selector(popupCloseTapped), for: .touchUpInside)
+
+        let header = UIView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(closeButton)
+        controller.view.addSubview(header)
+        controller.view.addSubview(child)
+
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.topAnchor),
+            header.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor),
+            header.heightAnchor.constraint(equalToConstant: 44),
+            closeButton.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            closeButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            child.topAnchor.constraint(equalTo: header.bottomAnchor),
+            child.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor),
+            child.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor),
+            child.bottomAnchor.constraint(equalTo: controller.view.bottomAnchor)
+        ])
+
+        popupWebView = child
+        popupController = controller
+        host.present(controller, animated: true)
+        return child
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        guard webView === popupWebView else { return }
+        dismissPopup()
+    }
+
+    @objc private func popupCloseTapped() {
+        dismissPopup()
+    }
+
+    private func dismissPopup() {
+        guard popupWebView != nil || popupController != nil else { return }
+        popupWebView?.uiDelegate = nil
+        popupWebView?.navigationDelegate = nil
+        popupWebView?.stopLoading()
+        popupWebView = nil
+        if let controller = popupController {
+            if controller.presentingViewController != nil {
+                controller.dismiss(animated: true)
+            }
+        }
+        popupController = nil
     }
 
     // MARK: WKNavigationDelegate
