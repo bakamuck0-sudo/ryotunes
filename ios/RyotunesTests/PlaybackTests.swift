@@ -1069,9 +1069,11 @@ final class PlaybackControllerTests: XCTestCase {
         // Short tracks clear once half the track has played.
         XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 0.05, duration: 0.25))
         XCTAssertTrue(PlaybackController.hasMadeMeaningfulProgress(seconds: 0.125, duration: 0.25))
-        // The half-duration rule is capped at 30 s.
-        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 29.9, duration: 60))
-        XCTAssertTrue(PlaybackController.hasMadeMeaningfulProgress(seconds: 30, duration: 60))
+        // Long tracks rely on the 5 s rule (the half-duration rule only
+        // matters for short tracks, capped at 30 s).
+        XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 5.0, duration: 60))
+        XCTAssertTrue(PlaybackController.hasMadeMeaningfulProgress(seconds: 5.25, duration: 60))
+        XCTAssertTrue(PlaybackController.hasMadeMeaningfulProgress(seconds: 29.9, duration: 60))
         // Unknown duration relies on the 5 s rule only.
         XCTAssertFalse(PlaybackController.hasMadeMeaningfulProgress(seconds: 3, duration: 0))
         XCTAssertTrue(PlaybackController.hasMadeMeaningfulProgress(seconds: 6, duration: 0))
