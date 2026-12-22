@@ -1052,10 +1052,10 @@ final class SoundCloudTests: XCTestCase {
         XCTAssertEqual(SoundCloudProvider.decodeSearchToken(encoded), token)
         XCTAssertNil(SoundCloudProvider.decodeSearchToken(""))
         XCTAssertNil(SoundCloudProvider.decodeSearchToken("!!!not-base64!!!"))
-        let wrongKind = try XCTUnwrap(SoundCloudProvider.encodeSearchToken(
-            SoundCloudSearchToken(kind: "albums", query: "x", offset: 0)
-        ))
-        XCTAssertNil(SoundCloudProvider.decodeSearchToken(wrongKind))
+        let wrongKindToken = SoundCloudSearchToken(kind: "albums", query: "x", offset: 0)
+        let wrongKind = try XCTUnwrap(SoundCloudProvider.encodeSearchToken(wrongKindToken))
+        // The codec is generic; `searchMore` rejects non-track kinds below.
+        XCTAssertEqual(SoundCloudProvider.decodeSearchToken(wrongKind), wrongKindToken)
 
         let settings = try makeSettings()
         try seedClientID(settings)
