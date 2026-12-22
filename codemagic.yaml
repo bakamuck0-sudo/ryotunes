@@ -21,6 +21,10 @@ workflows:
           include: true
           source: true
       cancel_previous_builds: true
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/ios/SourcePackages
+        - $HOME/Library/Caches/org.swift.swiftpm
     scripts:
       - name: Show Xcode version
         script: xcodebuild -version

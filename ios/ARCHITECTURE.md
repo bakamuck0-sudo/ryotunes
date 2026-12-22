@@ -362,3 +362,154 @@ struct TrackStreamResolver: Sendable {
 - providers (@fixer): Core/Providers/**, RyotunesTests/SoundCloudTests.swift, ios/PERSISTENCE.md
 - playback (@fixer): Core/Playback/**, App/AppEnvironment.swift, RyotunesTests/PlaybackTests.swift
 - design (@designer): UI/SearchView.swift (+ UI copy polish), ios/DESIGN.md
+
+## Pass 3 contract — SoundCloud sign-in + YouTube Music
+
+Scope: SoundCloud account sign-in (WKWebView cookie → `soundcloud_auth`, personal
+requests, likes/library, rate), YouTube Music guest provider (InnerTube WEB_REMIX,
+visitorData, JS cipher via JavaScriptCore, audio/mp4 streams, search/home/playlist/
+artist/related), and the UI surfaces those unlock (real Home shelves, playlist &
+artist pages, Search provider switch, SoundCloud sign-in in Settings).
+
+### SoundCloud auth (ios/Ryotunes/Core/Providers/SoundCloud/)
+
+```swift
+struct SoundCloudAuth: Codable, Equatable, Sendable {
+    let accessToken: String
+    let clientID: String
+    let expiresAt: Date
+    let username: String
+    let userID: String
+    let subject: String?
+}
+```
+Stored as JSON in settings key `soundcloud_auth` (same shape as Go minus `source`).
+
+```swift
+@MainActor @Observable final class SoundCloudAuthController {
+    private(set) var auth: SoundCloudAuth?
+    var isSignedIn: Bool { auth != nil }
+    var username: String? { auth?.username }
+    init(settings: SettingsStore)                       // loads soundcloud_auth
+    func validAuth() -> SoundCloudAuth?                 // nil when expired (30 s margin)
+    func signIn() async throws                          // WKWebView sheet → cookie → prove → store
+    func signOut()                                      // clears key + soundcloud.com cookies
+    func handleRejected()                               // 401/403 from personal call → clear
+    // test seam: init(settings:) + func adopt(_ auth: SoundCloudAuth)
+}
+```
+`signIn()` presents a `UIViewController` hosting a `WKWebView` (WebKit, `WKWebsiteDataStore.default()`)
+loading `https://soundcloud.com/signin`; polls `httpCookieStore.getAllCookies()` for
+`oauth_token` (domain contains `soundcloud.com`), decodes JWT payload (base64url:
+`exp`, `client_id`/`azp`, `sub`), proves with `GET /me?client_id=<cid>` +
+`Authorization: OAuth <token>`, stores `SoundCloudAuth`, dismisses. User cancel /
+dismiss → `CancellationError`. 5 min timeout → `ProviderError.offline`. Finds the
+top-most presented view controller itself (no arguments).
+
+`SoundCloudClient` changes:
+- `init(clientID:session:auth:onAuthRejected:)` where `auth: @escaping @Sendable () async -> SoundCloudAuth?`
+  and `onAuthRejected: @escaping @Sendable () async -> Void` (defaults: nil/{} so existing tests compile).
+- `get(_:query:personal:)` — when `personal` or a valid (unexpired) auth exists, send
+  `Authorization: OAuth <accessToken>`; expired token omitted from public requests.
+  401/403: public (no token sent) → invalidate client_id + rediscover + retry once;
+  with token (personal or attached) → `onAuthRejected()` + throw `.signInRequired`.
+- `resolveStream`: send Authorization when valid auth exists (Go+ `hq` transcodings);
+  keep hq > sq preference.
+- `rate(trackID:rating:)`: `.liked` → PUT `/users/{me}/track_likes/{id}`, `.none` → DELETE,
+  `.disliked` → throw `.unsupported`; `me` from auth userID.
+- `library()`: requires valid auth (else `.signInRequired`): `/me` → userID,
+  `/users/{me}/likes?limit=50` (follow `next_href`, cap 10 pages) → likedTracks,
+  `/users/{me}/playlists?limit=50` → split by `is_album` into albums/playlists BrowseItems.
+  `SoundCloudProvider.library()` throws `.signInRequired` when signed out (update the
+  pass-2 test that expected `.empty`).
+- `SoundCloudProvider` gains `init(settings: SettingsStore? = nil, session: URLSession? = nil,
+  auth: (@Sendable () async -> SoundCloudAuth?)? = nil, onAuthRejected: (@Sendable () async -> Void)? = nil)`;
+  existing `SoundCloudProvider(settings:session:)` and `init(client:)` keep working.
+
+`AppEnvironment` gains `let soundCloudAuth: SoundCloudAuthController` and registers
+`[SoundCloudProvider(settings: settings, auth: { [weak auth] in auth?.validAuth() }, onAuthRejected: { ... }),
+YouTubeProvider(settings: settings)]`.
+
+### YouTube Music (ios/Ryotunes/Core/Providers/YouTube/)
+
+Guest only (sign-in deferred to pass 4): `library()` throws `.signInRequired`,
+`rate()` throws `.signInRequired`. Go reference: `internal/provider/youtube/*`.
+
+- `YouTubeClient.swift` (actor): `POST https://music.youtube.com/youtubei/v1/<endpoint>?prettyPrint=false`,
+  WEB_REMIX client (`clientName: "WEB_REMIX"`, `clientVersion: "1.20260213.01.00"`,
+  `gl: "US"`, `hl: "en"`, `visitorData`), headers `X-YouTube-Client-Name: 67`,
+  `X-YouTube-Client-Version`, `X-Goog-Visitor-Id`, `Origin`/`Referer: https://music.youtube.com`,
+  browser UA; `visitorData` from `GET https://music.youtube.com/sw.js_data` (strip `)]}'`,
+  JSON `root[0][2]` first string starting `Cgt`/`Cgs`), cached in settings key
+  `youtube_visitor_data` (5 min refresh cooldown, heal once on bot-gate);
+  retries 3× on 5xx/429; error mapping like SoundCloud (`.offline`, `.notFound`, `.http`).
+  No `key=` query parameter.
+- `YouTubeCipher.swift`: fetch `https://www.youtube.com/iframe_api` → regex
+  `player\\?/([0-9A-Za-z_-]+)` → `https://www.youtube.com/s/player/<hash>/player_ias.vflset/en_GB/base.js`;
+  cache JS under `LocalPaths.dataRoot/CipherCache/` (6 h TTL, invalidate + retry once);
+  extract `signatureTimestamp` (`signatureTimestamp|sts"?:=(\d{4,})`), sig function name
+  and n function name (Go regexes in `cipher.go`), evaluate helpers + function in
+  `JSContext` (JavaScriptCore), `sig(_:)` / `n(_:)` transforms; pure helpers testable.
+- `YouTubeModels.swift` + parser: ordered JSON walk (`musicResponsiveListItemRenderer`,
+  `playlistPanelVideoRenderer`, `musicTwoRowItemRenderer`, `musicCardShelfRenderer`,
+  `musicCarouselShelfRenderer`, `musicShelfRenderer`, `chipCloudChipRenderer`).
+  `Track.id` = raw videoId (no prefix, matching Go `ProviderOf` default), `source = .youtube`,
+  artists from `UC…` runs (artistID first), album/albumID from `MPRE…`/`OLAK…` runs,
+  duration parsed from `m:ss`/`h:mm:ss`, thumbnail = largest of the renderer's own
+  thumbnails (yt3/googleusercontent upgraded to `=w544-h544-l90-rj` for covers),
+  filter `IsVideo` rows out of search/home/artist/next.
+- `YouTubeProvider.swift`: `final class YouTubeProvider: MusicProvider, Sendable`,
+  `init(settings: SettingsStore? = nil, session: URLSession? = nil)` (+ injectable client for tests).
+  - `home()`: `browse {browseId:"FEmusic_home"}` → shelves.
+  - `search(_:kind:offset:limit:)`: `search {query, params}` with Go's encoded params
+    (songs `EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D`, albums `EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D`,
+    artists `EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D`, playlists `EgeKAQQoAEABagoQAxAEEAoQCRAF`);
+    ignore offset/limit; `next` = first continuation token; `searchMore(token)`.
+  - `track(id:)`: `player {videoId}` → videoDetails (title/author/lengthSeconds/thumbnail).
+  - `playlist(id:)`: prepend `VL` if missing; drop rows with `setVideoId == "to_be_updated_by_client"`;
+    retry blank page up to 4× (~400 ms·attempt); title/subtitle/thumbnail from header.
+  - `artist(id:)`: `browse {browseId: id}` → topTracks (filtered) + albums/playlists from shelves.
+  - `related(trackID:)`: `next {videoId, playlistId: "RDAMVM"+id, isAudioOnly: true}` filtered.
+  - `resolveStream(_:)`: `player` endpoint with client chain `[VISIONOS, ANDROID_VR_1_65_10,
+    ANDROID_VR_1_43_32]` (Go client table `clients.go`), body `{videoId, contentCheckOk: true,
+    racyCheckOk: true, playbackContext:{contentPlaybackContext:{html5Preference:"HTML5_PREF_WANTS",
+    signatureTimestamp: sts}}}`; `playabilityStatus` bot-gate (`LOGIN_REQUIRED` + reason contains
+    "not a bot") → refresh visitorData once + retry; choose `audio/mp4` `mp4a` (141 > 140 > 139)
+    before opus; `url` or `signatureCipher`/`cipher` (decipher sig, append `signature`/`sp`,
+    transform `n`); fallback `streamingData.hlsManifestUrl`; `StreamInfo(url, headers: [Origin,
+    Referer, User-Agent: clientUA], codec: "aac", expiresAt: parsed from URL `expire` param)`.
+  - `library()` / `rate()` throw `.signInRequired`; `searchMore` etc. per contract.
+- `YouTubeTests.swift`: inline JSON fixtures for search/playlist/artist/home/next parsing,
+  duration/thumbnail helpers, format selection (mp4a preferred over opus), expiry parsing,
+  `VL` normalization, cipher excerpt (copy `internal/provider/youtube/testdata/player_excerpt.js`
+  into `ios/RyotunesTests/Fixtures/player_excerpt.js` if it fits, or inline a small JS snippet),
+  bot-gate mapping, client error mapping with URLProtocol stub.
+
+### UI (ios/Ryotunes/UI/, Design/)
+
+- **Search**: provider switch (Lithic chips: SoundCloud / YouTube) driving
+  `env.providers.provider(for:)`; copy and empty/error states follow the chosen provider.
+- **Home**: real shelves: load `provider.home()` for SoundCloud and YouTube
+  concurrently (`async let`), render horizontal Lithic shelves of `BrowseItem`s
+  (artwork, title, subtitle); `song` items play; `playlist`/`album` items open
+  `PlaylistDetailView`; `artist` items open `ArtistDetailView`. Loading seal, per-provider
+  error state (don't hide the other provider's shelves), empty state when no providers.
+- **PlaylistDetailView / ArtistDetailView** (new): push in a NavigationStack inside the
+  Home/Search place (or full-screen cover — designer's call, must feel Lithic): header
+  (artwork, title, subtitle), Play all plaque, track rows (`LithicTrackRow` reused:
+  tap plays page tracks from index, context menu Play / Play next / Add to queue),
+  `ArtistDetailView` shows top tracks + albums/playlists shelves that push further.
+  Loading/error/empty states. Load via `provider.playlist(id:)` / `provider.artist(id:)`
+  where provider = `env.providers.provider(forTrack:)` / `provider(for:)`.
+- **Settings**: SoundCloud account row: signed out → "Sign in to SoundCloud" plaque
+  calling `Task { try await env.soundCloudAuth.signIn() }` (show progress, error dialog on
+  failure, placard on success); signed in → username + "Sign out" calling `signOut()`.
+  Library stats unchanged. Update `ios/DESIGN.md`.
+
+### Pass 3 lanes (disjoint scopes)
+
+- soundcloud-auth (@fixer): Core/Providers/SoundCloud/**, RyotunesTests/SoundCloudTests.swift,
+  App/AppEnvironment.swift
+- youtube (@fixer): Core/Providers/YouTube/**, RyotunesTests/YouTubeTests.swift (+ Fixtures)
+- design (@designer): UI/**, Design/**, ios/DESIGN.md
+- PERSISTENCE.md: keys `soundcloud_auth`, `youtube_visitor_data` documented by the orchestrator.

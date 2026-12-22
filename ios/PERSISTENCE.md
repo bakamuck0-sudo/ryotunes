@@ -127,7 +127,8 @@ the row.
 | `provider` | `youtube`, `soundcloud`, `tidal`, `spotify`, `radio`, `local` | `youtube` | Active catalogue provider. |
 | `appearance` | `system`, `light`, `dark` (reserved for the UI lane) | `system` | Interface appearance preference. |
 | `soundcloud_client_id` | 32-character alphanumeric string (`^[A-Za-z0-9]{32}$`) | absent (discovered on demand) | SoundCloud guest `client_id` cache (`SoundCloudClientID`, pass 2). Cleared by `invalidate()` on 401/403; the public fallback id is never persisted. |
-| `soundcloud_auth` | JSON object (reserved for pass 3) | absent | Reserved for the SoundCloud sign-in blob; **not written in pass 2**. |
+| `soundcloud_auth` | JSON object (`SoundCloudAuth`: `accessToken`, `clientID`, `expiresAt`, `username`, `userID`, `subject`) | absent | SoundCloud sign-in blob written by `SoundCloudAuthController` (pass 3); cleared on sign-out or a rejected token. |
+| `youtube_visitor_data` | opaque string (`Cgt…` / `Cgs…`) | absent | YouTube Music InnerTube `visitorData` cache (`YouTubeClient`, pass 3); refreshed on a 5-minute cooldown or on bot-gate heal. |
 
 Any additional key introduced by a later pass or another lane must be added to
 this table. Keys from `docs/PERSISTENCE.md` that belong to Linux-only features
@@ -272,3 +273,12 @@ discovered API client id in the `settings` table. Sign-in is deferred to pass 3.
 
 Pass 2 adds no new tables and no new GRDB migration; both keys live in the
 existing `settings` key/value table.
+
+## Pass 3 settings keys
+
+| Key | Type / values | Written by | Notes |
+|---|---|---|---|
+| `soundcloud_auth` | JSON object `{"accessToken", "clientID", "expiresAt", "username", "userID", "subject"}` (`SoundCloudAuth`, JSONEncoder default date encoding) | `SoundCloudAuthController` (`Core/Providers/SoundCloud/SoundCloudAuth.swift`) | Written after the WKWebView sign-in proves the `oauth_token` cookie via `GET /me`; read on launch; cleared by `signOut()` or `handleRejected()` (401/403 on a personal request). |
+| `youtube_visitor_data` | opaque visitor string from `music.youtube.com/sw.js_data` | `YouTubeClient` (`Core/Providers/YouTube/YouTubeClient.swift`) | InnerTube `visitorData`; sent as `context.client.visitorData` and `X-Goog-Visitor-Id`. Refreshed at most every 5 minutes and healed once on a bot-gate response. |
+
+Pass 3 adds no new tables and no new GRDB migration.
