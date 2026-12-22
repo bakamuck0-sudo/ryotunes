@@ -210,7 +210,8 @@ enum YTFormatSelector {
     static func isMP4A(_ format: YTPlayerFormat) -> Bool {
         let mime = format.mimeType.lowercased()
         if mime.contains("opus") || mime.contains("webm") { return false }
-        return mime.contains("audio/mp4") || mime.contains("mp4a")
+        if mime.hasPrefix("video/") { return false }
+        return mime.contains("audio/mp4") || mime.contains("mp4a") || mime.contains("mp4")
     }
 
     static func itagRank(_ itag: Int) -> Int {
