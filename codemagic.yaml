@@ -30,14 +30,13 @@ workflows:
           set -euo pipefail
           curl -fsSL -o "$CM_BUILD_DIR/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
           unzip -q -o "$CM_BUILD_DIR/xcodegen.zip" -d "$CM_BUILD_DIR/xcodegen"
-          echo "export PATH=\"$CM_BUILD_DIR/xcodegen/xcodegen/bin:\$PATH\"" >> "$CM_ENV"
           "$CM_BUILD_DIR/xcodegen/xcodegen/bin/xcodegen" --version
 
       - name: Generate Xcode project
         script: |
           set -euo pipefail
           cd ios
-          xcodegen generate
+          "$CM_BUILD_DIR/xcodegen/xcodegen/bin/xcodegen" generate
 
       - name: Resolve Swift packages
         script: |
@@ -70,15 +69,16 @@ workflows:
           print(candidates[0][2])
           ')
           echo "Selected simulator UDID: $UDID"
-          echo "export SIM_UDID=$UDID" >> "$CM_ENV"
+          echo "$UDID" > "$CM_BUILD_DIR/ios/.sim_udid"
 
       - name: Run unit tests on simulator
         script: |
           set -euo pipefail
+          UDID=$(cat "$CM_BUILD_DIR/ios/.sim_udid")
           xcodebuild \
             -project "$XCODE_PROJECT" \
             -scheme "$XCODE_SCHEME" \
-            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -destination "platform=iOS Simulator,id=$UDID" \
             -derivedDataPath ios/build \
             -clonedSourcePackagesDirPath "$SPM_CACHE_DIR" \
             CODE_SIGNING_ALLOWED=NO \
@@ -131,7 +131,8 @@ workflows:
         script: |
           set -euo pipefail
           APP="ios/build/Build/Products/Debug-iphonesimulator/Ryotunes.app"
-          if [ -z "${SIM_UDID:-}" ] || [ ! -d "$APP" ]; then
+          SIM_UDID=$(cat ios/.sim_udid 2>/dev/null || true)
+          if [ -z "$SIM_UDID" ] || [ ! -d "$APP" ]; then
             echo "Simulator app or UDID missing; skipping screenshot"
             exit 0
           fi
