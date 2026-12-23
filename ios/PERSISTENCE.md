@@ -382,3 +382,13 @@ ALTER TABLE plays ADD COLUMN listened_ms INTEGER NOT NULL DEFAULT 0;
 | `lyrics_word_by_word` | `"true"` / `"false"` | `true` | NowPlaying lyrics view (`LyricsKaraoke` per-word highlight) and Settings "Word by word" toggle. |
 | `search_recents` | JSON array of strings (max 8, newest first, whitespace-normalized, case-insensitive dedupe) | `[]` | `SearchRecents` / SearchView recent searches; corrupt JSON reads as empty. |
 | `equalizer_presets_json` | JSON `{"version":1,"presets":[{name, builtin?, preamp, bands:[...]}]}` (Go `EQPreset` shape; `builtin` omitted/false for user presets) | no user presets | `EqualizerController` (`savePreset`, `deletePreset`, `importProfile`). Built-in names (case-insensitive) are rejected; a non-nil key with corrupt JSON/unknown version blocks preset writes ("Stored equalizer preset data is unsupported and was left untouched.") and is left untouched. |
+
+## Pass 9 — phone remote pairing
+
+No new tables and no new GRDB migration. Settings key added in pass 9:
+
+| Key | Type / values | Default when absent | Consumer |
+|---|---|---|---|
+| `remote_pairing` | JSON `{"name": String, "host": String, "port": Int, "token": String}` | absent (unpaired) | `RemoteController` (`Core/Remote/RemoteController.swift`). Persists the paired computer's Bonjour service name (or manual host), port, display name and pairing token returned by the desktop `remote_pair`; cleared on `unauthorized` or `forget()`. Token is a 64-char hex secret from the desktop; never logged. |
+
+The desktop Go app stores its own `remote_control`, `remote_port` (renderer-visible), `remote_code` and `remote_token` (daemon-only) in its `settings` table (see `docs/PERSISTENCE.md`).

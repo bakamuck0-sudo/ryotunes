@@ -26,6 +26,9 @@ final class AppEnvironment {
     /// then completed downloads, then the provider registry.
     let streamResolver: TrackStreamResolver
     let playback: PlaybackController
+    /// Phone-remote controller (pass 9): discovers and controls Ryotunes on
+    /// the computer over the local network. Audio stays on the computer.
+    let remote: RemoteController
 
     /// Builds the store graph, reloads the library from disk/SQLite and restores
     /// the persisted playback queue in a paused state.
@@ -155,6 +158,16 @@ final class AppEnvironment {
             equalizer: equalizer
         )
         self.playback = playback
+        // Phone remote (pass 9): audio plays on the computer, so a successful
+        // connection pauses local playback to avoid double audio.
+        let remote = RemoteController(settings: settings)
+        remote.pauseLocal = { [playback] in
+            if playback.isPlaying {
+                playback.togglePlayPause()
+            }
+        }
+        self.remote = remote
+
         // Counted plays land in local history; HistoryStore is Sendable and
         // skips radio/empty ids itself.
         playback.onTrackPlayed = { [history] track in history.record(track) }

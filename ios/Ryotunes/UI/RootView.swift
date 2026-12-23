@@ -3,14 +3,16 @@ import Foundation
 
 // MARK: - Places
 
-/// The five places of the iPhone shell, numbered as on the desktop sheet
+/// The six places of the iPhone shell, numbered as on the desktop sheet
 /// (docs/DESIGN.md "Numbering and glosses"): Home 00, Library 01, Radio 02,
-/// Settings 05, Search 06. The gloss is the real Japanese word for the place.
+/// Computer 03, Settings 05, Search 06. The gloss is the real Japanese word
+/// for the place.
 enum LithicPlace: String, CaseIterable, Identifiable {
     case home
     case search
     case library
     case radio
+    case remote
     case settings
 
     var id: String { rawValue }
@@ -21,6 +23,7 @@ enum LithicPlace: String, CaseIterable, Identifiable {
         case .search: return "Search"
         case .library: return "Library"
         case .radio: return "Radio"
+        case .remote: return "Computer"
         case .settings: return "Settings"
         }
     }
@@ -30,6 +33,7 @@ enum LithicPlace: String, CaseIterable, Identifiable {
         case .home: return "00"
         case .library: return "01"
         case .radio: return "02"
+        case .remote: return "03"
         case .settings: return "05"
         case .search: return "06"
         }
@@ -40,6 +44,7 @@ enum LithicPlace: String, CaseIterable, Identifiable {
         case .home: return "表紙"
         case .library: return "書庫"
         case .radio: return "放送"
+        case .remote: return "接続"
         case .settings: return "設定"
         case .search: return "検索"
         }
@@ -59,6 +64,7 @@ enum LithicPlace: String, CaseIterable, Identifiable {
         case .search: return "magnifyingglass"
         case .library: return "music.note.list"
         case .radio: return "dot.radiowaves.left.and.right"
+        case .remote: return "desktopcomputer"
         case .settings: return "gearshape"
         }
     }
@@ -70,6 +76,7 @@ enum LithicPlace: String, CaseIterable, Identifiable {
         case .search: return "magnifyingglass"
         case .library: return "music.note.list"
         case .radio: return "dot.radiowaves.left.and.right"
+        case .remote: return "desktopcomputer"
         case .settings: return "gearshape.fill"
         }
     }
@@ -78,13 +85,13 @@ enum LithicPlace: String, CaseIterable, Identifiable {
         Self.allCases.firstIndex(of: self) ?? 0
     }
 
-    /// The ruler marker's place among the five: 0 for Home, 1 for the last place.
+    /// The ruler marker's place among the six: 0 for Home, 1 for the last place.
     var markerProgress: CGFloat {
         let last = max(Self.allCases.count - 1, 1)
         return CGFloat(index) / CGFloat(last)
     }
 
-    /// "P 02/05": the place's position among the five, as the masthead gives a
+    /// "P 02/06": the place's position among the six, as the masthead gives a
     /// page's place among all pages.
     var position: String {
         String(format: "P %02d/%02d", index + 1, Self.allCases.count)
@@ -181,6 +188,8 @@ struct RootView: View {
                 LibraryView()
             case .radio:
                 RadioView(onOpenLibrary: { select(.library) })
+            case .remote:
+                RemoteView()
             case .settings:
                 SettingsView()
             }
@@ -230,7 +239,7 @@ struct RootView: View {
 /// The masthead over the sheet (components/sheet/Masthead.qml): the page
 /// number "§ 01" in `sel`, the place in spaced capitals `fg2`, its gloss in
 /// `fg3`, and the position at the far edge, with the tick ruler 2 below.
-/// The ruler's accent marker shows which of the five places is open.
+/// The ruler's accent marker shows which of the six places is open.
 struct MastheadBar: View {
     let place: LithicPlace
 
@@ -260,10 +269,12 @@ struct MastheadBar: View {
 
 // MARK: - Bottom navigation
 
-/// The five places on the window's paper under a hairline (chrome/bottomnav.go):
+/// The six places on the window's paper under a hairline (chrome/bottomnav.go):
 /// the open place wears the travelling cut-8 selection wash and its filled
 /// glyph in `sel`, with its label in `fg`; the others rest in `fg3`. Every
-/// tile is 48 pt tall inside the 56 pt bar, well over the 44 pt target.
+/// tile is 48 pt tall inside the 56 pt bar, well over the 44 pt target; the
+/// six labels share the width equally and shrink to fit ("Computer" is the
+/// widest) instead of wrapping or clipping on a 375 pt screen.
 struct LithicBottomBar: View {
     let selection: LithicPlace
     let onSelect: (LithicPlace) -> Void
@@ -306,7 +317,8 @@ struct LithicBottomBar: View {
                 .textCase(.uppercase)
                 .tracking(1.1)
                 .lineLimit(1)
-                .minimumScaleFactor(0.75)
+                .minimumScaleFactor(0.65)
+                .allowsTightening(true)
                 .foregroundStyle(selected ? theme.colors.fg : theme.colors.fg3)
         }
         .frame(maxWidth: .infinity)

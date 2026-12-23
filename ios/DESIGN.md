@@ -109,6 +109,26 @@ pieces are `Design/LithicInsights.swift` (`InsightCopy`, `LithicBarChart`,
 extended `LithicAddToPlaylistPicker`. The new pass 8 subsections in section 4
 and the pass 8 risks in section 6 record the screens, copy and risks.
 
+Pass 9 adds the Computer place (03 接続) for controlling Ryotunes on a
+computer over the local network (`UI/RemoteView.swift` and the new
+`UI/Remote*.swift` files). It is the sixth place in the bottom bar and the
+first place that drives another device: audio stays on the computer and the
+iPhone mirrors its state. Unpaired, it lists Bonjour-discovered computers,
+asks for the pairing code in a Lithic prompt, and offers the manual host,
+port (8765) and code form; connecting, failed and unauthorized states use the
+existing slabs and copy. Connected, the dashboard shows the computer's name
+and "Playing on <name>", a Now Playing slab (cover, title, artists, album,
+seek, shuffle, previous, gold play/pause, next, repeat, stop after current,
+volume, refresh), the Up next queue (tap to play, long press to remove,
+Reorder cover using `moveInQueue`, Clear queued songs), Search (kind chips
+Tracks / Albums / Artists / Playlists) and the computer's Home shelves;
+playlist, album and artist cards push remote detail pages with "Play all",
+track rows that play on the computer, an album "Save album" toggle and artist
+top songs and shelves. No shared `Design/` component changed; the remote
+pieces live in `UI/RemoteSupport.swift` and the new `Remote*.swift` screens.
+The pass 9 subsection in section 4 and the pass 9 risks in section 6 record
+the screens, copy and risks.
+
 ## 1. What was ported and from where
 
 ### Tokens (`Design/LithicTokens.swift`)
@@ -456,20 +476,24 @@ Library, Settings, Search and Radio.
 
 ## 3. The shell (`UI/RootView.swift`)
 
-- **Places**: Home 00 表紙, Library 01 書庫, Radio 02 放送, Settings 05 設定,
-  Search 06 検索, with the desktop's numbering. Now Playing is 07 再生.
+- **Places**: Home 00 表紙, Library 01 書庫, Radio 02 放送, Computer 03 接続,
+  Settings 05 設定, Search 06 検索, with the desktop's numbering. Now Playing
+  is 07 再生. The bottom bar order is Home, Search, Library, Radio, Computer,
+  Settings.
 - **Masthead**: `§ 01` in `sel`, "Ryotunes / Library" in spaced capitals
-  `fg2`, the gloss in `fg3`, `P 02/05` at the far edge, then the tick ruler.
-  The ruler's 24 x 3 `sel` marker shows which of the five places is open
+  `fg2`, the gloss in `fg3`, `P 03/06` at the far edge, then the tick ruler.
+  The ruler's 24 x 3 `sel` marker shows which of the six places is open
   (0 for Home, 1 for Settings), easing 120 ms on OutCubic when the place
   changes. This is the phone reading of the Hub's scroll marker.
 - **Registration sheet** under the whole shell; pages are bare paper on it.
 - **Bottom navigation** (`LithicBottomBar`): 56 pt bar under a vein hairline;
-  five 48 pt tiles inside a 4 pt inset; the open place wears the cut-8
+  six 48 pt tiles inside a 4 pt inset; the open place wears the cut-8
   selection wash (matched-geometry, so it travels over 240 ms OutCubic), its
   filled glyph in `sel` and its label in `fg`; the rest are `fg3`. Labels are
-  mono capitals with 1.1 tracking. Each button is labelled for VoiceOver and
-  carries `.isSelected` when open.
+  mono capitals with 1.1 tracking, `lineLimit(1)`, `minimumScaleFactor(0.65)`
+  and tightening allowed, so the six titles share the width equally and
+  "Computer" fits on a 375 pt screen without wrapping or clipping. Each
+  button is labelled for VoiceOver and carries `.isSelected` when open.
 - **Content**: a `switch` over the place inside a `Group` keyed by `.id(place)`
   with a fade + 14 pt slide-in on OutCubic (fade only under reduced motion).
   Pages are not kept alive across switches.
@@ -500,7 +524,13 @@ Library, Settings, Search and Radio.
   until pass 7, so Search kept no stack of its own; pass 7 adds a third
   `NavigationStack` to Search for album, artist and playlist card results,
   using the same `path: [BrowseRoute]`, `BrowseDestinationView` and hidden bar
-  pattern. Because the stack's container paints
+  pattern. Pass 9 adds a fourth `NavigationStack` inside the Computer place
+  (`RemoteView`), whose path holds `RemoteRoute` values
+  (`.playlist(id:title:thumbnail:isAlbum:)` and
+  `.artist(id:title:thumbnail:)`); `RemoteRouteDestination` builds the remote
+  playlist/album and artist pages and hides the system bar, and an artist
+  page pushes further remote pages through the same path. Because the stack's
+  container paints
   an opaque system background over RootView's sheet, the roots (`homeScroll`,
   `libraryScroll`, `searchScroll`) and every destination carry
   `.lithicPaperBackground()` (see
@@ -1867,6 +1897,129 @@ absent the title block is unchanged.
   tracks.count)`, pull to refresh and after a delete or an add-to-playlist
   cover.
 
+### Computer (pass 9)
+
+The Computer place (`03 接続`) controls Ryotunes on a computer over the local
+network. Audio stays on the computer; the iPhone sends commands and mirrors
+the computer's state through `env.remote` (`RemoteController`).
+
+- **Unpaired (`RemoteUnpairedView`)**: page head "Computer", lead "Control
+  playback on your computer from this iPhone. Audio stays on the computer.",
+  spec strip `State` (Searching / Connecting / Not connected / Pair again),
+  and the exact instruction "Open Ryotunes on your computer, turn on Phone
+  remote in Settings, then enter the code shown there."
+  - "Saved computer" (shown only when a pairing is stored and the place is
+    idle or searching): a slab with the computer's name, "Paired on this
+    iPhone", "Reconnect" (accessibility "Reconnect to <name>", calls
+    `connectSaved()`) and "Forget" (confirm dialog, then `forget()` and
+    discovery restarts).
+  - "On your network": discovered computers as 60 pt rows (desktop glyph,
+    name, "Tap to pair", chevron); tapping opens the Lithic prompt
+    "Pair with <name>" (placeholder "Pairing code", gold "Pair") and calls
+    `pair(code:computer:)`. While searching with no results: `LithicLoadSlab`
+    "Looking for computers" and "Search again"; `.ready`/`.idle` with none:
+    slab "No computers found yet" and "Search again"; `.denied`:
+    `LithicErrorSlab` "Local network access is off" with "Search again" and
+    "Open Settings" (opens the app's settings page); `.failed`: error slab
+    "Could not search your network". With results while still browsing, a
+    lapis seal line "Still looking for computers".
+  - "Pair with a code": a slab with "If your computer doesn't appear above,
+    enter its network address and the pairing code.", fields Address
+    ("192.168.1.20 or studio.local"), Port (default "8765", digits only,
+    error "Port must be a number from 1 to 65535."), Pairing code
+    ("XXXX-XXXX", auto-grouped and uppercased), and the gold "Pair and
+    connect" plaque calling `connectManual(host:port:code:)`.
+  - Connecting: `LithicLoadSlab` "Connecting to <name>" and "Cancel"
+    (`disconnect()`). `.failed`: `LithicErrorSlab` "Could not connect" with
+    "Try again" (repeats the saved reconnect or the last pairing attempt),
+    and "Forget computer" when a pairing is saved. `.unauthorized`: error
+    slab "Pairing was not accepted" with "Pair again" (restarts discovery)
+    and the pairing sections below.
+  - On appear the place reconnects to a saved pairing (`connectSaved()`) or
+    starts Bonjour discovery; leaving the place stops discovery. The pairing
+    prompt is drawn as a local overlay on `RemoteUnpairedView` (RootView's
+    overlay centre cannot carry text prompts).
+- **Connected (`RemoteDashboardView`)**: head "Computer", lead "Playing on
+  <name>. Audio comes out of the computer.", facts `State Connected`, `Queue
+  03`, `Volume 80%`; the trailing controls are a quiet refresh glyph (lapis
+  working seal while `refreshSnapshot()` runs) and a quiet ellipsis menu
+  (Refresh, Disconnect, Forget computer). Pull to refresh asks the computer
+  for a new snapshot and Home feed.
+  - 01 "Now playing": a slab with the cover (88 pt), provider mark, title,
+    artists and album; `SeekBar` over `position`/`duration` (seeks through
+    `seek(to:)`); the transport row (shuffle, previous, the one gold
+    play/pause, next, repeat cycling off/all/one); a vein hairline; the
+    stop-after chip ("Stop after this track" / "Keep playing after this
+    track"); and the volume row (speaker glyph, 0–100 `LithicSlider` with 5%
+    steps and a "NN percent" spoken value, tabular percentage; drags send
+    `setVolume` 120 ms after the last change). With nothing loaded: "Nothing
+    playing on <name>" and "Pick a song below and it plays on your computer."
+  - 02 "Up next": "From <source>" when the queue names its source; "Reorder"
+    and "Clear" plaques; rows show the ordinal or moving bars for the current
+    entry, 40 pt cover, title over artists and duration, tap to
+    `playQueueEntry(at:)`, long press a later row for "Remove from queue"
+    (`removeFromQueue(at:)`). "Clear" is disabled unless the queue holds
+    manually queued songs after the current one; confirming "Clear queued
+    songs?" calls `clearUpcoming()` and says "Removes the songs you queued
+    after the current one on <name>. Songs from the current playlist stay."
+    "Reorder" opens a full-screen cover (a transparent `List` in edit mode
+    whose rows carry `.onMove`, "Done" plaque, "Drag a song by its handle to
+    move it. The queue updates straight away."); each move updates the list
+    and calls `moveInQueue(from:to:)`, and a refusal puts the list back with
+    a jasper line.
+  - 03 "Search": `LithicSearchField` ("Search <name>"), kind chips Tracks,
+    Albums, Artists, Playlists; typing debounces 300 ms, submitting and kind
+    switches search at once through `search(_:kind:)`. Track results are
+    `RemoteTrackRow`s (tap plays the results as a queue from that row; long
+    press Play, Play next, Add to queue, Start radio). Album, artist and
+    playlist results are browse cards in an adaptive 132 pt grid. Idle line
+    "Type a song, album, artist or playlist to find it on <name>.",
+    "Searching <name>" slab, "No <kind> for “<query>”" empty state, and
+    "Search did not finish" error slab with retry.
+  - 04+ Home shelves: `home()` loads the computer's Home feed; a
+    `LithicProviderMark` kicker sits over `LithicBrowseShelf`s whose song
+    cards play with `play(track:)` (busy seal on the card) and whose album,
+    playlist and artist cards push `RemoteRoute` pages. While loading:
+    "Loading Home"; failure: "Could not load Home" with retry; empty:
+    "Nothing on <name>'s Home right now." with "Try again". A provider
+    change event reloads the feed.
+  - Last "Connection": facts Computer, Address (`host:port`, or "Found on
+    your network" for Bonjour, "Local network" when unknown), State
+    Connected; "Disconnect" (quiet, keeps the pairing) and "Forget computer"
+    (danger line, confirms first).
+- **Remote detail pages (`RemoteDetailViews.swift`)**: pushed inside the
+  Computer place's own stack with `LithicDetailBar` and the paper background.
+  Playlist/album pages load `playlist(id:)`/`album(id:)`, show
+  `LithicDetailHead` with facts Tracks and Time, a gold "Play all" plaque
+  (`playQueue(tracks:startIndex:0, sourceName:title)`), and `RemoteTrackRow`s
+  that play from the tapped index. Album pages also offer "Save album" /
+  "Saved" (heart, `setAlbumSaved(albumID:saved:)`) when the page is owned or
+  editable or the id is a YouTube Music album (`MPRE`, `OLAK5uy_`, `VL`); the
+  call is best-effort and the computer's error is shown if it cannot save.
+  Artist pages load `artist(id:)`, show the listener line, facts Top songs /
+  Albums / Playlists, "Play top songs" (`playQueue` of the top songs), top
+  songs as rows, and each section as a `LithicBrowseShelf` whose cards play
+  songs or push more remote pages. Loading, error with retry and empty states
+  use the shared slabs and empty state.
+- **Copy and feedback**: every action failure names what did not finish and
+  shows `env.remote.lastError` in a Lithic dialog when still connected; small
+  transport/volume failures use a placard; successes that add to the queue,
+  start radio, remove a row, clear queued songs or save an album raise
+  placards ("Playing next on <name>", "Added to the queue on <name>", "Radio
+  started on <name>", "Removed from the queue", "Cleared queued songs",
+  "Saved to library" / "Removed from your library"). Connection failures
+  switch the place to the unpaired error slabs instead of raising a dialog.
+- **Shared pieces**: `UI/RemoteSupport.swift` holds `RemoteCopy`,
+  `RemoteCode`, `RemoteBrowseMap` (wire browse item to `BrowseItem` /
+  `RemoteTrack` / `RemoteRoute`), `RemoteFeedback`, `RemoteActions`,
+  `RemoteTextField`, `RemoteRefreshButton`, `RemoteVolumeSlider` and
+  `RemoteTrackRow`. `RemoteRoute` is the Computer place's own route enum,
+  separate from `BrowseRoute` because the remote pages read from
+  `RemoteController`. `Design/` is unchanged: the place reuses the existing
+  heads, slabs, chips, slider, seek bar, transport controls, browse
+  cards/shelves, artwork view, prompt dialog, error/load slabs, empty state,
+  overlays and paper.
+
 ### Copy
 
 All strings are English, sentence case, second person, no em dashes, no
@@ -1899,7 +2052,7 @@ ios/Ryotunes/Design/
   LithicInsights.swift      InsightCopy, LithicBarChart, LithicChartAxis (pass 8)
   LithicPaper.swift         LithicPaperBackground + lithicPaperBackground() for pages inside a NavigationStack (pass 3)
 ios/Ryotunes/UI/
-  RootView.swift            LithicPlace, RootView, MastheadBar, LithicBottomBar
+  RootView.swift            LithicPlace (six places, including remote Computer 03), RootView, MastheadBar, LithicBottomBar
   HomeView.swift            HomeView (provider shelves, Jump back in, Picked for you, Your listening, NavigationStack), HomeNowPlayingCard
   BrowseRoute.swift         BrowseRoute (playlist/album, artist; localPlaylist + smartPlaylist pass 6; recap pass 8) + BrowseDestinationView shared by Home's, Search's and Library's stacks (pass 4, extended pass 6 and pass 8)
   PlaylistDetailView.swift  PlaylistDetailView (playlist and album pages; YouTube remove-from-playlist and Save album pass 8)
@@ -1914,6 +2067,12 @@ ios/Ryotunes/UI/
   SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsEqualizerSection, EqualizerBandRow, EqualizerFormat, SettingsLibrarySection, SettingsSoundCloudSection, SettingsTidalSection, SettingsYouTubeSection, TidalDeviceCodePanel
   SearchView.swift          SearchView (source and kind chips, track rows and browse-card grid, recent searches, suggestions, link handling, NavigationStack), SearchSpecStrip, RecentSearchRow, SuggestionRow
   RadioView.swift           RadioView (top stations, station search, StationRow; pass 5)
+  RemoteView.swift          RemoteView (Computer place root, NavigationStack over RemoteRoute, auto reconnect/discovery; pass 9)
+  RemoteUnpairedView.swift  RemoteUnpairedView, RemoteComputerRow (Bonjour list, pairing prompt, manual form, saved reconnect, connecting/failed/unauthorized; pass 9)
+  RemoteDashboardView.swift  RemoteDashboardView, RemoteNowPlayingSlab, RemoteQueueSection, RemoteQueueRow, RemoteQueueReorderView, RemoteReorderRow (connected dashboard, Now Playing, queue and reorder cover, connection slab; pass 9)
+  RemoteBrowseView.swift    RemoteSearchSection (search field, kind chips, debounced search, track/card results; pass 9)
+  RemoteDetailViews.swift   RemoteRouteDestination, RemotePlaylistDetailView, RemoteArtistDetailView (remote playlist/album/artist pages; pass 9)
+  RemoteSupport.swift       RemoteCopy, RemoteCode, RemoteBrowseMap, RemoteRoute, RemoteFeedback, RemoteActions, RemoteTextField, RemoteRefreshButton, RemoteVolumeSlider, RemoteTrackRow (pass 9)
 ios/DESIGN.md               this file
 ```
 
@@ -2740,3 +2899,141 @@ third-party packages. Points to watch on the first macOS build:
   item), `LithicAddToPlaylistPicker` (YouTube block and new-playlist rules),
   `BrowseRoute`/`BrowseDestinationView` (`.recap`), plus the new
   `LithicInsights.swift`, `UI/PlaylistActions.swift` and `UI/RecapView.swift`.
+
+### Pass 9 risks (written without a compiler)
+
+- **Parallel-lane APIs.** The pass 9 UI was written against the landed
+  `Core/Remote/**` files, not only the contract: `RemoteController` is
+  `@MainActor @Observable` with `connectionState`, `computerName`, `pairing`,
+  `nowPlaying`, `isPlaying`, `position`, `duration`, `volume`, `shuffle`,
+  `repeatMode`, `stopAfterCurrent`, `provider`, `queue`, `queueCurrentIndex`,
+  `queueSourceName`, `lastError`, `computers`, `discoveryState`, `isConnected`,
+  `isDiscovering`, `hasSavedPairing`; its actions return `Bool`
+  (`@discardableResult`, async) or the optional page/feed (`search`, `home`,
+  `playlist`, `album`, `artist`). `RemoteModels.swift` supplies
+  `RemoteTrack`, `RemoteBrowseItem`, `RemotePlaylistPage` (`owned`,
+  `sortMenu?.editable`), `RemoteArtistPage`, `RemoteSearchKind` and
+  `RemoteConnectionState` / `RemoteDiscoveryState`. Any rename there must be
+  mirrored in `UI/Remote*.swift` (`RemoteSupport.swift` is the shared layer).
+- **Discovery lifecycle and auto-reconnect.** `RemoteView.task` runs once per
+  place appearance: with a saved pairing it awaits `connectSaved()`, otherwise
+  it calls `startDiscovery()`. `RemoteUnpairedView.onAppear` starts discovery
+  only when the controller is `.idle` with no saved pairing (so a deliberate
+  Disconnect shows the "Saved computer" slab with Reconnect instead of
+  reconnecting at once); `onDisappear` stops discovery only while
+  `connectionState == .discovering`. Forget clears the pairing and restarts
+  discovery. Check in the simulator that (1) launch with a saved pairing
+  auto-connects, (2) a failed reconnect shows "Could not connect" with
+  "Try again" and "Forget computer", (3) `unauthorized` clears the pairing and
+  shows the error slab plus the pairing sections, (4) switching places during
+  discovery stops and restarts Bonjour without leaking, (5) Cancel while
+  connecting returns to the saved section or restarts discovery, and (6) the
+  pairing prompt dismisses before the connecting slab appears.
+- **Pairing prompt scope.** The pairing code prompt is a local overlay on
+  `RemoteUnpairedView` (`LithicPromptDialogView`), like the Library's prompt:
+  its scrim covers the content column (below the masthead, above the mini
+  player and bottom navigation), not the whole window. Check on the smallest
+  screen that the keyboard does not cover the field/actions and that the
+  prompt's `.words` capitalization does not fight the code (the computer
+  normalises case, spaces and dashes; the manual form also uppercases and
+  groups the code as `XXXX-XXXX`). The manual form validates host non-empty,
+  port 1–65535 (default 8765, digits only) and code non-empty before enabling
+  the gold "Pair and connect" plaque; `connectManual` itself still rejects a
+  bad host/port with its own `.failed` message.
+- **Search debounce and staleness.** `RemoteSearchSection` debounces typing
+  300 ms, searches at once on submit and on kind chip change, cancels and
+  bumps a generation on every edit, and drops any answer whose generation is
+  stale. A successful empty answer clears `lastError` in `RemoteController`,
+  so `results.isEmpty && lastError != nil` distinguishes a failed search from
+  an empty one; if that controller behaviour changes, failed searches would
+  show the empty state instead of the error slab. `.onDisappear` cancels the
+  task and `onAppear` restarts a `.searching` phase with no task (the
+  `resumeIfNeeded` guard), so pushing a detail page during a search should not
+  leave a spinner without a request. The chips are `[.tracks, .albums,
+  .artists, .playlists]` (the controller's `.all` kind is left unused).
+- **Queue duplicates and the reorder cover.** Remote queue rows can contain
+  the same `videoID` twice, so the Up next slab keys rows by index offset and
+  the reorder cover wraps each track in a UUID-bearing `ReorderRemoteTrack`.
+  `onMove` reports an insertion offset before removal; `moveInQueue(from:to:)`
+  receives `destination > from ? destination - 1 : destination`. The local
+  list updates at once and resyncs from `env.remote.queue` when the computer
+  reports a different queue or refuses a move (a refusal also shows a jasper
+  line under the header). Check moving the current row, duplicate songs,
+  external queue changes while the cover is open, and that the system drag
+  grips do not cover the duration at the trailing edge (the same risk as the
+  Library and Now Playing reorder lists). The cover dismisses if the
+  connection ends.
+- **Clear queued semantics.** `clearUpcoming()` sends `clear_queued`, which
+  in the Go queue removes manually queued rows after the current one
+  (`queued` / `queuedEnd`), not context tracks from the current playlist. The
+  Clear plaque is disabled unless such rows exist, and the confirm dialog says
+  "Removes the songs you queued after the current one on <name>. Songs from
+  the current playlist stay." If the desktop changes `ClearQueued`, update
+  that copy and the `hasQueuedUpcoming` predicate.
+- **Volume slider debounce.** `RemoteVolumeSlider` keeps a local `Double`,
+  updates it at once while dragging and sends `setVolume(Int)` 120 ms after
+  the last change, guarded by a generation so an older send cannot clear the
+  newer task. Remote `volume` events sync the local value only while no send
+  is pending; a failure resets the value to `env.remote.volume` and raises a
+  placard. Check dragging, VoiceOver adjustable steps (5), the spoken
+  "NN percent" value, and that leaving the place cancels a pending send.
+- **Album save eligibility.** `RemotePlaylistPage` exposes `owned` and
+  `sortMenu?.editable`, but YouTube album pages do not always mark ownership,
+  so "Save album" / "Saved" appears on album pages that are owned or editable
+  or whose id starts with `MPRE`, `OLAK5uy_` or `VL`; the initial saved state
+  is `page.owned`. The call is best-effort through `setAlbumSaved(albumID:
+  saved:)`: a refusal raises "Could not save the album" / "Could not remove
+  the album" with the computer's message. If `owned` means something else for
+  albums, adjust `canSaveAlbum` in `RemoteDetailViews.swift`.
+- **Home browse mapping.** Shelf song cards become a minimal `RemoteTrack`
+  (video id, title, artists, cover, duration, video/upload/explicit/rating
+  flags; `raw` is `.null`, so `jsonValue` encodes snake_case) and call
+  `play(track:)`; album, playlist/mix and artist cards push `RemoteRoute`
+  pages; stations and unknown kinds raise "That item isn't available from the
+  phone." The home feed loads in `.task(id: homeToken)` and reloads on the
+  `provider` change event, retry and pull to refresh; a cancelled load leaves
+  the phase alone via the generation guard. Check that YouTube album cards
+  call `album(id:)` (not `playlist(id:)`), SoundCloud playlists call
+  `playlist(id:)`, and the section ordinals recount when shelves arrive or
+  disappear (01 Now playing, 02 Up next, 03 Search, 04+ shelves or the single
+  Browse block, last Connection). The controller exposes no "more" RPCs, so
+  feed chips, shelf `moreBrowseID`, artist section `moreBrowseID` and
+  playlist/artist continuations are not paged; detail pages show the first
+  page the computer returns.
+- **Bottom bar with six tiles.** `LithicPlace` gains `.remote` between
+  `radio` and `settings`, so the bar order is Home, Search, Library, Radio,
+  Computer, Settings; ordinals stay Home 00, Library 01, Radio 02, Computer
+  03, Settings 05, Search 06, and the masthead positions become `P 0x/06` with
+  the ruler marker over six places. The bottom label's `minimumScaleFactor`
+  drops from 0.75 to 0.65 and `allowsTightening(true)` is added; "COMPUTER"
+  is the widest title (8 capitals). Check iPhone XR (414 pt) and 375 pt
+  widths at default and large Dynamic Type (monoSm caps at xLarge) that no
+  label truncates and the six equal tiles still meet the 44 pt target. If a
+  label still clips, reduce the label tracking or `bottomItemInset` rather
+  than the glyph size.
+- **SF Symbols added in pass 9.** `desktopcomputer`, `wifi.slash`,
+  `ellipsis`, `link`, `chevron.right`, `speaker.slash.fill`,
+  `speaker.wave.1.fill`, `heart`, `heart.fill`, `arrow.up.arrow.down`,
+  `trash`, `arrow.clockwise`, `xmark`, `gearshape`, `person`, `square.stack`,
+  `music.note.list` and `chevron.down` are expected in iOS 17; a missing name
+  renders an empty glyph rather than failing the build. `desktopcomputer` and
+  `wifi.slash` are the new ones to confirm first.
+- **Observation and path reset.** `RemoteView` reads
+  `env.remote.connectionState` and `env.remote.isConnected`; a change to
+  disconnected pops `path` (`path.removeAll()`), so detail pages cannot stay
+  up over a dropped connection. `RemoteUnpairedView` reads
+  `computers`/`discoveryState`/`isDiscovering` through `env.remote`'s
+  computed helpers; Observation tracks the underlying `@Observable` reads
+  during body evaluation. If a future change moves a read into a non-body
+  helper, check that the view still refreshes on connection and discovery
+  events.
+- **Untouched behaviour.** No files under `Core/**`, `AppEnvironment.swift`,
+  `Info.plist`, `SettingsView` or other existing screens are edited;
+  `ARCHITECTURE.md` and `PERSISTENCE.md` are untouched. `RootView.swift` only
+  adds the sixth place, its content case, the bottom-bar fit tweak and the
+  updated place comments; `Design/**` is unchanged. The new files are
+  `UI/RemoteSupport.swift`, `UI/RemoteView.swift`,
+  `UI/RemoteUnpairedView.swift`, `UI/RemoteDashboardView.swift`,
+  `UI/RemoteBrowseView.swift` and `UI/RemoteDetailViews.swift`. Check that the
+  existing places still render at `P 0x/06` and the ruler marker spacing
+  across six places matches the new count.
