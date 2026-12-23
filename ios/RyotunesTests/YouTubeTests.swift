@@ -311,6 +311,108 @@ private enum YTFIxture {
     }
     """
 
+    static let cardSearchResponse = """
+    {
+      "contents": {
+        "musicShelfRenderer": {
+          "contents": [
+            {
+              "musicResponsiveListItemRenderer": {
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Album Card"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist • Album • 2020"}]}}}
+                ],
+                "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/card-alb=w120-h120-l90-rj", "width": 120}]}}},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_card1"}}
+              }
+            },
+            {
+              "musicResponsiveListItemRenderer": {
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist Card"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist"}]}}}
+                ],
+                "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/card-art=w120-h120-l90-rj", "width": 120}]}}},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "UCcard1"}}
+              }
+            },
+            {
+              "musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": "Playlist Card"}]},
+                "subtitle": {"runs": [{"text": "Playlist"}]},
+                "thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/card-pl=w120-h120-l90-rj", "width": 120}]}}},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "VLPLcard"}}
+              }
+            },
+            {
+              "musicResponsiveListItemRenderer": {
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Release Album"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Album • 2021"}]}}}
+                ],
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "VLOLAK5uy_card"}}
+              }
+            },
+            {
+              "musicResponsiveListItemRenderer": {
+                "playlistItemData": {"videoId": "cardsong"},
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Card Song"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist • 3:00"}]}}}
+                ]
+              }
+            },
+            {
+              "musicResponsiveListItemRenderer": {
+                "isVideo": true,
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Card Video Album"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist"}]}}}
+                ],
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_cardvideo"}}
+              }
+            },
+            {
+              "musicResponsiveListItemRenderer": {
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "No ID"}]}}}
+                ]
+              }
+            },
+            {
+              "musicResponsiveListItemRenderer": {
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_notitle"}}
+              }
+            }
+          ],
+          "continuations": [
+            {"nextContinuationData": {"continuation": "CARD_TOKEN"}}
+          ]
+        }
+      }
+    }
+    """
+
+    static let cardSearchMoreResponse = """
+    {
+      "contents": {
+        "musicShelfRenderer": {
+          "contents": [
+            {
+              "musicResponsiveListItemRenderer": {
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "More Album"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Album • 2022"}]}}}
+                ],
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_card2"}}
+              }
+            }
+          ]
+        }
+      }
+    }
+    """
+
     static let playlistResponse = """
     {
       "header": {
@@ -1118,6 +1220,72 @@ final class YouTubeTests: XCTestCase {
         XCTAssertEqual(second.source, .youtube)
     }
 
+    func testSearchCardPageParsingFiltersKindsAndTokens() throws {
+        let root = try parseJSON(YTFIxture.cardSearchResponse)
+
+        let albums = YouTubeParser.searchCardPage(from: root, kind: .albums)
+        XCTAssertTrue(albums.tracks.isEmpty)
+        XCTAssertEqual(albums.items.map(\.id), ["MPREb_card1", "VLOLAK5uy_card"])
+        XCTAssertEqual(albums.items.map(\.kind), [.album, .album])
+        XCTAssertEqual(albums.items.map(\.title), ["Album Card", "Release Album"])
+        XCTAssertEqual(albums.items[0].subtitle, "Artist • Album • 2020")
+        XCTAssertEqual(
+            albums.items[0].thumbnailURL?.absoluteString,
+            "https://lh3.googleusercontent.com/card-alb=w544-h544-l90-rj"
+        )
+        XCTAssertEqual(albums.items[0].provider, .youtube)
+        XCTAssertEqual(albums.next, "albums|CARD_TOKEN")
+
+        let artists = YouTubeParser.searchCardPage(from: root, kind: .artists)
+        XCTAssertTrue(artists.tracks.isEmpty)
+        XCTAssertEqual(artists.items.map(\.id), ["UCcard1"])
+        XCTAssertEqual(artists.items.map(\.kind), [.artist])
+        XCTAssertEqual(artists.items[0].title, "Artist Card")
+        XCTAssertEqual(artists.items[0].subtitle, "Artist")
+        XCTAssertEqual(
+            artists.items[0].thumbnailURL?.absoluteString,
+            "https://lh3.googleusercontent.com/card-art=w544-h544-l90-rj"
+        )
+        XCTAssertEqual(artists.next, "artists|CARD_TOKEN")
+
+        let playlists = YouTubeParser.searchCardPage(from: root, kind: .playlists)
+        XCTAssertTrue(playlists.tracks.isEmpty)
+        XCTAssertEqual(playlists.items.map(\.id), ["VLPLcard"])
+        XCTAssertEqual(playlists.items.map(\.kind), [.playlist])
+        XCTAssertEqual(playlists.items[0].title, "Playlist Card")
+        XCTAssertEqual(playlists.items[0].subtitle, "Playlist")
+        XCTAssertEqual(playlists.next, "playlists|CARD_TOKEN")
+
+        // Token codec: raw continuations stay track tokens.
+        XCTAssertEqual(YouTubeParser.encodeSearchToken(kind: .tracks, continuation: "RAW"), "RAW")
+        XCTAssertEqual(
+            YouTubeParser.encodeSearchToken(kind: .albums, continuation: "CARD_TOKEN"),
+            "albums|CARD_TOKEN"
+        )
+        XCTAssertNil(YouTubeParser.encodeSearchToken(kind: .albums, continuation: ""))
+        let raw = try XCTUnwrap(YouTubeParser.decodeSearchToken("TOK+EN/1="))
+        XCTAssertEqual(raw.kind, .tracks)
+        XCTAssertEqual(raw.continuation, "TOK+EN/1=")
+        let card = try XCTUnwrap(YouTubeParser.decodeSearchToken("artists|NEXT"))
+        XCTAssertEqual(card.kind, .artists)
+        XCTAssertEqual(card.continuation, "NEXT")
+        XCTAssertNil(YouTubeParser.decodeSearchToken("albums|"))
+        XCTAssertNil(YouTubeParser.decodeSearchToken(""))
+
+        // Song-only search responses yield no cards and no continuation.
+        let songsOnly = YouTubeParser.searchCardPage(from: try parseJSON(YTFIxture.searchResponse), kind: .albums)
+        XCTAssertTrue(songsOnly.items.isEmpty)
+        XCTAssertNil(songsOnly.next)
+
+        // A page with cards but no continuation emits no token.
+        let more = YouTubeParser.searchCardPage(
+            from: try parseJSON(YTFIxture.cardSearchMoreResponse),
+            kind: .albums
+        )
+        XCTAssertEqual(more.items.map(\.id), ["MPREb_card2"])
+        XCTAssertNil(more.next)
+    }
+
     // MARK: - Parser: playlist
 
     func testPlaylistPageParsingHeaderSentinelAndBlankDetection() throws {
@@ -1812,6 +1980,70 @@ final class YouTubeTests: XCTestCase {
         XCTAssertEqual(moreQuery["prettyPrint"], "false")
         XCTAssertTrue(moreRequest.url?.absoluteString.contains("ctoken=TOK%2BEN%2F1%3D") == true)
         XCTAssertEqual(clientContext(log.lastBodyObject())["clientName"] as? String, "WEB_REMIX")
+    }
+
+    func testProviderCardSearchAndSearchMoreWithStub() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if url.path == "/youtubei/v1/search" {
+                if self.queryItems(of: url)["ctoken"] != nil {
+                    return self.stub(body: YTFIxture.cardSearchMoreResponse)
+                }
+                return self.stub(body: YTFIxture.cardSearchResponse)
+            }
+            return self.stub(status: 404, body: "{}")
+        }
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession())
+        XCTAssertEqual(provider.supportedSearchKinds, [.tracks, .albums, .artists, .playlists])
+
+        let albums = try await provider.search("neon", kind: .albums)
+        XCTAssertTrue(albums.tracks.isEmpty)
+        XCTAssertEqual(albums.items.map(\.id), ["MPREb_card1", "VLOLAK5uy_card"])
+        XCTAssertEqual(albums.next, "albums|CARD_TOKEN")
+        XCTAssertEqual(log.bodyObject(at: 0)["params"] as? String, "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D")
+
+        let token = try XCTUnwrap(albums.next)
+        let more = try await provider.searchMore(token)
+        XCTAssertTrue(more.tracks.isEmpty)
+        XCTAssertEqual(more.items.map(\.id), ["MPREb_card2"])
+        XCTAssertNil(more.next)
+        let moreRequest = try XCTUnwrap(log.snapshot().last)
+        XCTAssertEqual(moreRequest.url?.path, "/youtubei/v1/search")
+        let moreQuery = queryItems(of: moreRequest.url)
+        XCTAssertEqual(moreQuery["ctoken"], "CARD_TOKEN")
+        XCTAssertEqual(moreQuery["continuation"], "CARD_TOKEN")
+        XCTAssertEqual(moreQuery["type"], "next")
+        XCTAssertEqual(moreQuery["prettyPrint"], "false")
+        XCTAssertTrue(moreRequest.url?.absoluteString.contains("ctoken=CARD_TOKEN") == true)
+
+        let artists = try await provider.search("neon", kind: .artists)
+        XCTAssertEqual(artists.items.map(\.id), ["UCcard1"])
+        XCTAssertEqual(artists.items.map(\.kind), [.artist])
+        XCTAssertEqual(artists.next, "artists|CARD_TOKEN")
+
+        let playlists = try await provider.search("neon", kind: .playlists)
+        XCTAssertEqual(playlists.items.map(\.id), ["VLPLcard"])
+        XCTAssertEqual(playlists.items.map(\.kind), [.playlist])
+        XCTAssertEqual(playlists.next, "playlists|CARD_TOKEN")
+
+        let searchIndices = log.snapshot().enumerated()
+            .filter { $0.element.url?.path == "/youtubei/v1/search" }
+            .map { $0.offset }
+        XCTAssertEqual(searchIndices.count, 4)
+        let bodies = searchIndices.map { log.bodyObject(at: $0) }
+        XCTAssertEqual(bodies[0]["params"] as? String, "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D")
+        XCTAssertEqual(bodies[2]["params"] as? String, "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D")
+        XCTAssertEqual(bodies[3]["params"] as? String, "EgeKAQQoAEABagoQAxAEEAoQCRAF")
+
+        let countBefore = log.count()
+        await expectProviderError(.decoding("Invalid YouTube search continuation")) {
+            _ = try await provider.searchMore("albums|")
+        }
+        XCTAssertEqual(log.count(), countBefore)
     }
 
     func testProviderTrackPlaylistArtistRelatedWithStub() async throws {

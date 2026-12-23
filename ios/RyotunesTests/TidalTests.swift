@@ -1626,27 +1626,101 @@ final class TidalTests: XCTestCase {
         XCTAssertEqual(log.count(), countBefore)
     }
 
-    func testSearchOtherKindsReturnEmptyPage() async throws {
+    func testSearchCardKindsMapFromSearchResponseWithoutContinuation() async throws {
+        let log = TidalRequestLog()
+        TidalStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: self.jsonString([
+                "tracks": self.pageDict(items: [self.trackDict(id: 1)], total: 100),
+                "albums": self.pageDict(
+                    items: [self.albumDict(
+                        id: 55,
+                        title: "Neon Nights",
+                        cover: "cov-er",
+                        releaseDate: "2019-05-01T00:00:00.000+0000",
+                        numberOfTracks: 10
+                    )],
+                    total: 100
+                ),
+                "artists": self.pageDict(
+                    items: [["id": 7, "name": "Neon Artist", "picture": "pic-1"]],
+                    total: 100
+                ),
+                "playlists": self.pageDict(
+                    items: [[
+                        "uuid": "uuid-1",
+                        "title": "Late Night",
+                        "numberOfTracks": 3,
+                        "squareImage": "sq-1",
+                        "image": "img-1"
+                    ]],
+                    total: 100
+                )
+            ]))
+        }
+        let provider = makeProvider(auth: makeAuth())
+        XCTAssertEqual(provider.supportedSearchKinds, [.tracks, .albums, .artists, .playlists])
+
+        let albums = try await provider.search("daft punk", kind: .albums, offset: 0, limit: 20)
+        XCTAssertTrue(albums.tracks.isEmpty)
+        XCTAssertEqual(albums.items.map(\.id), ["tidal:album:55"])
+        XCTAssertEqual(albums.items.map(\.kind), [.album])
+        XCTAssertEqual(albums.items[0].title, "Neon Nights")
+        XCTAssertEqual(albums.items[0].subtitle, "Album · 2019")
+        XCTAssertEqual(
+            albums.items[0].thumbnailURL?.absoluteString,
+            "https://resources.tidal.com/images/cov/er/320x320.jpg"
+        )
+        XCTAssertEqual(albums.items[0].provider, .tidal)
+        XCTAssertNil(albums.next)
+
+        let artists = try await provider.search("daft punk", kind: .artists, offset: 0, limit: 20)
+        XCTAssertTrue(artists.tracks.isEmpty)
+        XCTAssertEqual(artists.items.map(\.id), ["tidal:artist:7"])
+        XCTAssertEqual(artists.items.map(\.kind), [.artist])
+        XCTAssertEqual(artists.items[0].title, "Neon Artist")
+        XCTAssertNil(artists.items[0].subtitle)
+        XCTAssertEqual(
+            artists.items[0].thumbnailURL?.absoluteString,
+            "https://resources.tidal.com/images/pic/1/320x320.jpg"
+        )
+        XCTAssertNil(artists.next)
+
+        let playlists = try await provider.search("daft punk", kind: .playlists, offset: 0, limit: 20)
+        XCTAssertTrue(playlists.tracks.isEmpty)
+        XCTAssertEqual(playlists.items.map(\.id), ["tidal:playlist:uuid-1"])
+        XCTAssertEqual(playlists.items.map(\.kind), [.playlist])
+        XCTAssertEqual(playlists.items[0].title, "Late Night")
+        XCTAssertEqual(playlists.items[0].subtitle, "3 tracks")
+        XCTAssertEqual(
+            playlists.items[0].thumbnailURL?.absoluteString,
+            "https://resources.tidal.com/images/sq/1/320x320.jpg"
+        )
+        XCTAssertNil(playlists.next)
+
+        let urls = log.urls()
+        XCTAssertEqual(urls.map(\.path), ["/v1/search", "/v1/search", "/v1/search"])
+        let last = try XCTUnwrap(log.last())
+        let query = queryItems(of: last.request)
+        XCTAssertEqual(query["query"], "daft punk")
+        XCTAssertEqual(query["limit"], "20")
+        XCTAssertEqual(query["offset"], "0")
+        XCTAssertEqual(query["countryCode"], "US")
+        XCTAssertEqual(last.request.value(forHTTPHeaderField: "Authorization"), "Bearer access-old")
+    }
+
+    func testSearchCardKindsSignedOutThrowSignInRequired() async throws {
         let log = TidalRequestLog()
         TidalStubURLProtocol.handler = { request in
             log.record(request)
             return self.stub(body: "{}")
         }
-        let provider = makeProvider(auth: makeAuth())
-        for kind in [SearchKind.albums, .playlists, .artists] {
-            let page = try await provider.search("daft punk", kind: kind, offset: 0, limit: 20)
-            XCTAssertTrue(page.tracks.isEmpty)
-            XCTAssertNil(page.next)
-        }
-        XCTAssertEqual(log.count(), 0)
-
-        // Signed out: track search throws, other kinds stay empty pages.
         let signedOut = makeProvider(auth: nil)
-        await expectProviderError(.signInRequired) {
-            _ = try await signedOut.search("x", kind: .tracks, offset: 0, limit: 20)
+        for kind in [SearchKind.albums, .artists, .playlists] {
+            await expectProviderError(.signInRequired) {
+                _ = try await signedOut.search("x", kind: kind, offset: 0, limit: 20)
+            }
         }
-        let empty = try await signedOut.search("x", kind: .albums, offset: 0, limit: 20)
-        XCTAssertTrue(empty.tracks.isEmpty)
         XCTAssertEqual(log.count(), 0)
     }
 
@@ -2136,9 +2210,9 @@ final class TidalTests: XCTestCase {
         await expectProviderError(.signInRequired) {
             _ = try await provider.search("x", kind: .tracks, offset: 0, limit: 20)
         }
-        let albumsSearch = try await provider.search("x", kind: .albums, offset: 0, limit: 20)
-        XCTAssertTrue(albumsSearch.tracks.isEmpty)
-        XCTAssertNil(albumsSearch.next)
+        await expectProviderError(.signInRequired) {
+            _ = try await provider.search("x", kind: .albums, offset: 0, limit: 20)
+        }
         await expectProviderError(.signInRequired) { _ = try await provider.track(id: "tidal:track:123") }
         await expectProviderError(.signInRequired) { _ = try await provider.playlist(id: "tidal:playlist:abc") }
         await expectProviderError(.signInRequired) { _ = try await provider.artist(id: "tidal:artist:7") }

@@ -15,6 +15,7 @@ import Foundation
 final class YouTubeProvider: MusicProvider, Sendable {
 
     let id: ProviderID = .youtube
+    let supportedSearchKinds: [SearchKind] = [.tracks, .albums, .artists, .playlists]
 
     /// Blank playlist responses are retried at ~400 ms · attempt (Go
     /// `Playlist`: 4 attempts total, `attempt * 400ms` backoff).
@@ -84,6 +85,10 @@ final class YouTubeProvider: MusicProvider, Sendable {
 
     /// `search {query, params}` with YouTube's exact filter params. Offset and
     /// limit are ignored (InnerTube paginates by continuation token).
+    ///
+    /// `.tracks` returns tracks; card kinds (`.albums`, `.artists`,
+    /// `.playlists`) return `items` with the matching kind and a continuation
+    /// token encoding that kind.
     func search(_ query: String, kind: SearchKind, offset: Int, limit: Int) async throws -> SearchPage {
         let params: String
         switch kind {
@@ -101,17 +106,31 @@ final class YouTubeProvider: MusicProvider, Sendable {
             body: ["query": query, "params": params],
             client: .webRemix
         )
-        return YouTubeParser.searchPage(from: root)
+        switch kind {
+        case .tracks:
+            return YouTubeParser.searchPage(from: root)
+        case .albums, .artists, .playlists:
+            return YouTubeParser.searchCardPage(from: root, kind: kind)
+        }
     }
 
     /// Continues a search from `SearchPage.next`
     /// (`search?ctoken=<token>&continuation=<token>&type=next`, mirroring Go
-    /// `searchMore`).
+    /// `searchMore`). The token carries the search kind for card searches;
+    /// raw continuation strings continue a track search.
     func searchMore(_ token: String) async throws -> SearchPage {
-        let encoded = YTStreamURL.percentEncode(token)
+        guard let decoded = YouTubeParser.decodeSearchToken(token) else {
+            throw ProviderError.decoding("Invalid YouTube search continuation")
+        }
+        let encoded = YTStreamURL.percentEncode(decoded.continuation)
         let endpoint = "search?ctoken=\(encoded)&continuation=\(encoded)&type=next"
         let root = try await client.post(endpoint, body: [:], client: .webRemix)
-        return YouTubeParser.searchPage(from: root)
+        switch decoded.kind {
+        case .tracks:
+            return YouTubeParser.searchPage(from: root)
+        case .albums, .artists, .playlists:
+            return YouTubeParser.searchCardPage(from: root, kind: decoded.kind)
+        }
     }
 
     // MARK: - Entities

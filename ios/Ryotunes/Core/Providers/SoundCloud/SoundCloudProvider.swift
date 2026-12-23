@@ -1,8 +1,8 @@
 import Foundation
 
-/// Continuation token for SoundCloud track search, encoded as base64url JSON
-/// `{ "kind": "tracks", "query": ..., "offset": ... }` (mirrors Go
-/// `searchToken` in `internal/provider/soundcloud/soundcloud.go`).
+/// Continuation token for SoundCloud search, encoded as base64url JSON
+/// `{ "kind": "tracks"|"playlists"|"artists", "query": ..., "offset": ... }`
+/// (mirrors Go `searchToken` in `internal/provider/soundcloud/soundcloud.go`).
 struct SoundCloudSearchToken: Codable, Equatable, Sendable {
     let kind: String
     let query: String
@@ -11,7 +11,7 @@ struct SoundCloudSearchToken: Codable, Equatable, Sendable {
 
 /// SoundCloud provider.
 ///
-/// Implements the catalogue surface (home shelves, track search with
+/// Implements the catalogue surface (home shelves, kind-filtered search with
 /// continuation, track/playlist/system-playlist/artist pages, related tracks
 /// and fresh HLS stream resolution) plus the pass-3 account features:
 /// `library()` (likes, playlists, albums) and `rate(trackID:rating:)` require
@@ -21,6 +21,7 @@ struct SoundCloudSearchToken: Codable, Equatable, Sendable {
 final class SoundCloudProvider: MusicProvider, Sendable {
 
     let id: ProviderID = .soundcloud
+    let supportedSearchKinds: [SearchKind] = [.tracks, .playlists, .artists]
     private let client: SoundCloudClient
     /// Resolves the current SoundCloud authorization; nil for guest-only
     /// providers (the client then enforces sign-in on personal calls).
@@ -110,10 +111,11 @@ final class SoundCloudProvider: MusicProvider, Sendable {
     ///
     /// - `tracks`: `GET /search/tracks` → mapped tracks, plus a continuation
     ///   token when the API reports `next_href`.
-    /// - `albums`/`playlists`: `GET /search/playlists` (results are not
-    ///   representable in `SearchPage` in pass 2; the call still validates
-    ///   connectivity and provider errors).
-    /// - `artists`: `GET /search/users` (same pass-2 limitation).
+    /// - `playlists`: `GET /search/playlists` → playlist/album browse cards
+    ///   (`SCPlaylist.toBrowseItem()`), paged while `next_href` exists.
+    /// - `artists`: `GET /search/users` → artist browse cards
+    ///   (`SCUser.toBrowseItem()`), paged while `next_href` exists.
+    /// - `albums`: unsupported; returns an empty page without a request.
     func search(_ query: String, kind: SearchKind, offset: Int, limit: Int) async throws -> SearchPage {
         let safeOffset = max(0, offset)
         let safeLimit = max(1, limit)
@@ -127,33 +129,69 @@ final class SoundCloudProvider: MusicProvider, Sendable {
         case .tracks:
             let page: SCCollection<SCTrack> = try await client.get("/search/tracks", query: params)
             let tracks = page.collection.map { $0.toTrack() }
-            var next: String?
-            if page.nextHref != nil, !tracks.isEmpty {
-                let token = SoundCloudSearchToken(
-                    kind: SearchKind.tracks.rawValue,
-                    query: query,
-                    offset: safeOffset + tracks.count
-                )
-                next = Self.encodeSearchToken(token)
-            }
-            return SearchPage(tracks: tracks, next: next)
+            return SearchPage(
+                tracks: tracks,
+                next: searchToken(kind: .tracks, query: query, page: page.nextHref, count: tracks.count, offset: safeOffset)
+            )
 
-        case .albums, .playlists:
-            let _: SCCollection<SCPlaylist> = try await client.get("/search/playlists", query: params)
-            return SearchPage(tracks: [], next: nil)
+        case .playlists:
+            let page: SCCollection<SCPlaylist> = try await client.get("/search/playlists", query: params)
+            let items = page.collection
+                .filter { $0.id > 0 && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .map { $0.toBrowseItem() }
+            return SearchPage(
+                items: items,
+                next: searchToken(kind: .playlists, query: query, page: page.nextHref, count: items.count, offset: safeOffset)
+            )
 
         case .artists:
-            let _: SCCollection<SCUser> = try await client.get("/search/users", query: params)
-            return SearchPage(tracks: [], next: nil)
+            let page: SCCollection<SCUser> = try await client.get("/search/users", query: params)
+            let items = page.collection
+                .filter { $0.id > 0 && !$0.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .map { user -> BrowseItem in
+                    let card = user.toBrowseItem()
+                    return BrowseItem(
+                        id: card.id,
+                        kind: .artist,
+                        title: card.title,
+                        subtitle: "Artist",
+                        thumbnailURL: card.thumbnailURL,
+                        provider: .soundcloud
+                    )
+                }
+            return SearchPage(
+                items: items,
+                next: searchToken(kind: .artists, query: query, page: page.nextHref, count: items.count, offset: safeOffset)
+            )
+
+        case .albums:
+            return SearchPage()
         }
     }
 
-    /// Continues a track search from an opaque `SearchPage.next` token.
+    /// Continues a track, playlist or artist search from an opaque
+    /// `SearchPage.next` token.
     func searchMore(_ token: String) async throws -> SearchPage {
-        guard let decoded = Self.decodeSearchToken(token), decoded.kind == SearchKind.tracks.rawValue else {
+        guard let decoded = Self.decodeSearchToken(token),
+              let kind = SearchKind(rawValue: decoded.kind),
+              kind == .tracks || kind == .playlists || kind == .artists else {
             throw ProviderError.decoding("Invalid SoundCloud search continuation")
         }
-        return try await search(decoded.query, kind: .tracks, offset: decoded.offset, limit: 20)
+        return try await search(decoded.query, kind: kind, offset: decoded.offset, limit: 20)
+    }
+
+    /// Continuation token for a non-empty page whose response reported a
+    /// next link; nil otherwise.
+    private func searchToken(
+        kind: SearchKind,
+        query: String,
+        page: String?,
+        count: Int,
+        offset: Int
+    ) -> String? {
+        guard page != nil, count > 0 else { return nil }
+        let token = SoundCloudSearchToken(kind: kind.rawValue, query: query, offset: offset + count)
+        return Self.encodeSearchToken(token)
     }
 
     // MARK: - Entities

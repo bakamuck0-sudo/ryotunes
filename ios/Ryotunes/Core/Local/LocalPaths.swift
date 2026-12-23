@@ -7,6 +7,7 @@ import Foundation
 ///     Application Support/Ryotunes/            <- `dataRoot` (excluded from backup)
 ///     Application Support/Ryotunes/Music/      <- `musicRoot` (excluded from backup)
 ///     Application Support/Ryotunes/Covers/     <- `coversRoot` (extracted local artwork)
+///     Application Support/Ryotunes/Downloads/  <- `downloadsRoot` (offline downloads, excluded from backup)
 ///     Application Support/Ryotunes/ryotunes.sqlite
 enum LocalPaths {
 
@@ -35,6 +36,12 @@ enum LocalPaths {
         dataRoot.appendingPathComponent("Covers", isDirectory: true)
     }
 
+    /// `Application Support/Ryotunes/Downloads` — completed offline downloads
+    /// (`<uuid>.<ext>` at the root; `.staging/` holds in-flight partials).
+    static var downloadsRoot: URL {
+        dataRoot.appendingPathComponent("Downloads", isDirectory: true)
+    }
+
     /// `Application Support/Ryotunes/ryotunes.sqlite`.
     static var databaseURL: URL {
         dataRoot.appendingPathComponent("ryotunes.sqlite", isDirectory: false)
@@ -42,18 +49,21 @@ enum LocalPaths {
 
     // MARK: - Directory setup
 
-    /// Creates the data, music, and covers directories if needed and marks the
-    /// data/music roots as excluded from backup. Returns `dataRoot`.
+    /// Creates the data, music, covers, and downloads directories if needed and
+    /// marks the data/music/downloads roots as excluded from backup. Returns
+    /// `dataRoot`.
     @discardableResult
     static func ensureDirectories(fileManager: FileManager = .default) throws -> URL {
-        for directory in [dataRoot, musicRoot, coversRoot] {
+        for directory in [dataRoot, musicRoot, coversRoot, downloadsRoot] {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         }
-        // Imported music, extracted covers, and the database are rebuildable,
-        // not user documents: keep them out of iCloud/iTunes backups.
+        // Imported music, extracted covers, offline downloads, and the
+        // database are rebuildable, not user documents: keep them out of
+        // iCloud/iTunes backups.
         excludeFromBackup(dataRoot)
         excludeFromBackup(musicRoot)
         excludeFromBackup(coversRoot)
+        excludeFromBackup(downloadsRoot)
         return dataRoot
     }
 

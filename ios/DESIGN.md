@@ -60,6 +60,30 @@ gains `.localPlaylist` and `.smartPlaylist`. Section 4 ("Library", "Now
 Playing", "LocalPlaylistDetailView", "SmartPlaylistView" and the three pass 6
 subsections) and section 6 record the screens, copy and risks.
 
+Pass 7 adds kind-filtered search, the five-band equalizer in Settings, offline
+downloads across the Library, Settings and Now Playing, and a download
+affordance on every track row. Search gains a kind chip row under the source
+switch (`provider.supportedSearchKinds` in the provider's order), renders
+albums, artists and playlists as browse cards in an adaptive grid, pages both
+kinds, and now owns a `NavigationStack` for pushed album, playlist and artist
+pages. Settings gains an "Equalizer" section (enable toggle, ten preset chips,
+five band sliders with live dB readouts, preamp readout, Reset and the HLS
+caption) and its Library slab gains a downloads summary and "Remove all
+downloads"; the page now has seven sections (`01 / 07` … `07 / 07`). The
+Library gains a "Downloads" section (hidden while empty) whose rows carry the
+file size and a download glyph, play the downloaded list from the tapped row
+and offer "Remove download"; every `LithicTrackRow` context menu gains the
+state-aware Download / Cancel download / Remove download action for tracks
+`DownloadManager` can save. Now Playing's action row gains the download
+control (Download, Queued, percentage while downloading with tap to cancel,
+Downloaded, Retry with the failure reason as a caption under the row). New
+shared pieces are `Design/LithicDownloads.swift` (`DownloadCopy` size and
+summary formatting), `LithicBrowseCard.fillsWidth`, `LithicSlider`'s optional
+`step`/`valueText`, and `LithicTrackRow`'s download menu action. The new
+subsections "Search kind filters (pass 7)", "Equalizer (pass 7)" and
+"Downloads (pass 7)" in section 4 and the pass 7 risks in section 6 record the
+details.
+
 ## 1. What was ported and from where
 
 ### Tokens (`Design/LithicTokens.swift`)
@@ -178,7 +202,10 @@ Library, Settings, Search and Radio.
   (fg2), strong (fg), gold, on (sel), tonal; 44 pt square default.
 - **Row button style** (`LithicRowButtonStyle`): selection wash + press wash
   in the same cut.
-- **Toggle** (`LithicToggleStyle`), **Slider** (`LithicSlider`), **Chip**
+- **Toggle** (`LithicToggleStyle`), **Slider** (`LithicSlider`: optional `step`
+  for VoiceOver increment/decrement and optional `valueText` so a dB slider can
+  read "+3 dB" instead of a percentage; volume and seek sliders are unchanged),
+  **Chip**
   (`LithicChip` + `LithicChipButtonStyle`), **Search field**
   (`LithicSearchField`: prompt, VoiceOver label, optional `onSubmit`, 44 pt
   clear button).
@@ -216,12 +243,17 @@ Library, Settings, Search and Radio.
   current track), 40 pt cover cut 6, title over artists, duration in mono, the
   selection wash on the current track, and a hairline between rows. Tapping
   plays the row's list from its position; the context menu offers Play, Play
-  next and Add to queue, plus Add to playlist… when the caller passes
-  `onAddToPlaylist` (the Library's local rows), Remove from playlist when it
-  passes `onRemoveFromPlaylist` (a device playlist page), and Delete when the
-  caller passes `onDelete` (the Library does; Search results, playlists and
-  artists do not). The optional actions are grouped behind `Divider()`s and
-  the two removal actions are destructive.
+  next and Add to queue, the download action for tracks
+  `DownloadManager.isDownloadable` allows (Download for `.none` and `.failed`,
+  Cancel download for `.queued`/`.downloading`, a destructive Remove download
+  for `.downloaded`, reading `env.downloads.state(for:)` so it updates with the
+  job; hidden for local and radio tracks, and a failed remove raises a Lithic
+  dialog), plus Add to playlist… when the caller passes `onAddToPlaylist` (the
+  Library's local rows), Remove from playlist when it passes
+  `onRemoveFromPlaylist` (a device playlist page), and Delete when the caller
+  passes `onDelete` (the Library does; Search results, playlists and artists do
+  not). The optional actions are grouped behind `Divider()`s and the removal
+  actions are destructive.
 - **Browse parts** (`LithicBrowse.swift`, pass 3):
   - `BrowseCopy`: one place for the provider names ("SoundCloud",
     "YouTube Music", "TIDAL"), item kind titles ("Song", "Album", "Playlist",
@@ -243,7 +275,10 @@ Library, Settings, Search and Radio.
     tag tells what a tap will do before it is made. `isBusy` replaces the tag
     with a working seal over a dimmed cover while a song resolves. VoiceOver
     reads "Title, Kind, Subtitle" with a hint ("Plays this song now", "Opens
-    the playlist", ...).
+    the playlist", ...). Pass 7 adds `fillsWidth` (default false): true lets
+    the card and its cover stretch to the width the Search card grid offers,
+    keeping a square cover via `ArtworkView(side: nil)` and `.aspectRatio(1,
+    contentMode: .fit)`; shelves keep the fixed measure.
   - `LithicBrowseCardButtonStyle`: press wash cut 8 over the card plus a 1 pt
     sink, nothing moves; no layout change, so cards stay aligned to the page
     inset.
@@ -300,6 +335,11 @@ Library, Settings, Search and Radio.
     `LithicDialogView` inside the cover; a playlist that was created but
     could not take the song says so. The caller shows the "Added to “Title”"
     placard once the cover dismisses.
+- **Download copy** (`LithicDownloads.swift`, pass 7): `DownloadCopy.size(_:)`
+  formats byte counts in short units ("812 KB", "24.1 MB", "1.2 GB", decimal
+  steps) and `DownloadCopy.summary(count:bytes:)` gives the Settings Library
+  downloads line ("No downloads yet", "1 track · 4.2 MB", "3 tracks · 24.1 MB").
+  The Library's Downloads rows reuse `size` for their file-size line.
 - **Paper background** (`LithicPaper.swift`, pass 3 follow-up):
   `LithicPaperBackground` + `View.lithicPaperBackground()`. iOS 17's
   `NavigationStack` container paints an opaque system background over
@@ -319,7 +359,9 @@ Library, Settings, Search and Radio.
   a `NavigationStack` (Search, Radio, Settings) keep relying on RootView's
   sheet and do not need the modifier. In pass 4 the Library place also wraps
   its page in a `NavigationStack` (for pushed playlist, album and artist
-  pages), so its scroll carries `.lithicPaperBackground()` too.
+  pages), so its scroll carries `.lithicPaperBackground()` too. Pass 7 gives
+  Search its own `NavigationStack` for card results, so its scroll carries the
+  modifier as well; Radio and Settings remain outside any stack.
 
 ### Deliberate deviations from the desktop components
 
@@ -389,10 +431,14 @@ Library, Settings, Search and Radio.
   on the root and on every destination
   (`.toolbar(.hidden, for: .navigationBar)`); each detail page draws
   `LithicDetailBar` (back chevron, running line, provider mark) as its own
-  Lithic chrome and calls `dismiss()` to pop. Search results are tracks only,
-  so Search keeps no stack of its own. Because the stack's container paints
+  Lithic chrome and calls `dismiss()` to pop. Search results were tracks only
+  until pass 7, so Search kept no stack of its own; pass 7 adds a third
+  `NavigationStack` to Search for album, artist and playlist card results,
+  using the same `path: [BrowseRoute]`, `BrowseDestinationView` and hidden bar
+  pattern. Because the stack's container paints
   an opaque system background over RootView's sheet, the roots (`homeScroll`,
-  `libraryScroll`) and every destination carry `.lithicPaperBackground()` (see
+  `libraryScroll`, `searchScroll`) and every destination carry
+  `.lithicPaperBackground()` (see
   "Paper background" above), so the ground and the window-aligned registration
   sheet show behind the transparent `ScrollView` on every page in the stack.
   The lyrics cover and the add-to-playlist cover are full-screen covers
@@ -471,14 +517,14 @@ Library, Settings, Search and Radio.
     under "Browse parts" and "Detail parts".
 - **Library** (`LibraryView.swift`, provider sections and own stack in
   pass 4, YouTube Music added in the pass 5 follow-up, history and playlists
-  in pass 6): the page lives in its
+  in pass 6, downloads in pass 7): the page lives in its
   own `NavigationStack(path: $path)` like
   Home, with `.lithicPaperBackground()` on the scroll and
   `BrowseDestinationView` as the destination, so playlist, album, artist,
   device playlist and smart playlist cards push their pages inside the place.
   Page
-  head ("Library", "Your music on this iPhone, your playlists and recent
-  plays, and your likes on SoundCloud, TIDAL and YouTube Music.", spec strip
+  head ("Library", "Your music on this iPhone, downloads, your playlists and
+  recent plays, and your likes on SoundCloud, TIDAL and YouTube Music.", spec strip
   `Songs` / `Time` counting local songs and `Playlists` counting device
   playlists) with an
   Import plaque (quiet while the library is empty so the empty state's CTA is
@@ -514,6 +560,15 @@ Library, Settings, Search and Radio.
     / "Files you import are copied into Ryotunes and stay on this iPhone,
     ready to play." with a line "Import music" plaque) so the provider's
     likes are not pushed below the fold.
+  - **Downloads (pass 7).** Shown after "Local music" only while
+    `env.downloads.items` is non-empty: a numbered section "Downloads" over a
+    `LithicSlab(inset: 0)` of `DownloadedTrackRow`s (cover, title, artists and
+    album, duration, file size and a jade download glyph) that play the
+    downloaded list from the tapped row and offer "Remove download" in their
+    context menu. Every `LithicTrackRow` context menu also gains the
+    state-aware Download / Cancel download / Remove download action for
+    downloadable tracks. Numbering counts the Downloads slot; details are
+    under "Downloads (pass 7)" below.
   - **Recently played (pass 6).** Loaded synchronously on `.task`, on every
     change of `path` (so returning from a pushed page refreshes it), on
     `.onChange(of: tracks.count)`, on pull to refresh and after a delete:
@@ -619,9 +674,10 @@ Library, Settings, Search and Radio.
   351 pt artwork (capped at 440 in landscape) with plate registration ticks,
   title in `hero` with the like plaque beside it when the track's provider is
   signed in (see "Now Playing like toggle (pass 5)" below), artists, album,
-  a row of two small `line` plaques under the words ("Lyrics" with
-  `quote.bubble` and "Add to playlist" with `text.badge.plus`, see "Now
-  Playing lyrics (pass 6)" and "Add to playlist (pass 6)" below),
+  a row of small `line` plaques under the words ("Lyrics" with
+  `quote.bubble`, "Add to playlist" with `text.badge.plus`, and since pass 7
+  the download control for the current track; see "Now Playing lyrics
+  (pass 6)", "Add to playlist (pass 6)" and "Downloads (pass 7)" below),
   `SeekBar` (elapsed + remaining), transport
   (shuffle, previous, gold play/pause 64, next, repeat cycling off → all →
   one), hairline, stop-after-current chip, volume slider bound with
@@ -779,17 +835,20 @@ Library, Settings, Search and Radio.
   show up here."). No rename, delete, reorder or add affordance: the list is
   derived from play history. Colophon `smart playlist`.
 - **Settings** (`SettingsView.swift`): page head ("Settings", "How Ryotunes
-  plays, your SoundCloud, TIDAL and YouTube Music accounts, what it keeps on
-  this iPhone, and which Ryotunes this is.", `Version`, `Songs`). Six sections
-  marked `01 / 06` … `06 / 06`: Playback 01 (Volume bound
-  to `playback.volume` with live percentage), SoundCloud 02 (the account slab
-  below), TIDAL 03 (the device-code account slab below), YouTube Music 04 (the
-  account slab below), Library 05 (real
-  song count, total time, storage facts, note that imported files are copied
-  into Ryotunes' folder), About 06 (app, version from the bundle with 1.0.0
-  fallback, design, motto and gloss, colophon note). The Reveal order is head
-  0, Playback 1, SoundCloud 2, TIDAL 3, YouTube Music 4, then Library and About
-  at 4 (the helper caps at the fifth block). No non-functional controls.
+  plays, your equalizer, your SoundCloud, TIDAL and YouTube Music accounts,
+  what it keeps on this iPhone, and which Ryotunes this is.", `Version`,
+  `Songs`). Seven sections marked `01 / 07` … `07 / 07`: Playback 01 (Volume
+  bound to `playback.volume` with live percentage), Equalizer 02 (the
+  equalizer slab, see "Equalizer (pass 7)" below), SoundCloud 03 (the account
+  slab below), TIDAL 04 (the device-code account slab below), YouTube Music 05
+  (the account slab below), Library 06 (real song count, total time, the
+  downloads summary from `env.downloads.items`, storage facts, note that
+  imported files are copied into Ryotunes' folder and downloads kept for
+  offline listening, and "Remove all downloads" while there are any), About 07
+  (app, version from the bundle with 1.0.0 fallback, design, motto and gloss,
+  colophon note). The Reveal order is head 0, Playback 1, Equalizer 2,
+  SoundCloud 3, TIDAL 4, then YouTube Music, Library and About at 4 (the
+  helper caps at the fifth block). No non-functional controls.
   - **SoundCloud account (pass 3).** `SettingsSoundCloudSection` is a slab
     that reads `env.soundCloudAuth`. Signed out: a row "Not signed in" with
     "Sign in to reach your likes and private playlists, with high quality
@@ -900,12 +959,15 @@ Library, Settings, Search and Radio.
       `signIn()` awaits that cleanup before presenting the sheet).
 - **Search** (`SearchView.swift`): the real search over the chosen source.
   Page head ("Search", "Find any song on <source> and play it here.", `Source
-  <source>`), the source switch (below), the enabled `LithicSearchField`
-  ("Search <source>"), a debounced query, a results spec strip (`Results`,
-  `Source`, `Query`) and a `LazyVStack` slab of `LithicTrackRow`s that play
-  the results as a queue and page in more at the end. States, copy and
-  behaviour are under "Search over SoundCloud (pass 2)" and "Search source
-  switch (pass 3)" below.
+  <source>`), the source switch (below), the kind chip row for the source's
+  supported kinds (pass 7), the enabled `LithicSearchField` ("Search
+  <source>"), a debounced query, a results spec strip (`Results`, `Source`,
+  `Query`) and either a `LazyVStack` slab of `LithicTrackRow`s that play the
+  results as a queue or a slab of `LithicBrowseCard`s in an adaptive grid that
+  push album, artist and playlist pages inside Search's own `NavigationStack`;
+  both kinds page in more at the end. States, copy and behaviour are under
+  "Search over SoundCloud (pass 2)", "Search source switch (pass 3)" and
+  "Search kind filters (pass 7)" below.
 - **Radio** (`RadioView.swift`, real in pass 5): page head ("Radio", "Live
   stations from the Radio Browser directory.", facts `Stations NN` and
   `Source Radio Browser`), an enabled `LithicSearchField` ("Search stations"),
@@ -1018,6 +1080,179 @@ the active provider).
   `ProviderError.userMessage`, falling back to "Could not reach <source>.
   Check your connection and try again.". The paging footer, debounce, cancel
   and re-search behaviour are unchanged from pass 2.
+
+### Search kind filters (pass 7)
+
+- **Kind chips.** Directly under the source chips, a horizontal
+  `ScrollView` holds one `LithicChip` per `provider.supportedSearchKinds` in
+  the provider's own order: SoundCloud → Tracks, Playlists, Artists; YouTube
+  Music → Tracks, Albums, Artists, Playlists; a provider with no answer or an
+  unavailable source falls back to Tracks alone. The chosen kind wears the
+  `sel` plane with `onSel` ink like the source chips; tapping another kind
+  gives a selection haptic. The row scrolls on narrow screens and at large
+  Dynamic Type sizes instead of wrapping, and each chip keeps its 44 pt hit
+  target. The row is 4 pt under the source row and the search field 4 pt under
+  it.
+- **State.** `@State kind: SearchKind` and `resultKind: SearchKind` (the kind
+  the settled results on screen answer, like `resultSource`). Results live in
+  two arrays, `tracks: [Track]` and `items: [BrowseItem]`; `hasResults`,
+  `resultCount` and the empty/footer copy read the result kind.
+- **Switching source.** `selectProvider(_:)` resets `kind` to the new
+  provider's first supported kind (`.tracks`), cancels pending tasks, bumps
+  the generation, clears both result arrays and the paging token, and either
+  returns to the invitation (empty field) or searches the current query at
+  once for the new source and kind (`beginSearch(_:debounce:false,
+  clearResults:true)`). Old rows or cards from the other source never sit
+  under the new chips.
+- **Switching kind.** `selectKind(_:)` ignores the active chip, cancels
+  pending tasks, bumps the generation, clears results and paging, and searches
+  the current query at once for the new kind; an empty field returns to the
+  invitation. Clearing the query returns to idle as before.
+- **Debounce and re-search.** Typing still debounces 300 ms and keeps the
+  previous results on screen under the small "Searching <source>" line in the
+  18 pt slot; the generation and trimmed-query guards drop late answers from
+  older queries, kinds or sources. The keyboard's Search key and "Try again"
+  still skip the debounce.
+- **Track results.** `.tracks` renders the existing `LithicSlab(inset: 0)` of
+  `LithicTrackRow`s: tap plays `tracks` as a queue from the tapped index, the
+  current track wears the selection wash and animated bars, and the context
+  menu offers Play / Play next / Add to queue plus the shared download action.
+- **Card results.** `.albums`, `.artists` and `.playlists` render
+  `LithicBrowseCard(item:fillsWidth:true)` inside a `LithicSlab` with an
+  adaptive `LazyVGrid` (one flexible column track with minimum 132 pt and 13 pt
+  spacing, so phones get two even columns and wider screens more; cards fill
+  their column so there are no gaps). Tapping a card calls `open(_:)`, which
+  builds `BrowseRoute(item:)` and appends it to Search's
+  `NavigationStack(path: $path)`; `BrowseDestinationView(route:onOpen:)`
+  pushes `PlaylistDetailView` (albums with `isAlbum: true`) or
+  `ArtistDetailView`, and nested album/playlist cards from an artist page push
+  further through the same path. The stack hides the system navigation bar on
+  its root and destinations like Home's and Library's, and the search scroll
+  carries `.lithicPaperBackground()` so the registration sheet shows through.
+- **Paging.** Both kinds use the same last-item `.onAppear` trigger
+  (`loadMoreIfNeeded()` → `searchMore(token)`), dedupe by id (`tracks` for
+  tracks, `items` for cards), append, and stop on an empty page or the same
+  token. The inline footer sits inside the slab: a hairline and a lapis seal
+  with "Finding more songs" (tracks) or "Finding more albums" / "artists" /
+  "playlists", or the error line with a quiet "Try again" plaque. The track
+  slab keeps the 13 pt footer inset; the card slab's hairline runs to the slab
+  inset.
+- **Copy.** The spec strip's `Results` fact counts the active result list
+  (tracks or items) and keeps the `Source` and `Query` facts. Empty results
+  name the kind and source: "No albums for “query” on YouTube Music", "No
+  tracks for “query” on SoundCloud", and the same pattern for playlists and
+  artists, with "Nothing on <source> matches. Try another spelling." under it.
+  Searching, failed ("Search did not finish" + retry plaque), unavailable and
+  idle states keep the pass 2/3 wording with the current source.
+- **Navigation lifecycle.** Search's `NavigationStack` owns the path, so
+  switching places resets it with the view. `.onDisappear` on the stack (not
+  the scroll) cancels in-flight tasks and bumps the generation when the place
+  is left; a search cancelled by a cover reappearing resumes on `.onAppear`
+  when `isSearching` is still true and no task is attached.
+
+### Equalizer (pass 7)
+
+- **Section.** Settings' second section, marked `02 / 07`, holds one
+  `LithicSlab` (`SettingsEqualizerSection`): a `LithicSettingRow` "Equalizer"
+  ("Five bands with ten presets.") with the `LithicToggleStyle` switch bound
+  through `env.equalizer.setEnabled`; a vein hairline; the preset block; the
+  five band sliders; the preamp readout with Reset; another hairline; and the
+  caption "Equalizer applies to local files and progressive streams. HLS
+  streams play flat on iOS 17." The toggle and every control write straight to
+  `EqualizerController`, which persists and updates the live tap snapshot.
+- **Presets.** A monoSm "Preset" label with the current preset name at the
+  trailing edge ("Custom" when a manual edit cleared `settings.preset`), then
+  a horizontal `ScrollView` of all ten `EqualizerSettings.builtInPresets` as
+  `LithicChip`s ("Flat", "Bass boost", "Bass reducer", "Treble boost", "Vocal",
+  "Loudness", "V-shape", "Acoustic", "Electronic", "Speech"). The chip is on
+  when `settings.preset == preset.name`; tapping calls
+  `env.equalizer.applyPreset(preset.name)` and gives a selection haptic.
+- **Bands.** Five `EqualizerBandRow`s from `settings.bands.prefix(5)`: the
+  frequency label from `band.frequency` ("60 Hz", "250 Hz", "1 kHz", "4 kHz",
+  "12 kHz", or the preset's actual frequency such as "1.5 kHz" for Vocal) and
+  the live gain readout ("+3 dB", "−3.5 dB", "0 dB") over a `LithicSlider`
+  from -12 to +12 dB. Moves snap to 0.5 dB and call
+  `env.equalizer.setBandGain(at: index, to:)`; the slider passes `step: 0.5`
+  and `valueText:` the gain formatter so VoiceOver reads "+3 dB" instead of a
+  percentage. The readout uses a typographic minus for negative gains.
+- **Preamp and Reset.** "Preamp −6.0 dB" (one decimal, typographic minus,
+  "+" for positive) from `settings.preamp`, with a `line` small "Reset"
+  plaque (`arrow.counterclockwise`) that calls `env.equalizer.reset()` (back to
+  the disabled Flat curve). A `ViewThatFits` folds the readout and Reset into
+  a column at large Dynamic Type sizes.
+- **Note on editing.** `applyPreset` keeps the enabled flag; a manual band
+  edit clears `settings.preset`, so no chip stays lit and the preset label
+  reads "Custom" until another preset is chosen. Reset selects "Flat" again
+  and turns the switch off.
+
+### Downloads (pass 7)
+
+- **Library Downloads section.** Shown after "Local music" only while
+  `env.downloads.items` is non-empty; hidden entirely (head included) when
+  there are none. `LithicSectionHead` "Downloads" with its ordinal over a
+  `LithicSlab(inset: 0)` of private `DownloadedTrackRow`s, newest first as the
+  manager returns them. Each row copies `LithicTrackRow`'s measure (ordinal or
+  moving bars, 40 pt cover cut 6, title over "artists · album", vein hairline)
+  and adds a trailing column with the duration in mono over a 10 pt jade
+  `arrow.down.circle.fill` glyph and the file size ("24.1 MB") in monoSm.
+  Tapping a row plays `items.map(\.track)` as a queue from that index
+  (`env.playback.play(tracks:startingAt:)`), the current track wears the
+  selection wash, and VoiceOver reads title, artists, duration and size with
+  "Now playing" / "Paused" as the value. The context menu offers Play, Play
+  next, Add to queue and a destructive Remove download, which calls
+  `env.downloads.remove(track.id)`, raises "Removed “Title” from downloads"
+  on success, and raises a Lithic dialog "Could not remove “Title”" on
+  failure.
+- **Section numbering.** Local music is 1, Downloads 2 when it shows, Recently
+  played next (2 or 3), Playlists follows, then each loaded provider's
+  sections. `sectionTotal`, `downloadsNumber`, `recentlyPlayedNumber`,
+  `playlistsNumber` and `sectionStart(for:)` all include the Downloads slot,
+  so marks recount as downloads are added or removed.
+- **Track row menus.** Every `LithicTrackRow` whose track passes
+  `DownloadManager.isDownloadable` (not local, not radio, no
+  `RYOTUNES_RADIO:` id) gains a download group in its context menu after Add
+  to queue: "Download" (`arrow.down.circle`) for `.none` and `.failed` (a
+  failed job retries through `enqueue`), "Cancel download" (`xmark.circle`) for
+  `.queued` and `.downloading`, and a destructive "Remove download" (`trash`)
+  for `.downloaded`. The state comes from `env.downloads.state(for: track.id)`,
+  which is observable, so an open menu and the rows update as jobs progress.
+  Local and radio tracks show no download item at all; the existing Play, Play
+  next, Add to queue, Add to playlist…, Remove from playlist and Delete
+  actions are unchanged.
+- **Settings Library summary.** The Library slab's facts gain a "Downloads"
+  row: `DownloadCopy.summary(count:bytes:)` gives "No downloads yet" or
+  "3 tracks · 24.1 MB" (total `fileSize` of `env.downloads.items`). When there
+  is at least one download a `dangerLine` small "Remove all downloads" plaque
+  appears under the caption; it raises a Lithic confirm ("Remove all
+  downloads?" / "The downloaded track is removed from this iPhone. They stay
+  in your library and can be downloaded again." or the plural wording, Cancel
+  + danger "Remove all"). Confirming calls `env.downloads.removeAll()`, raises
+  the placard "Removed all downloads" and gives a selection haptic; a thrown
+  error raises "Could not remove downloads" with the reason and "Try again.".
+- **Now Playing download control.** `NowPlayingActionRow` gains a fourth
+  item beside Lyrics and Add to playlist for the current track when
+  `DownloadManager.isDownloadable(track)`; local and radio tracks show only
+  the two existing plaques. Its state follows
+  `env.downloads.state(for: track.id)`:
+  - `.none`: a `line` small plaque "Download" with `arrow.down.circle`; tap
+    calls `env.downloads.enqueue(track)` and gives a selection haptic.
+  - `.queued`: a `line` small plaque with a goldInk `WorkingSeal` and
+    "Queued"; tap calls `env.downloads.cancel(track.id)`. VoiceOver reads
+    "Cancel download", value "Queued", hint "Cancels this download".
+  - `.downloading(progress)`: the same plaque with the seal and the rounded
+    percentage ("42%"); tap cancels. VoiceOver value "42% downloaded".
+  - `.downloaded`: a disabled `line` small plaque "Downloaded" with
+    `arrow.down.circle.fill`; non-destructive, VoiceOver value "Available
+    offline".
+  - `.failed(message)`: a "Retry" plaque (`arrow.clockwise`) that calls
+    `enqueue` again, plus the failure message as a jasper `caption` under the
+    action row (VoiceOver: "Download failed. <message>"). No new cover, alert
+    or overlay is presented for it.
+  The three controls stay on one line when they fit; `ViewThatFits` falls back
+  to two rows (Lyrics + download, then Add to playlist) and then a column on
+  narrow screens and at large Dynamic Type sizes. The seal holds still under
+  reduced motion; every control keeps its 44 pt target. Lyrics and Add to
+  playlist behave as before.
 
 ### Radio (pass 5)
 
@@ -1306,16 +1541,17 @@ ios/Ryotunes/Design/
   LithicTypography.swift    roles, Dynamic Type, LithicText, lithicType() (+ code role, pass 4)
   LithicMotion.swift        curves, durations, ready animations, haptics
   LithicShapes.swift        CutRect, registration sheet, tick ruler, blade, seal, bars, plate ticks
-  LithicControls.swift      plaque/icon/row button styles, toggle, chip, slider, search field
+  LithicControls.swift      plaque/icon/row button styles, toggle, chip, slider (+ step/valueText, pass 7), search field
   LithicLayout.swift        page head, section head, slab, facts, setting row, empty state, colophon
   LithicOverlays.swift      overlay centre, dialog, placard
   ArtworkView.swift         artwork source/cache/view, empty cover, backdrop
   SeekBar.swift             TimeFormat, Track helpers, SeekBar
   TransportControls.swift   play/pause, toggle transport, step buttons
-  LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists (+ add/remove from playlist actions, pass 6)
-  LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card + style, browse shelf (pass 3; libraryProviders pass 4, YouTube Music added in the pass 5 follow-up)
+  LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists (+ add/remove from playlist actions, pass 6; download menu action, pass 7)
+  LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card (+ fillsWidth, pass 7) + style, browse shelf (pass 3; libraryProviders pass 4, YouTube Music added in the pass 5 follow-up)
   LithicDetail.swift        detail bar, detail head, loading slab, error slab (pass 3)
   LithicPlaylists.swift     PlaylistCopy, LithicPromptModel + LithicPromptDialogView, LithicAddToPlaylistPicker (pass 6)
+  LithicDownloads.swift     DownloadCopy size and summary formatting (pass 7)
   LithicPaper.swift         LithicPaperBackground + lithicPaperBackground() for pages inside a NavigationStack (pass 3)
 ios/Ryotunes/UI/
   RootView.swift            LithicPlace, RootView, MastheadBar, LithicBottomBar
@@ -1325,11 +1561,11 @@ ios/Ryotunes/UI/
   ArtistDetailView.swift    ArtistDetailView (top songs, album and playlist shelves)
   LocalPlaylistDetailView.swift  LocalPlaylistDetailView, ReorderTrackRow (device playlist page: play, reorder, rename, delete; pass 6)
   SmartPlaylistView.swift   SmartPlaylistInfo, SmartPlaylistCatalog, SmartPlaylistView (On Repeat / Recently Played / Rediscover; pass 6)
-  LibraryView.swift         LibraryView (local music, Recently played, Playlists, SoundCloud/TIDAL/YouTube Music sections, NavigationStack), PlaylistCardShelf, LibraryPlaylistCard, import/delete flows
-  NowPlayingView.swift      NowPlayingView and its private sections (like plaque pass 5; lyrics cover, synced/plain lyrics, action row pass 6)
+  LibraryView.swift         LibraryView (local music, Downloads, Recently played, Playlists, SoundCloud/TIDAL/YouTube Music sections, NavigationStack), PlaylistCardShelf, LibraryPlaylistCard, DownloadedTrackRow, import/delete flows
+  NowPlayingView.swift      NowPlayingView and its private sections (like plaque pass 5; lyrics cover, synced/plain lyrics, action row pass 6; download control pass 7)
   MiniPlayerBar.swift       MiniPlayerBar
-  SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsSoundCloudSection, SettingsTidalSection, SettingsYouTubeSection, TidalDeviceCodePanel
-  SearchView.swift          SearchView (source chips), SearchSpecStrip
+  SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsEqualizerSection, EqualizerBandRow, EqualizerFormat, SettingsLibrarySection, SettingsSoundCloudSection, SettingsTidalSection, SettingsYouTubeSection, TidalDeviceCodePanel
+  SearchView.swift          SearchView (source and kind chips, track rows and browse-card grid, NavigationStack), SearchSpecStrip
   RadioView.swift           RadioView (top stations, station search, StationRow; pass 5)
 ios/DESIGN.md               this file
 ```
@@ -1881,3 +2117,137 @@ third-party packages. Points to watch on the first macOS build:
   outside the new files is `LithicTrackRow`'s two optional context-menu
   closures, `BrowseRoute`'s two new cases and `BrowseDestinationView`'s two
   new branches.
+
+### Pass 7 risks (written without a compiler)
+
+- **Parallel-lane APIs.** The pass 7 UI was written against the contract in
+  `ios/ARCHITECTURE.md` and checked against the landed lane files:
+  `Core/Providers/MusicProvider.swift` (`SearchPage.tracks/items/next`,
+  `SearchKind`, `MusicProvider.supportedSearchKinds`),
+  `Core/Audio/EqualizerModels.swift` (`EQBand`, `EqualizerPreset`,
+  `EqualizerSettings`, `builtInPresets`), `Core/Audio/EqualizerController.swift`
+  (`settings`, `setEnabled`, `applyPreset`, `setBandGain(at:to:)`, `setPreamp`,
+  `reset`), `Core/Downloads/DownloadModels.swift` (`DownloadedTrack`,
+  `DownloadState`), `Core/Downloads/DownloadManager.swift` (`items`,
+  `state(for:)`, `enqueue`, `cancel`, `remove`, `removeAll`,
+  `isDownloadable`) and `App/AppEnvironment.swift` (`env.equalizer`,
+  `env.downloads`). Any rename there must be mirrored in `SearchView`,
+  `SettingsView`, `LibraryView`, `NowPlayingView`, `LithicTrackRow` and
+  `LithicDownloads`.
+- **Search's NavigationStack.** Search now wraps its scroll in
+  `NavigationStack(path: $path)` with `.lithicPaperBackground()` and the same
+  `.navigationDestination(for: BrowseRoute.self)` → `BrowseDestinationView`
+  pattern as Home and Library; RootView has no outer stack around Search, so
+  there is no nesting. Confirm in the simulator that (1) the registration
+  sheet lines up under the masthead and does not restart at the page top;
+  (2) pushing an album, artist or playlist card hides the system bar and the
+  `LithicDetailBar` chevron is the way back (edge swipe-back is likely off);
+  (3) an artist page's nested album/playlist cards push further and pop back
+  to the card grid with the query, kind and results intact; (4) switching
+  places while on a pushed page resets the stack with the view; and (5) the
+  search scroll offset survives a push/pop.
+- **Search lifecycle across pushes and covers.** `.onDisappear` is attached to
+  Search's `NavigationStack` rather than its scroll, so pushing a detail page
+  does not cancel a search or paging request in flight. If a full-screen cover
+  (Now Playing) does trigger the stack's `onDisappear`, the task is cancelled
+  and `isSearching` is left true with `searchTask == nil`; `.onAppear` calls
+  `resumeSearchIfNeeded()`, which restarts the request for the current query
+  when that state is seen. Check in the simulator: (1) typing a query, opening
+  a card result before the next page lands, and coming back keeps the results;
+  (2) presenting Now Playing during a search and closing it does not leave the
+  working seal spinning with nothing behind it; (3) leaving Search cancels a
+  pending debounce so no late answer can mutate a destroyed view's state.
+- **Kind chip row.** The row is a horizontal `ScrollView` of `LithicChip`s
+  using `provider.supportedSearchKinds` in order, falling back to `[.tracks]`
+  for an unavailable or answerless provider. Confirm on a 375 pt screen that
+  YouTube Music's four chips (Tracks / Albums / Artists / Playlists) fit or
+  scroll without clipping their 44 pt hit strips, that switching source resets
+  the kind to Tracks and clears old rows/cards, and that switching kind clears
+  results and shows the searching slab immediately (no stale rows under the
+  new chip). The `resultKind`/`resultSource` pair drives the spec strip and the
+  empty copy, so a late answer from the previous kind is dropped by the
+  generation guard.
+- **Card grid.** `cardColumns` is a single adaptive `GridItem` (minimum 132,
+  spacing 13) inside a default-inset `LithicSlab`; `LithicBrowseCard(fillsWidth:
+  true)` lets the card and its square cover fill the column. Check in the
+  simulator that (1) two columns fit on 375 and 393 pt screens with no empty
+  gap or overflow, (2) the kind tag and busy seal still sit inside the cover
+  at the filled width, (3) long titles stay at two lines and subtitles at one,
+  (4) the last card's `.onAppear` triggers `loadMoreIfNeeded()` once per page
+  and the footer seal / error row appears inside the slab without pushing the
+  grid off the inset, and (5) tapping a card pushes the right page (album cards
+  pass `isAlbum: true` through `BrowseRoute`). If the adaptive grid misbehaves
+  with the fixed-width card internals, the fallback is two flexible columns
+  with the same `fillsWidth` card.
+- **Equalizer bindings and sliders.** `SettingsEqualizerSection` reads
+  `env.equalizer.settings` in its body and passes custom `Binding`s that call
+  `setEnabled`, `applyPreset`, `setBandGain(at:to:)` and `reset`; the band
+  sliders snap to 0.5 dB in the binding setter and use `LithicSlider`'s new
+  `step: 0.5` and `valueText:` for VoiceOver. Confirm in the simulator that
+  (1) dragging a band updates the readout and the persisted preset label
+  ("Custom" after a manual edit, no chip lit), (2) tapping a preset moves the
+  sliders, preamp readout and selected chip together while keeping the enabled
+  switch, (3) Reset returns to Flat (switch off, all bands 0 dB, "Flat" chip
+  lit), (4) VoiceOver adjustable actions step 0.5 dB and read "+3 dB", and
+  (5) the preset chip ScrollView scrolls horizontally inside the slab at large
+  Dynamic Type sizes. The toggle uses the existing `LithicToggleStyle` with
+  `.labelsHidden()` plus an explicit "Equalizer" accessibility label; check
+  VoiceOver reads "Equalizer, On/Off".
+- **Downloads reactivity.** `DownloadManager` is `@Observable`; `states` and
+  `items` are stored properties, so reading `env.downloads.state(for:)` in
+  `LithicTrackRow`'s context menu and `NowPlayingActionRow`, and
+  `env.downloads.items` in `LibraryView` and `SettingsLibrarySection`, tracks
+  job progress and completion. Confirm in the simulator that (1) starting a
+  download from Now Playing flips the plaque to "Queued" then a percentage
+  then a disabled "Downloaded" without leaving the screen, (2) tapping the
+  percentage cancels back to "Download", (3) a SoundCloud track fails with the
+  HLS message shown as the caption under the action row and "Retry" is
+  offered, (4) a downloaded track appears under Library → Downloads and in the
+  Settings Library summary at once, and (5) removing the last download hides
+  the Library Downloads section and the "Remove all downloads" plaque and
+  recounts the section marks. If a future manager marks its state dictionary
+  `@ObservationIgnored`, the row/action views would need to read `items` too or
+  an explicit revision counter.
+- **Download menu and remove errors.** `LithicTrackRow` now reads
+  `@Environment(LithicOverlayCenter.self)` for the remove-download failure
+  dialog; every existing caller (Library, Search, PlaylistDetailView,
+  ArtistDetailView, LocalPlaylistDetailView, SmartPlaylistView) sits under
+  RootView's injected overlay centre. If a new caller ever renders the row
+  outside that environment, the lookup would trap, so either inject the
+  centre or pass an error handler. `DownloadManager.remove` and `removeAll`
+  throw file/store errors; both surfaces catch, raise "Could not remove …"
+  with the localized reason and "Try again.", and never crash. Removing a
+  downloaded track that is currently playing is not intercepted: the file is
+  deleted and playback keeps its current item until the next load.
+- **Now Playing action row width.** Three small plaques (Lyrics, Add to
+  playlist, Download) fit on one line at default Dynamic Type on 393+ pt
+  screens; `ViewThatFits` falls back to two rows (Lyrics + download, then Add
+  to playlist) and then a column on 375 pt screens and at large sizes. Check
+  on an iPhone SE-class width that no plaque label truncates ("Add to
+  playlist" is the widest), that the failure caption wraps to two lines under
+  the row without overlapping the seek bar, and that `.disabled(true)` on
+  "Downloaded" still reads its label/value/hint in VoiceOver. No new
+  `fullScreenCover(item:)` or alert was added to Now Playing; the failure
+  message is an inline caption only.
+- **Numbering.** Settings has seven fixed sections (`01 / 07` … `07 / 07`,
+  Playback 01, Equalizer 02, SoundCloud 03, TIDAL 04, YouTube Music 05,
+  Library 06, About 07). Library's `sectionTotal`, `downloadsNumber`,
+  `recentlyPlayedNumber`, `playlistsNumber` and `sectionStart(for:)` all
+  include the optional Downloads slot (2) before Recently played; with
+  downloads, recent plays, all three providers loaded and all shelves the page
+  can reach `15 / 15`. Check the marks recount when downloads are added or
+  removed and when Recently played appears/disappears.
+- **SF Symbols added in pass 7.** `arrow.down.circle`, `arrow.down.circle.fill`,
+  `arrow.counterclockwise` and `xmark.circle` are expected in iOS 17;
+  `trash`, `arrow.clockwise`, `xmark`, `play.fill`, `text.badge.plus`,
+  `quote.bubble` and the queue symbols are already used elsewhere. A missing
+  name renders an empty glyph rather than failing the build.
+- **Untouched behaviour.** Search's debounce, cancellation, queue playback,
+  current-track highlight and paging trigger; Now Playing's artwork, seek,
+  transport, chip, volume, queue, like plaque, lyrics cover and add-to-playlist
+  picker; Settings' account slabs and About; Library's local import/delete,
+  Recently played, Playlists and provider sections; and Home's shelves and
+  detail pages are unchanged apart from the pass 7 additions above. Shared
+  code changed: `LithicSlider` (optional `step`/`valueText` with defaults),
+  `LithicBrowseCard` (`fillsWidth` default false), `LithicTrackRow` (download
+  menu action and overlay environment), plus the new `LithicDownloads.swift`.

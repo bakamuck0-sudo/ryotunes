@@ -5,7 +5,10 @@ import Foundation
 /// now-playing bars for the current track), a 40 pt cover cut 6, the title
 /// over the artists, and the duration in mono. The current track wears the
 /// selection wash. Tapping plays the row's list from this position; a long
-/// press offers Play, Play next and Add to queue, plus Add to playlist… when
+/// press offers Play, Play next and Add to queue, the download action for
+/// tracks `DownloadManager` can save (Download, Cancel download or Remove
+/// download, following the track's state; hidden for local and radio tracks),
+/// plus Add to playlist… when
 /// the caller passes `onAddToPlaylist` (the Library's local rows), Remove from
 /// playlist when it passes `onRemoveFromPlaylist` (a device playlist page),
 /// and Delete when it passes `onDelete`.
@@ -14,6 +17,7 @@ import Foundation
 /// rows keep the same measurements, washes and VoiceOver wording.
 struct LithicTrackRow: View {
     @Environment(AppEnvironment.self) private var env
+    @Environment(LithicOverlayCenter.self) private var overlays
     @Environment(\.lithicTheme) private var theme
 
     let track: Track
@@ -71,6 +75,10 @@ struct LithicTrackRow: View {
                 } label: {
                     Label("Add to queue", systemImage: "text.line.last.and.arrowtriangle.forward")
                 }
+                if DownloadManager.isDownloadable(track) {
+                    Divider()
+                    downloadMenuAction
+                }
                 if let onAddToPlaylist {
                     Divider()
                     Button {
@@ -112,6 +120,48 @@ struct LithicTrackRow: View {
     private var accessibilityState: String {
         guard isCurrent else { return "" }
         return env.playback.isPlaying ? "Now playing" : "Paused"
+    }
+
+    /// The download action for a track the download manager can save. Its word
+    /// follows the state: Download (also after a failure, which retries),
+    /// Cancel download while queued or running, Remove download once it is on
+    /// the iPhone. Local and radio tracks never show it.
+    @ViewBuilder
+    private var downloadMenuAction: some View {
+        switch env.downloads.state(for: track.id) {
+        case .none, .failed:
+            Button {
+                env.downloads.enqueue(track)
+            } label: {
+                Label("Download", systemImage: "arrow.down.circle")
+            }
+        case .queued, .downloading:
+            Button {
+                env.downloads.cancel(track.id)
+            } label: {
+                Label("Cancel download", systemImage: "xmark.circle")
+            }
+        case .downloaded:
+            Button(role: .destructive) {
+                removeDownload()
+            } label: {
+                Label("Remove download", systemImage: "trash")
+            }
+        }
+    }
+
+    @MainActor
+    private func removeDownload() {
+        do {
+            try env.downloads.remove(track.id)
+        } catch {
+            let message = error.localizedDescription
+            overlays.present(LithicDialogModel(
+                title: "Could not remove the download",
+                message: "\(message) Try again.",
+                actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+            ))
+        }
     }
 
     private var rowContent: some View {

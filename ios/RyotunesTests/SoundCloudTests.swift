@@ -1238,7 +1238,7 @@ final class SoundCloudTests: XCTestCase {
         XCTAssertNil(SoundCloudProvider.decodeSearchToken("!!!not-base64!!!"))
         let wrongKindToken = SoundCloudSearchToken(kind: "albums", query: "x", offset: 0)
         let wrongKind = try XCTUnwrap(SoundCloudProvider.encodeSearchToken(wrongKindToken))
-        // The codec is generic; `searchMore` rejects non-track kinds below.
+        // The codec is generic; `searchMore` rejects unsupported kinds below.
         XCTAssertEqual(SoundCloudProvider.decodeSearchToken(wrongKind), wrongKindToken)
 
         let settings = try makeSettings()
@@ -1292,7 +1292,142 @@ final class SoundCloudTests: XCTestCase {
         }
     }
 
-    func testProviderSearchOtherKindsQueryTheirEndpoints() async throws {
+    func testSearchPageDefaultsAndDefaultSupportedKinds() async throws {
+        let empty = SearchPage()
+        XCTAssertTrue(empty.tracks.isEmpty)
+        XCTAssertTrue(empty.items.isEmpty)
+        XCTAssertNil(empty.next)
+
+        let dummy: any MusicProvider = DummyProvider(id: .soundcloud)
+        XCTAssertEqual(dummy.supportedSearchKinds, [.tracks])
+
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+        XCTAssertEqual(provider.supportedSearchKinds, [.tracks, .playlists, .artists])
+    }
+
+    func testProviderSearchPlaylistsMapsCardsAndPagesByKind() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let page1 = """
+        {"collection":[
+          {"id": 55, "kind": "playlist", "title": "Mix", "user": {"id": 7, "username": "Neon Artist"}, "artwork_url": "https://i1.sndcdn.com/artworks-pl-large.jpg", "is_album": false, "track_count": 2},
+          {"id": 56, "kind": "playlist", "title": "Neon Nights", "user": {"id": 7, "username": "Neon Artist"}, "artwork_url": "https://i1.sndcdn.com/artworks-album-large.jpg", "is_album": true, "release_date": "2019-05-01T00:00:00Z", "track_count": 1},
+          {"id": 57, "kind": "playlist", "title": "Secret Mix", "secret_token": "s-abc", "track_count": 1},
+          {"id": 0, "kind": "playlist", "title": "Bad"},
+          {"id": 58, "kind": "playlist", "title": ""},
+          null
+        ],"next_href":"https://api-v2.soundcloud.com/search/playlists?q=neon&offset=3"}
+        """
+        let page2 = """
+        {"collection":[
+          {"id": 59, "kind": "playlist", "title": "Last", "track_count": 1}
+        ],"next_href":null}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if self.queryItems(of: url)["offset"] == "3" {
+                return self.stub(body: page2)
+            }
+            return self.stub(body: page1)
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+
+        let first = try await provider.search("neon", kind: .playlists, offset: 0, limit: 20)
+        XCTAssertTrue(first.tracks.isEmpty)
+        XCTAssertEqual(first.items.map(\.title), ["Mix", "Neon Nights", "Secret Mix"])
+        XCTAssertEqual(first.items.map(\.kind), [.playlist, .album, .playlist])
+        XCTAssertEqual(first.items.map(\.id), ["sc:playlist:55", "sc:playlist:56", "sc:playlist:57~s-abc"])
+        XCTAssertEqual(first.items.map(\.subtitle), ["Neon Artist · 2 tracks", "Album · 2019", "1 track"])
+        XCTAssertEqual(
+            first.items.first?.thumbnailURL?.absoluteString,
+            "https://i1.sndcdn.com/artworks-pl-t500x500.jpg"
+        )
+        XCTAssertTrue(first.items.allSatisfy { $0.provider == .soundcloud })
+
+        let token = try XCTUnwrap(first.next)
+        let decoded = try XCTUnwrap(SoundCloudProvider.decodeSearchToken(token))
+        XCTAssertEqual(decoded, SoundCloudSearchToken(kind: "playlists", query: "neon", offset: 3))
+
+        let second = try await provider.searchMore(token)
+        XCTAssertTrue(second.tracks.isEmpty)
+        XCTAssertEqual(second.items.map(\.id), ["sc:playlist:59"])
+        XCTAssertEqual(second.items.map(\.title), ["Last"])
+        XCTAssertNil(second.next)
+
+        let urls = log.snapshot()
+        XCTAssertEqual(urls.map(\.path), ["/search/playlists", "/search/playlists"])
+        XCTAssertEqual(queryItems(of: urls[0])["q"], "neon")
+        XCTAssertEqual(queryItems(of: urls[0])["limit"], "20")
+        XCTAssertEqual(queryItems(of: urls[0])["offset"], "0")
+        XCTAssertEqual(queryItems(of: urls[1])["q"], "neon")
+        XCTAssertEqual(queryItems(of: urls[1])["limit"], "20")
+        XCTAssertEqual(queryItems(of: urls[1])["offset"], "3")
+    }
+
+    func testProviderSearchArtistsMapsCardsAndPagesByKind() async throws {
+        let settings = try makeSettings()
+        try seedClientID(settings)
+        let log = RequestLog()
+        let page1 = """
+        {"collection":[
+          {"id": 7, "username": "Neon Artist", "full_name": "Neon", "avatar_url": "https://i1.sndcdn.com/avatars-def-large.jpg"},
+          {"id": 8, "username": "Second", "avatar_url": "https://i1.sndcdn.com/avatars-2-large.jpg"},
+          {"id": 0, "username": "Bad"},
+          {"id": 9, "username": "   "},
+          null
+        ],"next_href":"https://api-v2.soundcloud.com/search/users?q=neon&offset=2"}
+        """
+        let page2 = """
+        {"collection":[
+          {"id": 10, "username": "Third"}
+        ],"next_href":null}
+        """
+        StubURLProtocol.handler = { request in
+            log.record(request)
+            guard let url = request.url else { return self.stub(status: 400, body: "{}") }
+            if self.queryItems(of: url)["offset"] == "2" {
+                return self.stub(body: page2)
+            }
+            return self.stub(body: page1)
+        }
+        let provider = SoundCloudProvider(settings: settings, session: makeStubbedSession())
+
+        let first = try await provider.search("neon", kind: .artists, offset: 0, limit: 20)
+        XCTAssertTrue(first.tracks.isEmpty)
+        XCTAssertEqual(first.items.map(\.id), ["sc:user:7", "sc:user:8"])
+        XCTAssertEqual(first.items.map(\.kind), [.artist, .artist])
+        XCTAssertEqual(first.items.map(\.title), ["Neon Artist", "Second"])
+        XCTAssertEqual(first.items.map(\.subtitle), ["Artist", "Artist"])
+        XCTAssertEqual(
+            first.items.first?.thumbnailURL?.absoluteString,
+            "https://i1.sndcdn.com/avatars-def-t500x500.jpg"
+        )
+        XCTAssertTrue(first.items.allSatisfy { $0.provider == .soundcloud })
+
+        let token = try XCTUnwrap(first.next)
+        let decoded = try XCTUnwrap(SoundCloudProvider.decodeSearchToken(token))
+        XCTAssertEqual(decoded, SoundCloudSearchToken(kind: "artists", query: "neon", offset: 2))
+
+        let second = try await provider.searchMore(token)
+        XCTAssertEqual(second.items.map(\.id), ["sc:user:10"])
+        XCTAssertEqual(second.items.map(\.title), ["Third"])
+        XCTAssertNil(second.next)
+
+        let urls = log.snapshot()
+        XCTAssertEqual(urls.map(\.path), ["/search/users", "/search/users"])
+        XCTAssertEqual(queryItems(of: urls[0])["q"], "neon")
+        XCTAssertEqual(queryItems(of: urls[0])["limit"], "20")
+        XCTAssertEqual(queryItems(of: urls[0])["offset"], "0")
+        XCTAssertEqual(queryItems(of: urls[1])["q"], "neon")
+        XCTAssertEqual(queryItems(of: urls[1])["limit"], "20")
+        XCTAssertEqual(queryItems(of: urls[1])["offset"], "2")
+    }
+
+    func testProviderSearchEmptyPagesEmitNoTokenAndAlbumsMakeNoRequest() async throws {
         let settings = try makeSettings()
         try seedClientID(settings)
         let log = RequestLog()
@@ -1300,12 +1435,10 @@ final class SoundCloudTests: XCTestCase {
             log.record(request)
             guard let url = request.url else { return self.stub(status: 400, body: "{}") }
             if url.path == "/search/playlists" {
-                return self.stub(
-                    body: #"{"collection":[{"id": 55, "kind": "playlist", "title": "Mix", "user": {"id": 7, "username": "Neon Artist"}, "track_count": 2}]}"#
-                )
+                return self.stub(body: #"{"collection":[],"next_href":"https://api-v2.soundcloud.com/search/playlists?offset=1"}"#)
             }
             if url.path == "/search/users" {
-                return self.stub(body: #"{"collection":[{"id": 7, "username": "Neon Artist"}]}"#)
+                return self.stub(body: #"{"collection":[],"next_href":"https://api-v2.soundcloud.com/search/users?offset=1"}"#)
             }
             return self.stub(status: 404, body: "{}")
         }
@@ -1313,13 +1446,31 @@ final class SoundCloudTests: XCTestCase {
 
         let albums = try await provider.search("neon", kind: .albums, offset: 0, limit: 20)
         XCTAssertTrue(albums.tracks.isEmpty)
+        XCTAssertTrue(albums.items.isEmpty)
         XCTAssertNil(albums.next)
-        let playlists = try await provider.search("neon", kind: .playlists, offset: 0, limit: 20)
-        XCTAssertTrue(playlists.tracks.isEmpty)
-        let artists = try await provider.search("neon", kind: .artists, offset: 0, limit: 20)
-        XCTAssertTrue(artists.tracks.isEmpty)
+        XCTAssertTrue(log.snapshot().isEmpty)
 
-        XCTAssertEqual(log.snapshot().map(\.path), ["/search/playlists", "/search/playlists", "/search/users"])
+        let playlists = try await provider.search("neon", kind: .playlists, offset: 0, limit: 20)
+        XCTAssertTrue(playlists.items.isEmpty)
+        XCTAssertNil(playlists.next)
+        let artists = try await provider.search("neon", kind: .artists, offset: 0, limit: 20)
+        XCTAssertTrue(artists.items.isEmpty)
+        XCTAssertNil(artists.next)
+
+        let bogus = try XCTUnwrap(SoundCloudProvider.encodeSearchToken(
+            SoundCloudSearchToken(kind: "bogus", query: "neon", offset: 0)
+        ))
+        let albumsToken = try XCTUnwrap(SoundCloudProvider.encodeSearchToken(
+            SoundCloudSearchToken(kind: "albums", query: "neon", offset: 0)
+        ))
+        let countBefore = log.snapshot().count
+        await expectProviderError(.decoding("Invalid SoundCloud search continuation")) {
+            _ = try await provider.searchMore(bogus)
+        }
+        await expectProviderError(.decoding("Invalid SoundCloud search continuation")) {
+            _ = try await provider.searchMore(albumsToken)
+        }
+        XCTAssertEqual(log.snapshot().count, countBefore)
     }
 
     func testProviderPlaylistHydratesStubsInChunksOf50() async throws {

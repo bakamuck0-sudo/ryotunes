@@ -2,9 +2,9 @@ import SwiftUI
 import UIKit
 
 /// Settings: only what is real. Volume bound to the playback controller, the
-/// SoundCloud, TIDAL and YouTube Music accounts, the library's actual counts,
-/// and the app's own facts with a colophon in the Lithic voice. No switches
-/// that do nothing.
+/// five-band equalizer, the SoundCloud, TIDAL and YouTube Music accounts, the
+/// library's actual counts and downloads, and the app's own facts with a
+/// colophon in the Lithic voice. No switches that do nothing.
 struct SettingsView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
@@ -19,7 +19,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
                     title: "Settings",
-                    lead: "How Ryotunes plays, your SoundCloud, TIDAL and YouTube Music accounts, what it keeps on this iPhone, and which Ryotunes this is.",
+                    lead: "How Ryotunes plays, your equalizer, your SoundCloud, TIDAL and YouTube Music accounts, what it keeps on this iPhone, and which Ryotunes this is.",
                     facts: [
                         SpecFact(label: "Version", value: version),
                         SpecFact(label: "Songs", value: TimeFormat.count(tracks.count))
@@ -29,7 +29,7 @@ struct SettingsView: View {
 
                 // MARK: Playback
 
-                LithicSectionHead(title: "Playback", mark: "01 / 06")
+                LithicSectionHead(title: "Playback", mark: "01 / 07")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(1)
                 LithicSlab {
@@ -38,27 +38,36 @@ struct SettingsView: View {
                 .padding(.top, LithicMetrics.sectionTitleGap)
                 .lithicReveal(1)
 
-                // MARK: SoundCloud
+                // MARK: Equalizer
 
-                LithicSectionHead(title: "SoundCloud", mark: "02 / 06")
+                LithicSectionHead(title: "Equalizer", mark: "02 / 07")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(2)
-                SettingsSoundCloudSection()
+                SettingsEqualizerSection()
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(2)
+
+                // MARK: SoundCloud
+
+                LithicSectionHead(title: "SoundCloud", mark: "03 / 07")
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(3)
+                SettingsSoundCloudSection()
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                    .lithicReveal(3)
 
                 // MARK: TIDAL
 
-                LithicSectionHead(title: "TIDAL", mark: "03 / 06")
+                LithicSectionHead(title: "TIDAL", mark: "04 / 07")
                     .padding(.top, LithicMetrics.headerBottom)
-                    .lithicReveal(3)
+                    .lithicReveal(4)
                 SettingsTidalSection()
                     .padding(.top, LithicMetrics.sectionTitleGap)
-                    .lithicReveal(3)
+                    .lithicReveal(4)
 
                 // MARK: YouTube Music
 
-                LithicSectionHead(title: "YouTube Music", mark: "04 / 06")
+                LithicSectionHead(title: "YouTube Music", mark: "05 / 07")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 SettingsYouTubeSection()
@@ -67,31 +76,16 @@ struct SettingsView: View {
 
                 // MARK: Library
 
-                LithicSectionHead(title: "Library", mark: "05 / 06")
+                LithicSectionHead(title: "Library", mark: "06 / 07")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
-                LithicSlab {
-                    VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
-                        LithicFacts(rows: [
-                            LithicFact(label: "Songs", value: TimeFormat.count(tracks.count)),
-                            LithicFact(label: "Time", value: TimeFormat.total(tracks.reduce(0) { $0 + $1.duration })),
-                            LithicFact(label: "Kept on", value: "This iPhone"),
-                            LithicFact(label: "Sources", value: "Local files")
-                        ])
-                        LithicHairline(color: theme.colors.vein)
-                        LithicText(
-                            "Imported files are copied into Ryotunes' own folder on this iPhone.",
-                            role: .caption,
-                            color: theme.colors.fg3
-                        )
-                    }
-                }
-                .padding(.top, LithicMetrics.sectionTitleGap)
-                .lithicReveal(4)
+                SettingsLibrarySection(tracks: tracks)
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                    .lithicReveal(4)
 
                 // MARK: About
 
-                LithicSectionHead(title: "About", mark: "06 / 06")
+                LithicSectionHead(title: "About", mark: "07 / 07")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 LithicSlab {
@@ -145,6 +139,304 @@ private struct SettingsPlaybackSection: View {
             }
             LithicSlider(value: $playback.volume, label: "Volume")
         }
+    }
+}
+
+/// The five-band equalizer: an enable toggle, the ten built-in presets as a
+/// horizontal chip run, one slider per band (60 Hz to 12 kHz, -12...12 dB in
+/// half-step moves) with its live gain readout, the preamp readout computed by
+/// the active preset, and Reset back to flat. Every edit goes straight to
+/// `EqualizerController`, so the sound changes while the thumb moves and the
+/// choice is persisted. The caption says honestly where the equalizer applies:
+/// local files and progressive streams, while HLS streams play flat on iOS 17.
+private struct SettingsEqualizerSection: View {
+    @Environment(AppEnvironment.self) private var env
+    @Environment(\.lithicTheme) private var theme
+
+    private var settings: EqualizerSettings {
+        env.equalizer.settings
+    }
+
+    private var bands: [EQBand] {
+        Array(settings.bands.prefix(5))
+    }
+
+    private var enabledBinding: Binding<Bool> {
+        Binding(
+            get: { env.equalizer.settings.enabled },
+            set: { newValue in env.equalizer.setEnabled(newValue) }
+        )
+    }
+
+    private var currentPresetName: String {
+        let name = settings.preset.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "Custom" : name
+    }
+
+    var body: some View {
+        LithicSlab {
+            VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+                LithicSettingRow(
+                    title: "Equalizer",
+                    detail: "Five bands with ten presets."
+                ) {
+                    Toggle("Equalizer", isOn: enabledBinding)
+                        .labelsHidden()
+                        .toggleStyle(LithicToggleStyle())
+                        .accessibilityLabel(Text("Equalizer"))
+                }
+                LithicHairline(color: theme.colors.vein)
+                presetRow
+                bandSliders
+                preampRow
+                LithicHairline(color: theme.colors.vein)
+                LithicText(
+                    "Equalizer applies to local files and progressive streams. HLS streams play flat on iOS 17.",
+                    role: .caption,
+                    color: theme.colors.fg3
+                )
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: Presets
+
+    private var presetRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                LithicText("Preset", role: .monoSm, color: theme.colors.fg3, tracking: 1.2, uppercase: true, lineLimit: 1)
+                Spacer(minLength: 8)
+                LithicText(currentPresetName, role: .monoSm, color: theme.colors.fg2, tracking: 1.0, lineLimit: 1)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: LithicMetrics.chipGap) {
+                    ForEach(EqualizerSettings.builtInPresets, id: \.name) { preset in
+                        LithicChip(title: preset.name, isOn: settings.preset == preset.name) {
+                            env.equalizer.applyPreset(preset.name)
+                            LithicHaptics.select()
+                        }
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain)
+        }
+    }
+
+    // MARK: Bands
+
+    private var bandSliders: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(bands.enumerated()), id: \.offset) { pair in
+                EqualizerBandRow(index: pair.offset, band: pair.element)
+                    .padding(.top, pair.offset == 0 ? 0 : 4)
+            }
+        }
+    }
+
+    // MARK: Preamp and reset
+
+    private var preampRow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 8) {
+                preampReadout
+                Spacer(minLength: 8)
+                resetButton
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                preampReadout
+                resetButton
+            }
+        }
+    }
+
+    private var preampReadout: some View {
+        LithicText(EqualizerFormat.preamp(settings.preamp), role: .label, color: theme.colors.fg2, lineLimit: 1)
+    }
+
+    private var resetButton: some View {
+        LithicPlaqueButton(
+            title: "Reset",
+            systemImage: "arrow.counterclockwise",
+            tier: .line,
+            size: .small
+        ) {
+            env.equalizer.reset()
+            LithicHaptics.select()
+        }
+        .accessibilityHint(Text("Returns the equalizer to flat and turns it off"))
+    }
+}
+
+/// One equalizer band: its frequency label and live gain readout over a
+/// `LithicSlider` from -12 to +12 dB. Moves snap to half decibels and go
+/// straight to `EqualizerController.setBandGain(at:to:)`; VoiceOver reads the
+/// gain ("+3 dB") instead of a percentage.
+private struct EqualizerBandRow: View {
+    let index: Int
+    let band: EQBand
+
+    @Environment(AppEnvironment.self) private var env
+    @Environment(\.lithicTheme) private var theme
+
+    private var frequencyText: String {
+        EqualizerFormat.frequency(band.frequency)
+    }
+
+    private var gainBinding: Binding<Double> {
+        Binding(
+            get: {
+                let all = env.equalizer.settings.bands
+                return index < all.count ? all[index].gain : band.gain
+            },
+            set: { newValue in
+                let stepped = (newValue * 2).rounded() / 2
+                env.equalizer.setBandGain(at: index, to: min(max(stepped, -12), 12))
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                LithicText(frequencyText, role: .label, color: theme.colors.fg2, lineLimit: 1)
+                Spacer(minLength: 8)
+                LithicText(EqualizerFormat.gain(band.gain), role: .mono, color: theme.colors.fg3, tracking: 0.4, lineLimit: 1)
+            }
+            LithicSlider(
+                value: gainBinding,
+                range: -12...12,
+                label: "\(frequencyText) gain",
+                step: 0.5,
+                valueText: { gain in EqualizerFormat.gain(gain) }
+            )
+        }
+    }
+}
+
+/// Number formatting for the equalizer controls: frequencies as "60 Hz",
+/// "250 Hz", "1 kHz", "4 kHz" or "12 kHz"; gains as "+3 dB", "-3.5 dB" or
+/// "0 dB" (with a typographic minus); the preamp as "Preamp −6.0 dB".
+private enum EqualizerFormat {
+    static func frequency(_ hz: Double) -> String {
+        guard hz.isFinite, hz > 0 else { return "0 Hz" }
+        if hz >= 1000 {
+            let khz = hz / 1000
+            if abs(khz - khz.rounded()) < 0.05 {
+                return "\(Int(khz.rounded())) kHz"
+            }
+            return String(format: "%.1f kHz", khz)
+        }
+        return "\(Int(hz.rounded())) Hz"
+    }
+
+    static func gain(_ gain: Double) -> String {
+        guard gain.isFinite else { return "0 dB" }
+        let value = (gain * 10).rounded() / 10
+        if abs(value) < 0.05 { return "0 dB" }
+        let sign = value > 0 ? "+" : "−"
+        let magnitude = abs(value)
+        if abs(magnitude - magnitude.rounded()) < 0.05 {
+            return "\(sign)\(Int(magnitude.rounded())) dB"
+        }
+        return String(format: "%@%.1f dB", sign, magnitude)
+    }
+
+    static func preamp(_ value: Double) -> String {
+        guard value.isFinite else { return "Preamp 0.0 dB" }
+        let rounded = (value * 10).rounded() / 10
+        if abs(rounded) < 0.05 { return "Preamp 0.0 dB" }
+        let sign = rounded > 0 ? "+" : "−"
+        return String(format: "Preamp %@%.1f dB", sign, abs(rounded))
+    }
+}
+
+/// The Library slab: real song count, total time, the downloads summary
+/// ("3 tracks · 24.1 MB" or "No downloads yet"), where files live, and a
+/// dangerLine "Remove all downloads" plaque that asks in a Lithic confirm
+/// before clearing the downloaded files. A failure raises a Lithic dialog;
+/// success raises a placard. The plaque only shows while there is something
+/// to remove.
+private struct SettingsLibrarySection: View {
+    let tracks: [Track]
+
+    @Environment(AppEnvironment.self) private var env
+    @Environment(LithicOverlayCenter.self) private var overlays
+    @Environment(\.lithicTheme) private var theme
+
+    private var downloads: [DownloadedTrack] {
+        env.downloads.items
+    }
+
+    private var downloadBytes: Int64 {
+        downloads.reduce(Int64(0)) { $0 + $1.fileSize }
+    }
+
+    var body: some View {
+        LithicSlab {
+            VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+                LithicFacts(rows: [
+                    LithicFact(label: "Songs", value: TimeFormat.count(tracks.count)),
+                    LithicFact(label: "Time", value: TimeFormat.total(tracks.reduce(0) { $0 + $1.duration })),
+                    LithicFact(
+                        label: "Downloads",
+                        value: DownloadCopy.summary(count: downloads.count, bytes: downloadBytes)
+                    ),
+                    LithicFact(label: "Kept on", value: "This iPhone"),
+                    LithicFact(label: "Sources", value: "Local files")
+                ])
+                LithicHairline(color: theme.colors.vein)
+                LithicText(
+                    "Imported files are copied into Ryotunes' own folder on this iPhone. Downloads are kept here for offline listening.",
+                    role: .caption,
+                    color: theme.colors.fg3
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                if !downloads.isEmpty {
+                    HStack(spacing: 8) {
+                        LithicPlaqueButton(
+                            title: "Remove all downloads",
+                            systemImage: "trash",
+                            tier: .dangerLine,
+                            size: .small
+                        ) {
+                            confirmRemoveAll()
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func confirmRemoveAll() {
+        let count = downloads.count
+        guard count > 0 else { return }
+        let downloadsManager = env.downloads
+        let overlayCenter = overlays
+        let subject = count == 1 ? "The downloaded track is" : "All \(count) downloaded tracks are"
+        overlayCenter.present(LithicDialogModel(
+            title: "Remove all downloads?",
+            message: "\(subject) removed from this iPhone. They stay in your library and can be downloaded again.",
+            actions: [
+                LithicDialogAction(title: "Cancel", kind: .quiet, action: {}),
+                LithicDialogAction(title: "Remove all", kind: .danger) {
+                    do {
+                        try downloadsManager.removeAll()
+                        overlayCenter.showPlacard("Removed all downloads")
+                        LithicHaptics.select()
+                    } catch {
+                        let message = error.localizedDescription
+                        overlayCenter.present(LithicDialogModel(
+                            title: "Could not remove downloads",
+                            message: "\(message) Try again.",
+                            actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                        ))
+                    }
+                }
+            ]
+        ))
     }
 }
 

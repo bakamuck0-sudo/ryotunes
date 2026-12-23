@@ -4,8 +4,8 @@ import MediaPlayer
 import Observation
 import UIKit
 
-/// Owns queue state (via `QueueEngine`) and the AVPlayer transport for the
-/// playback lane. SwiftUI observes the read-only properties; mutations go
+/// Owns queue state (via `QueueEngine`) and the AVQueuePlayer transport for
+/// the playback lane. SwiftUI observes the read-only properties; mutations go
 /// through the public methods below.
 ///
 /// Local files load synchronously from `musicRoot`. Remote tracks (pass 2)
@@ -13,6 +13,12 @@ import UIKit
 /// `TrackStreamResolver`; a generation token guards every async step so rapid
 /// skips cancel earlier work. Entries the resolver cannot play are dropped on
 /// restore.
+///
+/// Gapless playback uses `AVQueuePlayer` lookahead: after loading the current
+/// entry the controller prepares the natural-completion next entry as the
+/// second queue item (local items immediately, remote items after an async
+/// resolve). Natural end-of-item completion adopts that queued item without
+/// reloading; without a ready lookahead the existing end-of-item path runs.
 @MainActor
 @Observable
 final class PlaybackController {
@@ -36,6 +42,7 @@ final class PlaybackController {
     private let settings: SettingsStore
     private let musicRoot: URL
     private let resolver: TrackStreamResolver
+    @ObservationIgnored private let equalizer: EqualizerController?
     private let artworkCache = NowPlayingArtworkCache()
 
     /// Source of truth for the queue. `@Observable` tracks mutations to this
@@ -56,11 +63,20 @@ final class PlaybackController {
 
     // MARK: - Transport state (not observed by SwiftUI)
 
-    @ObservationIgnored private var player = AVPlayer()
+    @ObservationIgnored private var player = AVQueuePlayer()
     @ObservationIgnored private var currentItem: AVPlayerItem?
-    @ObservationIgnored private var preloadedItem: AVPlayerItem?
-    @ObservationIgnored private var preloadedIndex: Int?
-    @ObservationIgnored private var preloadedEntryID: UUID?
+    /// Gapless lookahead item queued behind the current item (second item of
+    /// the queue player). Metadata records the entry it was prepared for so
+    /// adoption can verify the row still matches before advancing.
+    @ObservationIgnored private var lookaheadItem: AVPlayerItem?
+    @ObservationIgnored private var lookaheadIndex: Int?
+    @ObservationIgnored private var lookaheadEntryID: UUID?
+    @ObservationIgnored private var lookaheadGeneration: UInt64?
+    @ObservationIgnored private var lookaheadDurationURL: URL?
+    @ObservationIgnored private var lookaheadResolveTask: Task<Void, Never>?
+    @ObservationIgnored private var lookaheadSequence: UInt64 = 0
+    @ObservationIgnored private var lookaheadFailedObserverToken: NSObjectProtocol?
+    @ObservationIgnored private var lookaheadStatusObservation: NSKeyValueObservation?
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var seekSequence: UInt64 = 0
     @ObservationIgnored private var isSeeking = false
@@ -143,19 +159,22 @@ final class PlaybackController {
     /// `musicRoot` resolves local track files (`localPath` relative paths).
     /// `resolver` defaults to local files only (`TrackStreamResolver.localOnly`);
     /// `AppEnvironment` injects one backed by the provider registry.
+    /// `equalizer` is attached to every `AVPlayerItem` the controller creates
+    /// (current, lookahead and media-services-reset rebuilds).
     init(
         settings: SettingsStore,
         musicRoot: URL = LocalPaths.musicRoot,
-        resolver: TrackStreamResolver? = nil
+        resolver: TrackStreamResolver? = nil,
+        equalizer: EqualizerController? = nil
     ) {
         self.settings = settings
         self.musicRoot = musicRoot
         self.resolver = resolver ?? TrackStreamResolver.localOnly(musicRoot: musicRoot)
+        self.equalizer = equalizer
         let loadedVolume = Self.loadVolume(from: settings)
         self.volumeStorage = loadedVolume
         self.lastPersistedVolumePercent = Int((loadedVolume * 100).rounded())
         self.player.volume = Float(loadedVolume)
-        self.player.actionAtItemEnd = .none
         installTimeObserver()
         installNotificationObservers()
         installRemoteCommands()
@@ -315,7 +334,7 @@ final class PlaybackController {
             lastError = nil
             loadCurrentEntry(autoplay: false)
         } else {
-            schedulePreload()
+            scheduleLookahead()
             persistQueueState()
         }
     }
@@ -329,7 +348,7 @@ final class PlaybackController {
             lastError = nil
             loadCurrentEntry(autoplay: false)
         } else {
-            schedulePreload()
+            scheduleLookahead()
             persistQueueState()
         }
     }
@@ -350,7 +369,7 @@ final class PlaybackController {
             lastError = nil
             loadCurrentEntry(autoplay: false)
         } else {
-            schedulePreload()
+            scheduleLookahead()
             persistQueueState()
         }
     }
@@ -388,7 +407,7 @@ final class PlaybackController {
             lastError = nil
             loadCurrentEntry(autoplay: false)
         } else {
-            schedulePreload()
+            scheduleLookahead()
             persistQueueState()
         }
     }
@@ -397,25 +416,25 @@ final class PlaybackController {
     /// not reloaded even when the current row is the one moved.
     func moveInQueue(from: Int, to: Int) {
         guard engine.move(from: from, to: to) else { return }
-        schedulePreload()
+        scheduleLookahead()
         persistQueueState()
     }
 
     func toggleShuffle() {
         engine.toggleShuffle()
-        schedulePreload()
+        scheduleLookahead()
         persistQueueState()
     }
 
     func setRepeatMode(_ mode: RepeatMode) {
         engine.setRepeatMode(mode)
-        schedulePreload()
+        scheduleLookahead()
         persistQueueState()
     }
 
     func toggleStopAfterCurrent() {
         engine.toggleStopAfterCurrent()
-        schedulePreload()
+        scheduleLookahead()
         persistQueueState()
     }
 
@@ -440,6 +459,7 @@ final class PlaybackController {
             return
         }
         if duration > 0, position >= duration - 0.05 {
+            reattachCurrentItemIfNeeded()
             performSeek(to: 0, updateInfo: false, persist: false)
         }
         activateAudioSession()
@@ -448,19 +468,41 @@ final class PlaybackController {
         updateNowPlaying()
     }
 
+    /// AVQueuePlayer can drop a finished item from its queue when there is no
+    /// next item (repeat-one restart, or pressing play at the end of the queue).
+    /// Reinstall the current item so seeking back to zero and playing works like
+    /// the previous single-item AVPlayer.
+    private func reattachCurrentItemIfNeeded() {
+        guard let current = currentItem else { return }
+        if player.currentItem !== current {
+            player.replaceCurrentItem(with: current)
+        }
+    }
+
     private func startTrack(at index: Int, autoplay: Bool) {
         guard engine.entries.indices.contains(index) else { return }
         engine.playEntry(at: index)
         loadCurrentEntry(autoplay: autoplay)
     }
 
-    /// Loads the engine's current entry into the AVPlayer. Local files resolve
-    /// synchronously (reusing a preloaded item when the index and entry
-    /// identity still match); remote tracks resolve asynchronously and install
-    /// their item only if the generation and entry identity are still current.
+    /// Loads the engine's current entry into the AVQueuePlayer. Local files
+    /// resolve synchronously (reusing a matching queued local lookahead item
+    /// when the index and entry identity still match); remote tracks resolve
+    /// asynchronously and install their item only if the generation and entry
+    /// identity are still current. Any previous lookahead is invalidated and
+    /// the loaded entry primes its own following lookahead.
     private func loadCurrentEntry(autoplay: Bool, startPosition: Double? = nil) {
         guard let index = engine.currentIndex, engine.entries.indices.contains(index) else { return }
         let entry = engine.entries[index]
+
+        // Manual next/prev/jump onto a preloaded local entry: detach the queued
+        // lookahead item and reuse it as the new current item. Remote lookahead
+        // items are resolved fresh as current, matching pass-2 semantics.
+        var reusableLocalItem: AVPlayerItem?
+        if entry.track.isLocal {
+            reusableLocalItem = detachLookaheadForReuse(index: index, entry: entry)
+        }
+        invalidateLookahead()
 
         generation &+= 1
         let gen = generation
@@ -491,25 +533,25 @@ final class PlaybackController {
 
         if entry.track.isLocal {
             let item: AVPlayerItem
-            if let preloaded = preloadedItem, preloadedIndex == index, preloadedEntryID == entry.entryID {
-                item = preloaded
-            } else if let url = localMediaURL(for: entry.track) {
-                item = AVPlayerItem(url: url)
+            let localURL = localMediaURL(for: entry.track)
+            if let reusableLocalItem {
+                item = reusableLocalItem
+            } else if let localURL {
+                item = AVPlayerItem(url: localURL)
+                equalizer?.attach(to: item)
             } else {
                 handleLoadFailure(message: "The audio file for this track is missing.")
                 return
             }
-            clearPreload()
             installLoadedItem(
                 item,
                 entry: entry,
                 shouldPlay: autoplay,
                 startPosition: clampedStart,
                 generation: gen,
-                durationURL: localMediaURL(for: entry.track)
+                durationURL: localURL
             )
         } else {
-            clearPreload()
             beginRemoteResolve(
                 entry: entry,
                 generation: gen,
@@ -520,7 +562,7 @@ final class PlaybackController {
     }
 
     /// Installs a ready `AVPlayerItem` for the current entry and wires the
-    /// observers, autoplay state, duration load, preload and persistence.
+    /// observers, autoplay state, duration load, lookahead and persistence.
     /// Shared by the local fast path and the async remote-resolve paths.
     private func installLoadedItem(
         _ item: AVPlayerItem,
@@ -550,7 +592,7 @@ final class PlaybackController {
         }
 
         loadDuration(for: item, generation: gen, fallbackDuration: entry.track.duration, durationURL: durationURL)
-        schedulePreload()
+        scheduleLookahead()
         persistQueueState()
     }
 
@@ -564,6 +606,7 @@ final class PlaybackController {
         autoplay: Bool,
         startPosition: Double?
     ) {
+        invalidateLookahead()
         currentItem = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -618,14 +661,8 @@ final class PlaybackController {
         startPosition: Double?,
         generation gen: UInt64
     ) {
-        let item: AVPlayerItem
-        if stream.headers.isEmpty {
-            item = AVPlayerItem(url: stream.url)
-        } else {
-            let options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": stream.headers]
-            let asset = AVURLAsset(url: stream.url, options: options)
-            item = AVPlayerItem(asset: asset)
-        }
+        let item = makePlayerItem(url: stream.url, headers: stream.headers)
+        equalizer?.attach(to: item)
         installLoadedItem(
             item,
             entry: entry,
@@ -636,11 +673,22 @@ final class PlaybackController {
         )
     }
 
+    /// Builds an `AVPlayerItem` for `url`, passing the undocumented
+    /// header-fields key only when the stream actually carries extra headers.
+    private func makePlayerItem(url: URL, headers: [String: String]) -> AVPlayerItem {
+        if headers.isEmpty {
+            return AVPlayerItem(url: url)
+        }
+        let options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        let asset = AVURLAsset(url: url, options: options)
+        return AVPlayerItem(asset: asset)
+    }
+
     /// The current entry could not be loaded (missing local file or a failed
     /// stream resolve): stay on the row, paused, surface the error. The entry
     /// stays in the queue so a later play attempt retries it.
     private func handleLoadFailure(message: String) {
-        clearPreload()
+        invalidateLookahead()
         currentItem = nil
         isResolvingRemote = false
         player.pause()
@@ -652,7 +700,6 @@ final class PlaybackController {
         retryProgressBaseline = 0
         position = 0
         lastError = message
-        schedulePreload()
         persistQueueState()
     }
 
@@ -752,34 +799,152 @@ final class PlaybackController {
         }
     }
 
-    /// Preloads the AVPlayerItem that will play after the current entry. Reuses
-    /// an existing preload when the upcoming index and entry identity still
-    /// match. Pass 2 preloads local files only; remote streams are resolved
-    /// fresh when they become current.
-    private func schedulePreload() {
-        guard let next = engine.upcomingIndex(),
-              engine.entries.indices.contains(next),
-              next != engine.currentIndex else {
-            clearPreload()
-            return
-        }
-        let entry = engine.entries[next]
-        guard entry.track.isLocal, let url = localMediaURL(for: entry.track) else {
-            clearPreload()
-            return
-        }
-        if preloadedIndex == next, preloadedEntryID == entry.entryID, preloadedItem != nil {
-            return
-        }
-        preloadedItem = AVPlayerItem(url: url)
-        preloadedIndex = next
-        preloadedEntryID = entry.entryID
+    // MARK: - Gapless lookahead
+
+    /// Index the gapless lookahead should prepare after the current entry, or
+    /// `nil` when there is nothing distinct to prepare: end of queue with
+    /// repeat off, repeat-one (loops the same item), stop-after-current (the
+    /// one-shot stop wins over natural advance) or a single-entry repeat-all
+    /// loop. Matches what `handleItemDidPlayToEnd` would advance to.
+    nonisolated static func lookaheadIndex(in engine: QueueEngine) -> Int? {
+        guard !engine.stopAfterCurrent,
+              let index = engine.upcomingIndex(),
+              index != engine.currentIndex else { return nil }
+        return index
     }
 
-    private func clearPreload() {
-        preloadedItem = nil
-        preloadedIndex = nil
-        preloadedEntryID = nil
+    /// Invalidates any existing lookahead and prepares the entry that will
+    /// follow the current entry on natural completion. Local next items are
+    /// built and enqueued immediately; remote next items resolve asynchronously
+    /// and are enqueued once resolved, guarded by generation and entry identity.
+    private func scheduleLookahead() {
+        invalidateLookahead()
+        guard currentItem != nil,
+              let currentIndex = engine.currentIndex,
+              engine.entries.indices.contains(currentIndex),
+              let nextIndex = Self.lookaheadIndex(in: engine),
+              engine.entries.indices.contains(nextIndex),
+              nextIndex != currentIndex else { return }
+        let entry = engine.entries[nextIndex]
+        let gen = generation
+        if entry.track.isLocal {
+            guard let url = localMediaURL(for: entry.track) else { return }
+            let item = makePlayerItem(url: url, headers: [:])
+            enqueueLookahead(
+                item,
+                index: nextIndex,
+                entryID: entry.entryID,
+                durationURL: url,
+                generation: gen
+            )
+            return
+        }
+
+        lookaheadSequence &+= 1
+        let sequence = lookaheadSequence
+        let resolver = self.resolver
+        let track = entry.track
+        lookaheadResolveTask?.cancel()
+        lookaheadResolveTask = Task { @MainActor [weak self] in
+            do {
+                let stream = try await resolver.resolve(track)
+                guard let self,
+                      !Task.isCancelled,
+                      self.generation == gen,
+                      self.lookaheadSequence == sequence,
+                      self.currentItem != nil,
+                      self.lookaheadItem == nil,
+                      self.engine.currentIndex == currentIndex,
+                      Self.lookaheadIndex(in: self.engine) == nextIndex,
+                      self.engine.entries.indices.contains(nextIndex),
+                      self.engine.entries[nextIndex].entryID == entry.entryID else { return }
+                let item = self.makePlayerItem(url: stream.url, headers: stream.headers)
+                self.enqueueLookahead(
+                    item,
+                    index: nextIndex,
+                    entryID: entry.entryID,
+                    durationURL: stream.url.isFileURL ? stream.url : nil,
+                    generation: gen
+                )
+                self.lookaheadResolveTask = nil
+            } catch {
+                // A lookahead resolve failure is silent: the normal end-of-item
+                // handler resolves the next entry when the current one ends.
+                guard let self,
+                      self.generation == gen,
+                      self.lookaheadSequence == sequence else { return }
+                self.lookaheadResolveTask = nil
+            }
+        }
+    }
+
+    /// Attaches the equalizer, inserts `item` after the current item in the
+    /// queue player and records lookahead metadata. Never replaces the current
+    /// item and never appends when the row/generation changed in the meantime.
+    private func enqueueLookahead(
+        _ item: AVPlayerItem,
+        index: Int,
+        entryID: UUID,
+        durationURL: URL?,
+        generation gen: UInt64
+    ) {
+        guard gen == generation,
+              let current = currentItem,
+              lookaheadItem == nil,
+              engine.entries.indices.contains(index),
+              engine.entries[index].entryID == entryID,
+              Self.lookaheadIndex(in: engine) == index,
+              player.items().contains(where: { $0 === current }),
+              let lastItem = player.items().last else { return }
+        equalizer?.attach(to: item)
+        player.insert(item, after: lastItem)
+        lookaheadItem = item
+        lookaheadIndex = index
+        lookaheadEntryID = entryID
+        lookaheadGeneration = gen
+        lookaheadDurationURL = durationURL
+        installLookaheadObservers(for: item, generation: gen)
+    }
+
+    /// Detaches a queued local lookahead item that is about to become current
+    /// so `loadCurrentEntry` can reuse it without rebuilding the item.
+    private func detachLookaheadForReuse(index: Int, entry: QueueEntry) -> AVPlayerItem? {
+        guard let item = lookaheadItem,
+              lookaheadIndex == index,
+              lookaheadEntryID == entry.entryID else { return nil }
+        if player.currentItem !== item, player.items().contains(where: { $0 === item }) {
+            player.remove(item)
+        }
+        lookaheadSequence &+= 1
+        lookaheadResolveTask?.cancel()
+        lookaheadResolveTask = nil
+        removeLookaheadObservers()
+        lookaheadItem = nil
+        lookaheadIndex = nil
+        lookaheadEntryID = nil
+        lookaheadGeneration = nil
+        lookaheadDurationURL = nil
+        return item
+    }
+
+    /// Cancels any in-flight lookahead resolve and removes the queued lookahead
+    /// item from the queue player without disturbing the current item. Safe to
+    /// call repeatedly and when no lookahead exists.
+    private func invalidateLookahead() {
+        lookaheadSequence &+= 1
+        lookaheadResolveTask?.cancel()
+        lookaheadResolveTask = nil
+        removeLookaheadObservers()
+        if let item = lookaheadItem,
+           player.currentItem !== item,
+           player.items().contains(where: { $0 === item }) {
+            player.remove(item)
+        }
+        lookaheadItem = nil
+        lookaheadIndex = nil
+        lookaheadEntryID = nil
+        lookaheadGeneration = nil
+        lookaheadDurationURL = nil
     }
 
     // MARK: - Item observers
@@ -848,11 +1013,76 @@ final class PlaybackController {
         itemStatusObservation = nil
     }
 
+    /// Installs failure observers on a queued lookahead item so a failing
+    /// future stream can be dropped silently (or handled as current if the
+    /// queue player already advanced to it). End-of-item handling is installed
+    /// by `installItemObservers` once the item is adopted as current.
+    private func installLookaheadObservers(for item: AVPlayerItem, generation gen: UInt64) {
+        removeLookaheadObservers()
+        let center = NotificationCenter.default
+        let itemID = ObjectIdentifier(item)
+
+        lookaheadFailedObserverToken = center.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
+            Task { @MainActor in
+                self?.handleLookaheadDidFail(itemID: itemID, generation: gen, message: message)
+            }
+        }
+
+        lookaheadStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            let failedItemID = ObjectIdentifier(item)
+            let message = item.error?.localizedDescription
+            Task { @MainActor in
+                self?.handleLookaheadDidFail(itemID: failedItemID, generation: gen, message: message)
+            }
+        }
+        if item.status == .failed {
+            let message = item.error?.localizedDescription
+            Task { @MainActor [weak self] in
+                self?.handleLookaheadDidFail(itemID: itemID, generation: gen, message: message)
+            }
+        }
+    }
+
+    private func removeLookaheadObservers() {
+        let center = NotificationCenter.default
+        if let token = lookaheadFailedObserverToken {
+            center.removeObserver(token)
+            lookaheadFailedObserverToken = nil
+        }
+        lookaheadStatusObservation?.invalidate()
+        lookaheadStatusObservation = nil
+    }
+
     private func handleItemDidPlayToEnd(itemID: ObjectIdentifier, generation gen: UInt64) {
         guard gen == generation,
               let current = currentItem,
               ObjectIdentifier(current) == itemID else { return }
         guard engine.currentIndex.map({ engine.entries.indices.contains($0) }) ?? false else { return }
+
+        // Gapless adoption: when a lookahead item was queued for the natural
+        // completion next entry, AVQueuePlayer has already advanced to it. Adopt
+        // it without reloading so the transition has no gap.
+        if let look = lookaheadItem,
+           let lookIndex = lookaheadIndex,
+           let lookEntryID = lookaheadEntryID,
+           !engine.stopAfterCurrent,
+           engine.repeatMode != .one,
+           engine.entries.indices.contains(lookIndex),
+           engine.entries[lookIndex].entryID == lookEntryID,
+           Self.lookaheadIndex(in: engine) == lookIndex,
+           player.items().contains(where: { $0 === look }) {
+            adoptLookaheadItem(look, index: lookIndex, entryID: lookEntryID)
+            return
+        }
+        // No adoptable lookahead: drop any stale queued item before the normal
+        // end-of-item path (which replaces the current item / clears the queue).
+        invalidateLookahead()
 
         // The stream played to completion: allow a future failure to retry.
         if let entryID = engine.current?.entryID {
@@ -875,6 +1105,7 @@ final class PlaybackController {
         }
 
         if engine.repeatMode == .one {
+            reattachCurrentItemIfNeeded()
             performSeek(to: 0, updateInfo: false, persist: false)
             activateAudioSession()
             player.play()
@@ -895,6 +1126,97 @@ final class PlaybackController {
             persistPosition(force: true)
             updateNowPlaying()
         }
+    }
+
+    /// Follows the lookahead item the queue player already advanced to on
+    /// natural completion. Bumps the generation so callbacks from the ended
+    /// item are ignored, advances the engine to the lookahead row, resets
+    /// per-entry state, persists position/index and re-primes the following
+    /// lookahead.
+    private func adoptLookaheadItem(_ item: AVPlayerItem, index: Int, entryID: UUID) {
+        guard engine.entries.indices.contains(index),
+              engine.entries[index].entryID == entryID else {
+            invalidateLookahead()
+            return
+        }
+        let entry = engine.entries[index]
+        let previousEntryID = engine.current?.entryID
+        let durationURL = lookaheadDurationURL
+
+        generation &+= 1
+        let gen = generation
+        seekSequence &+= 1
+        removeItemObservers()
+        removeLookaheadObservers()
+        lookaheadResolveTask?.cancel()
+        lookaheadResolveTask = nil
+        lookaheadSequence &+= 1
+        lookaheadItem = nil
+        lookaheadIndex = nil
+        lookaheadEntryID = nil
+        lookaheadGeneration = nil
+        lookaheadDurationURL = nil
+
+        currentItem = item
+        engine.playEntry(at: index)
+        isResolvingRemote = false
+        pendingSeek = nil
+        resumeAfterPendingSeek = false
+        isSeeking = false
+        streamRetryCounts = streamRetryCounts.filter { $0.key == entry.entryID }
+        if let previousEntryID {
+            streamRetryCounts[previousEntryID] = nil
+        }
+        retryProgressBaseline = 0
+        position = 0
+        let itemDuration = item.duration.seconds
+        if itemDuration.isFinite && itemDuration > 0 {
+            duration = itemDuration
+        } else {
+            duration = max(0, entry.track.duration)
+        }
+        playedReported = false
+        lastError = nil
+
+        installItemObservers(for: item, generation: gen)
+        if isPlaying {
+            activateAudioSession()
+            player.play()
+        } else {
+            player.pause()
+        }
+        persistPosition(force: true)
+        loadDuration(
+            for: item,
+            generation: gen,
+            fallbackDuration: entry.track.duration,
+            durationURL: durationURL
+        )
+        persistQueueState()
+        scheduleLookahead()
+    }
+
+    /// Handles a failure notification/KVO from a queued lookahead item. If the
+    /// queue player already advanced to it, the item is adopted and the normal
+    /// current-item failure path runs (retry once / fall back). Otherwise only
+    /// that future item is removed and no error is surfaced for a track that
+    /// has not started playing.
+    private func handleLookaheadDidFail(itemID: ObjectIdentifier, generation gen: UInt64, message: String?) {
+        guard let look = lookaheadItem, ObjectIdentifier(look) == itemID else { return }
+        if player.currentItem === look, currentItem !== look {
+            if let index = lookaheadIndex,
+               let entryID = lookaheadEntryID,
+               gen == lookaheadGeneration,
+               engine.entries.indices.contains(index),
+               engine.entries[index].entryID == entryID,
+               Self.lookaheadIndex(in: engine) == index {
+                adoptLookaheadItem(look, index: index, entryID: entryID)
+                handleItemDidFail(itemID: itemID, generation: generation, message: message)
+                return
+            }
+        }
+        guard gen == lookaheadGeneration else { return }
+        invalidateLookahead()
     }
 
     private func handleItemDidFail(itemID: ObjectIdentifier, generation gen: UInt64, message: String?) {
@@ -937,7 +1259,7 @@ final class PlaybackController {
         let gen = generation
         seekSequence &+= 1
         removeItemObservers()
-        clearPreload()
+        invalidateLookahead()
         currentItem = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -1021,6 +1343,7 @@ final class PlaybackController {
         generation &+= 1
         seekSequence &+= 1
         removeItemObservers()
+        invalidateLookahead()
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentItem = nil
@@ -1176,6 +1499,7 @@ final class PlaybackController {
                 return
             }
             if duration > 0, position >= duration - 0.05 {
+                reattachCurrentItemIfNeeded()
                 performSeek(to: 0, updateInfo: false, persist: false)
             }
             activateAudioSession()
@@ -1206,15 +1530,12 @@ final class PlaybackController {
         audioSessionConfigured = false
         flushVolume()
 
+        invalidateLookahead()
         generation &+= 1
         seekSequence &+= 1
         removeItemObservers()
-        rebuildPlayer()
         currentItem = nil
         isResolvingRemote = false
-        preloadedItem = nil
-        preloadedIndex = nil
-        preloadedEntryID = nil
         pendingSeek = nil
         resumeAfterPendingSeek = false
         isSeeking = false
@@ -1222,6 +1543,7 @@ final class PlaybackController {
         retryProgressBaseline = 0
         playedReported = false
         lastPositionPersistDate = Date.distantPast
+        rebuildPlayer()
 
         guard hadTrack else {
             updateNowPlaying()
@@ -1242,11 +1564,19 @@ final class PlaybackController {
         }
         player.pause()
         player.replaceCurrentItem(with: nil)
-        let fresh = AVPlayer()
-        fresh.actionAtItemEnd = .none
+        let fresh = AVQueuePlayer()
         fresh.volume = Float(volumeStorage)
         player = fresh
         installTimeObserver()
+        // Defensive: if a current item is still attached, restore it on the new
+        // queue player and re-prime lookahead. Media-services reset normally
+        // clears `currentItem` first and reloads through `loadCurrentEntry`,
+        // which also attaches the equalizer and reinstalls item observers.
+        if let item = currentItem {
+            equalizer?.attach(to: item)
+            player.replaceCurrentItem(with: item)
+            scheduleLookahead()
+        }
     }
 
     // MARK: - Remote commands and Now Playing
@@ -1393,11 +1723,11 @@ final class PlaybackController {
         generation &+= 1
         seekSequence &+= 1
         removeItemObservers()
+        invalidateLookahead()
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentItem = nil
         isResolvingRemote = false
-        clearPreload()
         streamRetryCounts.removeAll()
         pendingSeek = nil
         resumeAfterPendingSeek = false
@@ -1408,6 +1738,41 @@ final class PlaybackController {
         retryProgressBaseline = 0
         playedReported = false
         lastPositionPersistDate = Date.distantPast
+    }
+
+    // MARK: - Test hooks (internal)
+
+    var lookaheadIndexForTesting: Int? { lookaheadIndex }
+    var lookaheadEntryIDForTesting: UUID? { lookaheadEntryID }
+    var lookaheadItemForTesting: AVPlayerItem? { lookaheadItem }
+    var currentItemForTesting: AVPlayerItem? { currentItem }
+    var queuedItemCountForTesting: Int { player.items().count }
+    var generationForTesting: UInt64 { generation }
+
+    /// Drives the natural end-of-item handler for the current item without
+    /// waiting on real audio playback.
+    func simulateItemDidPlayToEndForTesting() {
+        guard let current = currentItem else { return }
+        handleItemDidPlayToEnd(itemID: ObjectIdentifier(current), generation: generation)
+    }
+
+    /// Drives the lookahead failure path for the queued lookahead item.
+    func simulateLookaheadFailureForTesting(message: String? = nil) {
+        guard let item = lookaheadItem else { return }
+        handleLookaheadDidFail(
+            itemID: ObjectIdentifier(item),
+            generation: lookaheadGeneration ?? generation,
+            message: message
+        )
+    }
+
+    /// Drives the periodic tick with an explicit playing flag so history
+    /// threshold tests do not depend on real audio playback.
+    func simulatePeriodicTickForTesting(seconds: Double, playing: Bool) {
+        let previous = isPlaying
+        isPlaying = playing
+        handlePeriodicTick(seconds)
+        isPlaying = previous
     }
 
     // MARK: - Local file resolution and error copy

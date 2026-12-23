@@ -1046,3 +1046,260 @@ final class PlaylistStore: Sendable {
   App/AppEnvironment.swift, RyotunesTests/HistoryTests.swift
 - design (@designer): UI/**, Design/** (if needed), ios/DESIGN.md
 - PERSISTENCE.md v2 migration + tables: orchestrator.
+
+## Pass 7 contract — Search filters + gapless + equalizer + downloads
+
+Scope: kind-filtered search (tracks / albums / artists / playlists as each provider
+allows, with browse cards opening existing playlist/album/artist pages), gapless
+playback via `AVQueuePlayer`, a five-band parametric equalizer applied with
+`MTAudioProcessingTap` to local/progressive streams (HLS plays flat on iOS 17), and
+offline downloads of resolved progressive streams (YouTube Music m4a, TIDAL FLAC;
+SoundCloud/Radio HLS is not downloadable this pass). Deferred: TIDAL DASH→HLS shim,
+YouTube Music lyrics.
+Go references: `internal/provider/{soundcloud,youtube,tidal}` search,
+`internal/eq/{model,presets,response,filter}.go`, `internal/model/equalizer.go`,
+`internal/queue/{resolve,events}.go` (gapless lookahead/adopt), `internal/downloads/**`
+(yt-dlp replaced by native URLSession download of resolved progressive streams).
+
+### Search (Core/Providers + UI/SearchView)
+
+```swift
+struct SearchPage: Sendable, Equatable {
+    let tracks: [Track]         // .tracks results
+    let items: [BrowseItem]     // .albums / .artists / .playlists results
+    let next: String?           // opaque continuation
+    init(tracks: [Track] = [], items: [BrowseItem] = [], next: String? = nil)
+}
+extension MusicProvider {
+    var supportedSearchKinds: [SearchKind] { [.tracks] }   // display order
+}
+```
+- `search(_:kind:offset:limit:)` returns `tracks` for `.tracks`, `items` for card
+  kinds (tracks empty); unsupported kind returns an empty page. `searchMore(_:)`
+  continues the same kind encoded inside the opaque `next` token (per provider).
+- SoundCloud: `supportedSearchKinds = [.tracks, .playlists, .artists]`.
+  `.tracks` unchanged. `.playlists` → `GET /search/playlists?q=&limit=&offset=` →
+  `SCPlaylist.toBrowseItem()` (kind `.playlist`, id `sc:playlist:<n>`). `.artists` →
+  `GET /search/users?q=&limit=&offset=` → `SCUser` → `BrowseItem(kind: .artist,
+  id: sc:user:<n>, title: display name, subtitle: "Artist", thumbnail: avatar)`.
+  Tokens carry kind + query + offset, paged while `next_href` exists. `.albums` empty.
+- YouTube: `supportedSearchKinds = [.tracks, .albums, .artists, .playlists]`.
+  Use existing `YouTubeSearchFilter` params on WEB_REMIX `search`; `.tracks` unchanged.
+  Card kinds parse `musicShelfRenderer` / `musicResponsiveListItemRenderer` /
+  grid entries into `BrowseItem(provider: .youtube)`; ids are the raw browse ids
+  accepted by `YouTubeProvider.playlist(id:)` / `artist(id:)` (album `MPRE…`,
+  playlist `VLPL…`, artist `UC…`). Continuation token encodes kind + continuation
+  so `searchMore` parses the same card kind. Skip malformed/`IsVideo` rows.
+- TIDAL: `supportedSearchKinds = [.tracks, .albums, .artists, .playlists]`.
+  Track paging unchanged. Card kinds map the same `GET /search` response
+  (artists/albums/playlists) to `BrowseItem` with ids `tidal:artist:<n>`,
+  `tidal:album:<n>`, `tidal:playlist:<uuid>`; no continuation.
+- Radio: unchanged (`[.tracks]`).
+- Tests: per provider fixtures for each supported kind, ids/kinds/titles/subtitles/
+  thumbnails, `searchMore` round-trip for SoundCloud + YouTube cards, unsupported kind
+  returns empty, malformed entries skipped; existing tests stay green.
+
+### Equalizer (Core/Audio — new files)
+
+Persistence key `equalizer_json` stores Go-compatible versioned JSON
+`{"version":1,"active":{...}}` where `active` is `EqualizerSettings`:
+`enabled`, `preamp`, `preset`, `bands:[{type, frequency, gain, q, enabled}]`
+(`type` raw values `peak|lowshelf|highshelf|lowpass|highpass|notch|bandpass`).
+Any read problem (missing/corrupt/unknown version) → in-memory `.flat`; raw value is
+only overwritten on the next user edit.
+
+```swift
+enum EQBandType: String, Codable, Sendable { case peak, lowShelf = "lowshelf", highShelf = "highshelf", lowPass = "lowpass", highPass = "highpass", notch, bandPass = "bandpass" }
+struct EQBand: Codable, Sendable, Equatable {
+    var type: EQBandType; var frequency: Double; var gain: Double; var q: Double; var enabled: Bool
+}
+struct EqualizerPreset: Sendable, Equatable { let name: String; let preamp: Double; let bands: [EQBand] }
+struct EqualizerSettings: Codable, Sendable, Equatable {
+    var enabled: Bool; var preamp: Double; var bands: [EQBand]; var preset: String
+    static let flat: EqualizerSettings              // disabled, "Flat", 5 bands from Go eq.Default()
+    static let builtInPresets: [EqualizerPreset]    // 10 Go presets, exact names/bands/preamps
+    func normalized() -> EqualizerSettings          // Go eq.Normalize clamps/fallbacks, max 20 bands
+    mutating func apply(_ preset: EqualizerPreset)
+    mutating func applyPreset(named: String)
+}
+
+@MainActor @Observable final class EqualizerController {
+    init(settings: SettingsStore)
+    private(set) var settings: EqualizerSettings
+    func setEnabled(_ enabled: Bool)
+    func applyPreset(_ name: String)        // keep enabled flag; edits clear `preset` to ""
+    func setBandGain(at index: Int, to gain: Double)
+    func setPreamp(_ preamp: Double)
+    func reset()                            // .flat, persisted, live
+    /// Attach the processing tap to a progressive/local AVPlayerItem. No-op for
+    /// HLS items (asset URL path extension "m3u8"). Safe to call whenever an item
+    /// is created/enqueued/rebuilt; live setting changes need no reattach.
+    func attach(to item: AVPlayerItem)
+}
+```
+- Port `internal/eq/presets.go` (10 built-ins: Flat, Bass boost, Bass reducer,
+  Treble boost, Vocal, Loudness, V-shape, Acoustic, Electronic, Speech), `model.go`
+  normalization/clamps (20–20000 Hz, ±12 dB, Q 0.1–18, preamp -24…+12, default
+  5 bands LS60/P250/P1000/P4000/HS12000, all `enabled: true`), and `response.go`
+  (RBJ biquad magnitude + `curveHeadroom`). Preset preamps must match Go
+  (computed by `curveHeadroom`, not rounded constants).
+- DSP (`Core/Audio/EqualizerDSP.swift`): RBJ biquad coefficients for all seven
+  band types + linear preamp gain; pure/testable `EqualizerDSP` functions
+  (magnitude response, coefficients at a sample rate). `MTAudioProcessingTap`
+  (`kMTAudioProcessingTapCreationFlag_PostEffects`) built in Swift: prepare reads
+  the tap processing format; for Float32 PCM apply preamp × enabled-band biquads
+  via Accel `vDSP_biquad` (≤20 sections, per-channel state) or a numerically
+  equivalent fallback; unsupported formats pass through untouched. Coefficients
+  live in a lock-protected state snapshot updated by `EqualizerController`, so
+  toggling/gain edits take effect live. Always attach for eligible items (flat
+  coefficients = passthrough when disabled).
+- Tests `EqualizerTests.swift`: normalization/clamps/NaN fallbacks, JSON round-trip
+  and corrupt/unknown-version read, built-in preset names/bands/preamp values vs Go
+  reference, biquad magnitude checks (flat = unity, low shelf boosts lows, peak at
+  centre, high shelf boosts highs, preamp scales), settings-store persistence
+  (edit writes versioned JSON, preset edit clears name, reset), HLS item stays
+  without `audioMix` while a local item gets one (if MTAudioProcessingTap works in
+  simulator; otherwise mark device-verify in report).
+
+### Gapless (Core/Playback/PlaybackController.swift)
+
+- Switch the underlying player to `AVQueuePlayer` without changing the public
+  `PlaybackController` API or observable properties (`queue`, `currentIndex`,
+  `current`, `isPlaying`, `position`, `duration`, `volume`, `repeatMode`,
+  `shuffleEnabled`, `stopAfterCurrent`, `lastError`, `onTrackPlayed`).
+- Preload/lookahead: after loading the current entry, prepare the next entry
+  (`upcomingIndex` semantics, respecting queue order/shuffle and wrapping for
+  `repeatMode == .all`; skip when `stopAfterCurrent` or `.one`). Local next item is
+  ready immediately; remote next resolves asynchronously and is enqueued when
+  resolved. Enqueue as the second item of the queue player so natural item end
+  advances without gap. On automatic advance reconcile `currentIndex`, position,
+  duration, `playedReported` reset, `onTrackPlayed`, Now Playing info, persistence,
+  and re-prime the following entry. If preload could not resolve in time, fall back
+  to the existing end-of-item advance path (reload next with normal resolve).
+- Invalidate/remove queued lookahead on manual next/prev/jump/seek-completion, queue
+  edits (add/remove/move), shuffle/repeat/stop-after changes, failures, `reset()`,
+  `restore()`; keep remote retry/skip/unavailable fallbacks and `discardFailedItem`
+  semantics working. Media-services reset rebuilds the queue player, current item
+  (existing generation/seek/position logic) and reattaches equalizer.
+- Equalizer hook: `init(settings:musicRoot:resolver:equalizer: EqualizerController? = nil)`
+  (defaulted so existing tests/call sites compile); call `equalizer?.attach(to:)`
+  for every AVPlayerItem created (current, preloaded, rebuilt). Equalizer lives in
+  Core/Audio; PlaybackController only calls `attach(to:)`.
+- Tests (`PlaybackControllerTests.swift` / `PlaybackTests.swift`): keep all
+  existing tests green; add coverage for lookahead index decisions (repeat/shuffle/
+  stop-after/no next), that `onTrackPlayed` still fires once per entry (e.g.
+  threshold tick or short local WAV), and gapless advance using two short local
+  WAV files if reliably drivable in the simulator (else mark device-verify).
+
+### Downloads (Core/Downloads — new files; Core/Local/LocalPaths.swift; AppDatabase v3; AppEnvironment)
+
+GRDB migration `"v3"` (additive after `"v2"`, idempotent):
+```sql
+CREATE TABLE downloads (
+    track_id TEXT PRIMARY KEY,
+    track_json TEXT NOT NULL,        -- full Track JSON
+    file_path TEXT NOT NULL,         -- relative to downloadsRoot
+    file_size INTEGER NOT NULL DEFAULT 0,
+    codec TEXT,
+    created_at INTEGER NOT NULL      -- unix seconds
+);
+CREATE INDEX downloads_created_at ON downloads(created_at);
+```
+- `LocalPaths.downloadsRoot = dataRoot.appendingPathComponent("Downloads")`;
+  `ensureDirectories()` creates it; exclude from backup.
+- ```swift
+  struct DownloadedTrack: Identifiable, Equatable, Sendable {
+      let track: Track; let filePath: String; let fileSize: Int64; let codec: String?; let createdAt: Date
+      var id: String { track.id }
+  }
+  final class DownloadStore: Sendable {
+      init(db: AppDatabase, downloadsRoot: URL = LocalPaths.downloadsRoot)
+      func all() -> [DownloadedTrack]                    // created_at DESC
+      func record(for trackID: String) -> DownloadedTrack?
+      func localFileURL(for track: Track) -> URL?        // LocalPaths.resolve + exists (nil for local/radio not needed)
+      func save(track: Track, relativePath: String, fileSize: Int64, codec: String?, createdAt: Date = Date()) throws
+      func delete(trackID: String) throws
+      func deleteAll() throws
+      func totalSize() -> Int64
+  }
+  enum DownloadState: Equatable, Sendable { case none, queued, downloading(progress: Double), downloaded, failed(String) }
+  @MainActor @Observable final class DownloadManager {
+      init(store: DownloadStore,
+           resolve: @escaping @Sendable (Track) async throws -> StreamInfo,
+           session: URLSession = .shared,
+           downloadsRoot: URL = LocalPaths.downloadsRoot)
+      private(set) var items: [DownloadedTrack]           // downloaded, newest first
+      func state(for trackID: String) -> DownloadState
+      func enqueue(_ track: Track)
+      func cancel(_ trackID: String)
+      func remove(_ trackID: String) throws
+      func removeAll() throws
+      static func isDownloadable(_ track: Track) -> Bool  // !isLocal, source != .radio, not "RYOTUNES_RADIO:"
+  }
+  ```
+- Download: `enqueue` ignores local/radio/duplicates/already downloaded; `resolve`
+  yields `StreamInfo`; if `url.pathExtension.lowercased() == "m3u8"` → state
+  `.failed("This track streams as HLS and can't be downloaded.")` (SoundCloud/Radio
+  fall here); otherwise URLSession download with `stream.headers`, progress →
+  `.downloading(progress: 0...1)` (throttle UI updates), staging file under
+  `downloadsRoot/.staging/`, move on success to `downloadsRoot/<uuid>.<ext>`
+  (`ext` derived from `StreamInfo.codec`: flac/mp3/opus/m4a, URL extension
+  fallback, else m4a), record in DB, state `.downloaded`, `items` refreshed;
+  failure → `.failed(message)`; `cancel` cancels task + removes staging + `.none`;
+  `remove` deletes file + row (`.none`); `removeAll` clears all files/rows.
+  In-memory queue only (interrupted jobs are not resumed after relaunch; `.staging`
+  cleaned at init). Cap concurrent downloads at 2.
+- `AppEnvironment` wiring: add `let equalizer: EqualizerController` and
+  `let downloads: DownloadManager`; init signature
+  `init(db: AppDatabase, musicRoot: URL = LocalPaths.musicRoot, downloadsRoot: URL = LocalPaths.downloadsRoot)`.
+  Create `let downloadStore = DownloadStore(db: db, downloadsRoot: downloadsRoot)`;
+  `downloads = DownloadManager(store: downloadStore, resolve: { track in try await registry.resolveStream(for: track) }, downloadsRoot: downloadsRoot)`.
+  Resolver closure: local → `localResolver`; else if `downloadStore.localFileURL(for: track)`
+  → `StreamInfo(url: localURL)`; else provider resolve. `canPlay`: local as before;
+  downloaded → true; else provider registered. Pass `equalizer:` to
+  `PlaybackController(settings:musicRoot:resolver:equalizer:)`. Expose both as
+  environment properties.
+- Tests `DownloadTests.swift` (own URLProtocol stub class): migration v3 fresh and
+  v2→v3; DownloadStore save/all/record/localFileURL (path escape rejected)/delete/
+  deleteAll/totalSize/track JSON round-trip; manager download success writes file +
+  DB + state/downloaded/items + ignores duplicate enqueue; HLS stream → `.failed`;
+  resolve failure → `.failed`; cancel removes staging and state `.none`; remove
+  deletes file + row; AppEnvironment resolver prefers downloaded file (temp roots)
+  and `isDownloadable` matrix.
+
+### UI (ios/Ryotunes/UI/**, Design/**, ios/DESIGN.md)
+
+- **SearchView**: kind chip row under the provider switch showing
+  `provider.supportedSearchKinds` in order (Tracks / Albums / Artists / Playlists),
+  selected chip in accent; changing kind or provider cancels pending tasks, resets
+  paging/results and searches the current query immediately per kind (debounce
+  only while typing). Track kind renders existing track rows; card kinds render
+  browse cards (`LithicBrowseCard` grid/shelves, `BrowseRoute(item:)` →
+  `BrowseDestinationView` in a `NavigationStack` owned by SearchView with the same
+  destination pattern as Home/Library). Paging footer works for both kinds; empty
+  copy names the kind (e.g. "No albums for “q” on YouTube Music"); errors/retry
+  and invitation states keep Lithic style and accessibility.
+- **Settings**: Equalizer section (toggle, 10 preset chips, five band sliders
+  labelled 60 Hz / 250 Hz / 1 kHz / 4 kHz / 12 kHz range -12…+12 dB, preamp readout,
+  Reset; caption that EQ applies to local/progressive streams while HLS streams
+  play flat). Library section: downloads count + total size + "Remove all
+  downloads" with confirmation. Keep section numbering consistent.
+- **LibraryView**: "Downloads" section (hidden when empty or shown with header;
+  designed in Lithic style) listing `env.downloads.items` with tap-to-play (queue
+  from index), remove context menu; downloaded tracks remain playable offline.
+  Track rows context menu "Download" / "Cancel download" / "Remove download" as
+  applicable (hide for local/radio/unsupported).
+- **NowPlayingView**: download affordance in the action row tied to
+  `env.downloads.state(for: track.id)`: none → download; downloading(p) → progress +
+  tap cancel; downloaded → downloaded glyph; failed → retry with error placard.
+  Works for the current track only; no layout regressions on small screens.
+- Update `ios/DESIGN.md` with pass 7 components/copy.
+
+### Pass 7 lanes (disjoint scopes)
+
+- search-core (@fixer): Core/Providers/MusicProvider.swift, Core/Providers/SoundCloud/{SoundCloudProvider,SoundCloudModels,SoundCloudClient}.swift, Core/Providers/YouTube/{YouTubeProvider,YouTubeParser,YouTubeModels}.swift, Core/Providers/Tidal/{TidalProvider,TidalModels,TidalClient}.swift, RyotunesTests/{SoundCloudTests,YouTubeTests,TidalTests}.swift
+- eq-audio (@fixer): new Core/Audio/**, RyotunesTests/EqualizerTests.swift
+- playback-core (@fixer): Core/Playback/PlaybackController.swift (and new helper under Core/Playback/ if needed), RyotunesTests/{PlaybackTests,PlaybackControllerTests}.swift
+- downloads-core (@fixer): new Core/Downloads/**, Core/Local/LocalPaths.swift, Core/Store/AppDatabase.swift (migration v3), App/AppEnvironment.swift, RyotunesTests/DownloadTests.swift
+- design (@designer): UI/{SearchView,SettingsView,LibraryView,NowPlayingView}.swift, Design/**, ios/DESIGN.md
+- PERSISTENCE.md v3 + settings keys: orchestrator.

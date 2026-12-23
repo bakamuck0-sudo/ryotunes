@@ -545,6 +545,91 @@ enum YouTubeParser {
         SearchPage(tracks: tracks(from: root), next: continuation(from: root))
     }
 
+    /// Card search results for `.albums`, `.artists` or `.playlists`:
+    /// `musicShelfRenderer` / `musicResponsiveListItemRenderer` /
+    /// `musicTwoRowItemRenderer` entries with songs and video rows removed and
+    /// only rows matching the requested kind kept.
+    static func cardItems(from root: Any?, kind: SearchKind) -> [BrowseItem] {
+        var items: [BrowseItem] = []
+        var seen = Set<String>()
+        for row in browseRows(in: root) where !row.isVideo {
+            let item = row.item
+            guard item.kind != .song else { continue }
+            let isAlbumID = isAlbumBrowseID(item.id)
+            let matched: BrowseItem?
+            switch kind {
+            case .albums:
+                if item.kind == .album {
+                    matched = item
+                } else if item.kind == .playlist, isAlbumID {
+                    // `VLOLAK…` album ids classify as playlists in the shared
+                    // browse parser; treat them as albums for album search.
+                    matched = BrowseItem(
+                        id: item.id,
+                        kind: .album,
+                        title: item.title,
+                        subtitle: item.subtitle,
+                        thumbnailURL: item.thumbnailURL,
+                        provider: .youtube
+                    )
+                } else {
+                    matched = nil
+                }
+            case .artists:
+                matched = item.kind == .artist ? item : nil
+            case .playlists:
+                matched = (item.kind == .playlist && !isAlbumID) ? item : nil
+            case .tracks:
+                matched = nil
+            }
+            guard let matched else { continue }
+            let dedupeKey = matched.kind.rawValue + "\u{0}" + matched.id
+            if seen.insert(dedupeKey).inserted {
+                items.append(matched)
+            }
+        }
+        return items
+    }
+
+    /// Search page for a card kind. `next` is an opaque token encoding the
+    /// kind plus YouTube's continuation (`"<kind>|<continuation>"`); it is
+    /// only emitted when a continuation exists and the page has results.
+    static func searchCardPage(from root: [String: Any], kind: SearchKind) -> SearchPage {
+        let items = cardItems(from: root, kind: kind)
+        var next: String?
+        if !items.isEmpty, let cont = continuation(from: root) {
+            next = encodeSearchToken(kind: kind, continuation: cont)
+        }
+        return SearchPage(items: items, next: next)
+    }
+
+    /// Opaque YouTube search continuation token.
+    ///
+    /// Track searches keep YouTube's raw continuation string (backwards
+    /// compatible with existing tokens and Go); card searches prefix it with
+    /// the kind: `"<albums|artists|playlists>|<continuation>"`.
+    static func encodeSearchToken(kind: SearchKind, continuation: String) -> String? {
+        guard !continuation.isEmpty else { return nil }
+        if kind == .tracks { return continuation }
+        return kind.rawValue + "|" + continuation
+    }
+
+    /// Decodes a `SearchPage.next` token. Raw strings without a known kind
+    /// prefix decode as `.tracks` continuations. Returns nil for a card token
+    /// with an empty continuation or an empty string.
+    static func decodeSearchToken(_ raw: String) -> (kind: SearchKind, continuation: String)? {
+        guard !raw.isEmpty else { return nil }
+        if let bar = raw.firstIndex(of: "|") {
+            let prefix = String(raw[..<bar])
+            let rest = String(raw[raw.index(after: bar)...])
+            if let kind = SearchKind(rawValue: prefix) {
+                guard !rest.isEmpty else { return nil }
+                return (kind, rest)
+            }
+        }
+        return (.tracks, raw)
+    }
+
     // MARK: - Account menu
 
     /// `activeAccountHeaderRenderer` of an `account/account_menu` response

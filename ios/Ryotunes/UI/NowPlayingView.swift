@@ -3,10 +3,10 @@ import Foundation
 
 /// Now Playing, presented full screen from the mini player: the large cover
 /// registered by plate ticks over the blurred cover backdrop, the title with
-/// its like plaque, artists and album, the Lyrics and Add to playlist plaques,
-/// the seek bar, the transport, the stop-after-current chip and volume, and
-/// the queue below. Everything is read from `env.playback`; with nothing
-/// loaded it shows an honest empty state.
+/// its like plaque, artists and album, the Lyrics, Add to playlist and
+/// download plaques, the seek bar, the transport, the stop-after-current chip
+/// and volume, and the queue below. Everything is read from `env.playback`;
+/// with nothing loaded it shows an honest empty state.
 ///
 /// The like plaque sits beside the title and appears only when the current
 /// track's provider keeps likes and the reader is signed in to it (SoundCloud,
@@ -265,11 +265,12 @@ private struct NowPlayingTopBar: View {
 // MARK: - Track info
 
 /// The title, artists and album, with the like plaque beside the title when
-/// the track's provider can take a like, and a row of two small plaques
-/// beneath the words: Lyrics and Add to playlist. The like plaque keeps its
-/// 44 pt target and rests at the title's top edge so the words keep the rest
-/// of the width. The action row falls back to a column when the two plaques
-/// cannot share one line at large Dynamic Type sizes.
+/// the track's provider can take a like, and a row of small plaques beneath
+/// the words: Lyrics, Add to playlist and the download control for the current
+/// track (hidden for local and radio tracks). The like plaque keeps its 44 pt
+/// target and rests at the title's top edge so the words keep the rest of the
+/// width. The action row falls back to a column when the plaques cannot share
+/// one line at large Dynamic Type sizes or on narrow screens.
 private struct NowPlayingInfo: View {
     let track: Track
     let canRate: Bool
@@ -301,32 +302,78 @@ private struct NowPlayingInfo: View {
                 }
             }
 
-            NowPlayingActionRow(onOpenLyrics: onOpenLyrics, onAddToPlaylist: onAddToPlaylist)
+            NowPlayingActionRow(track: track, onOpenLyrics: onOpenLyrics, onAddToPlaylist: onAddToPlaylist)
                 .padding(.top, 8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-// MARK: - Lyrics and playlist actions
+// MARK: - Lyrics, playlist and download actions
 
-/// The two quiet-outlined plaques under the title block: "Lyrics" opens the
-/// lyrics cover for the current track, "Add to playlist" opens the shared
-/// picker. Both are `line` small plaques so they read as controls on the
-/// cover backdrop without spending the gold that belongs to play/pause.
+/// The quiet-outlined plaques under the title block: "Lyrics" opens the lyrics
+/// cover for the current track, "Add to playlist" opens the shared picker, and
+/// the download control follows `env.downloads.state(for:)` for the current
+/// track (hidden for local and radio tracks). All are `line` small plaques so
+/// they read as controls on the cover backdrop without spending the gold that
+/// belongs to play/pause. The row keeps one line when the three fit and folds
+/// to two rows or a column on narrow screens and at large Dynamic Type sizes.
+/// A failed download adds its reason as a caption under the row; the retry
+/// plaque is in the row itself.
 private struct NowPlayingActionRow: View {
+    let track: Track
     let onOpenLyrics: () -> Void
     let onAddToPlaylist: () -> Void
 
+    @Environment(AppEnvironment.self) private var env
+    @Environment(\.lithicTheme) private var theme
+
+    private var downloadState: DownloadState {
+        env.downloads.state(for: track.id)
+    }
+
+    private var showsDownload: Bool {
+        DownloadManager.isDownloadable(track)
+    }
+
+    private var failureMessage: String? {
+        if case .failed(let message) = downloadState {
+            return message
+        }
+        return nil
+    }
+
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                lyricsButton
-                addButton
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    lyricsButton
+                    addButton
+                    if showsDownload {
+                        downloadButton
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        lyricsButton
+                        if showsDownload {
+                            downloadButton
+                        }
+                    }
+                    addButton
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    lyricsButton
+                    addButton
+                    if showsDownload {
+                        downloadButton
+                    }
+                }
             }
-            VStack(alignment: .leading, spacing: 4) {
-                lyricsButton
-                addButton
+            if let failureMessage {
+                LithicText(failureMessage, role: .caption, color: theme.colors.jasper, lineLimit: 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(Text("Download failed. \(failureMessage)"))
             }
         }
     }
@@ -351,6 +398,98 @@ private struct NowPlayingActionRow: View {
             action: onAddToPlaylist
         )
         .accessibilityHint(Text("Adds this song to one of your playlists"))
+    }
+
+    /// The download control, keyed to the track's `DownloadState`:
+    /// - none: "Download" (`arrow.down.circle`), tap enqueues the track;
+    /// - queued: a working seal with "Queued", tap cancels;
+    /// - downloading: a working seal with the percentage, tap cancels;
+    /// - downloaded: a disabled "Downloaded" plaque with the filled glyph;
+    /// - failed: "Retry" (`arrow.clockwise`), tap enqueues again, with the
+    ///   reason shown under the row.
+    @ViewBuilder
+    private var downloadButton: some View {
+        switch downloadState {
+        case .none:
+            Button {
+                env.downloads.enqueue(track)
+                LithicHaptics.select()
+            } label: {
+                downloadLabel(title: "Download", systemImage: "arrow.down.circle")
+            }
+            .buttonStyle(LithicPlaqueButtonStyle(tier: .line, size: .small))
+            .accessibilityLabel(Text("Download"))
+            .accessibilityHint(Text("Saves this song for offline listening"))
+
+        case .queued:
+            Button {
+                env.downloads.cancel(track.id)
+                LithicHaptics.select()
+            } label: {
+                downloadSealLabel(title: "Queued")
+            }
+            .buttonStyle(LithicPlaqueButtonStyle(tier: .line, size: .small))
+            .accessibilityLabel(Text("Cancel download"))
+            .accessibilityValue(Text("Queued"))
+            .accessibilityHint(Text("Cancels this download"))
+
+        case .downloading(let progress):
+            Button {
+                env.downloads.cancel(track.id)
+                LithicHaptics.select()
+            } label: {
+                downloadSealLabel(title: percentText(progress))
+            }
+            .buttonStyle(LithicPlaqueButtonStyle(tier: .line, size: .small))
+            .accessibilityLabel(Text("Cancel download"))
+            .accessibilityValue(Text("\(percentText(progress)) downloaded"))
+            .accessibilityHint(Text("Cancels this download"))
+
+        case .downloaded:
+            Button {
+                // Already kept on this iPhone: nothing to do.
+            } label: {
+                downloadLabel(title: "Downloaded", systemImage: "arrow.down.circle.fill")
+            }
+            .buttonStyle(LithicPlaqueButtonStyle(tier: .line, size: .small))
+            .disabled(true)
+            .accessibilityLabel(Text("Downloaded"))
+            .accessibilityValue(Text("Available offline"))
+            .accessibilityHint(Text("This song is saved on this iPhone"))
+
+        case .failed:
+            Button {
+                env.downloads.enqueue(track)
+                LithicHaptics.select()
+            } label: {
+                downloadLabel(title: "Retry", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(LithicPlaqueButtonStyle(tier: .line, size: .small))
+            .accessibilityLabel(Text("Retry download"))
+            .accessibilityHint(Text("Tries downloading this song again"))
+        }
+    }
+
+    private func downloadLabel(title: String, systemImage: String) -> some View {
+        HStack(spacing: LithicMetrics.plaqueSmallGap) {
+            Image(systemName: systemImage)
+                .font(.system(size: LithicMetrics.plaqueSmallIcon, weight: .medium))
+            Text(title)
+                .lineLimit(1)
+        }
+    }
+
+    private func downloadSealLabel(title: String) -> some View {
+        HStack(spacing: LithicMetrics.plaqueSmallGap) {
+            WorkingSeal(size: LithicMetrics.plaqueSmallIcon, color: theme.colors.goldInk)
+            Text(title)
+                .lineLimit(1)
+        }
+    }
+
+    private func percentText(_ progress: Double) -> String {
+        let clamped = min(max(progress, 0), 1)
+        return "\(Int((clamped * 100).rounded()))%"
     }
 }
 

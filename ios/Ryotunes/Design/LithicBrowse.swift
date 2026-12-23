@@ -104,6 +104,10 @@ struct LithicProviderMark: View {
 struct LithicBrowseCard: View {
     let item: BrowseItem
     var isBusy: Bool = false
+    /// When true the card stretches to the width it is offered (the Search
+    /// card grid); shelves keep the fixed 132 pt measure (180 at accessibility
+    /// sizes).
+    var fillsWidth: Bool = false
 
     @Environment(\.lithicTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -129,26 +133,40 @@ struct LithicBrowseCard: View {
                     .padding(.top, 2)
             }
         }
-        .frame(width: cardWidth, alignment: .leading)
+        .frame(width: fillsWidth ? nil : cardWidth, alignment: .leading)
+        .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(accessibilityLabel))
         .accessibilityHint(Text(accessibilityHint))
     }
 
     private var cover: some View {
-        ZStack {
-            ArtworkView(thumbnailURL: item.thumbnailURL?.absoluteString, side: cardWidth, cut: LithicCut.mid)
+        artworkSquare
+            .overlay(alignment: .bottomLeading) {
+                if !isBusy {
+                    kindTag.padding(6)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var artworkSquare: some View {
+        let art = ZStack {
+            ArtworkView(
+                thumbnailURL: item.thumbnailURL?.absoluteString,
+                side: fillsWidth ? nil : cardWidth,
+                cut: LithicCut.mid
+            )
             if isBusy {
                 CutRect(cut: LithicCut.mid)
                     .fill(theme.colors.ground.opacity(0.78))
                 WorkingSeal(size: 22, color: theme.colors.sel)
             }
         }
-        .frame(width: cardWidth, height: cardWidth)
-        .overlay(alignment: .bottomLeading) {
-            if !isBusy {
-                kindTag.padding(6)
-            }
+        if fillsWidth {
+            art.aspectRatio(1, contentMode: .fit)
+        } else {
+            art.frame(width: cardWidth, height: cardWidth)
         }
     }
 

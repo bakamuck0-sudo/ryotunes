@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import MediaPlayer
 import XCTest
 @testable import Ryotunes
 
@@ -565,6 +566,64 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(engine.shuffleOriginalIDs ?? [], [UUID]())
         XCTAssertNil(engine.nextIndex(manual: true))
     }
+
+    // MARK: - Gapless lookahead decisions
+
+    func testLookaheadIndexDecisionsFollowCompletionSemantics() {
+        var engine = QueueEngine(rng: SeededGenerator(seed: 31))
+        engine.setContext(tracks: makeTracks(["a", "b", "c"]), startingAt: 0)
+
+        // Normal advance looks at the following row.
+        XCTAssertEqual(PlaybackController.lookaheadIndex(in: engine), 1)
+
+        // End of queue with repeat off: no lookahead.
+        engine.playEntry(at: 2)
+        XCTAssertNil(PlaybackController.lookaheadIndex(in: engine))
+
+        // Repeat-all wraps to the first row.
+        engine.setRepeatMode(.all)
+        XCTAssertEqual(PlaybackController.lookaheadIndex(in: engine), 0)
+
+        // Repeat-one loops the same item: nothing distinct to prepare.
+        engine.setRepeatMode(.one)
+        XCTAssertNil(PlaybackController.lookaheadIndex(in: engine))
+
+        // Stop-after-current wins over natural advance even with repeat-all.
+        engine.setRepeatMode(.all)
+        engine.setStopAfterCurrent(true)
+        XCTAssertNil(PlaybackController.lookaheadIndex(in: engine))
+
+        // Disarming stop-after-current restores the wrap lookahead.
+        engine.setStopAfterCurrent(false)
+        XCTAssertEqual(PlaybackController.lookaheadIndex(in: engine), 0)
+    }
+
+    func testLookaheadIndexIsNilForSingleEntryRepeatAllLoop() {
+        var engine = QueueEngine(rng: SeededGenerator(seed: 32))
+        engine.setContext(tracks: makeTracks(["only"]), startingAt: 0)
+        engine.setRepeatMode(.all)
+        // A single-row repeat-all would loop the same item: no distinct lookahead.
+        XCTAssertNil(PlaybackController.lookaheadIndex(in: engine))
+    }
+
+    func testLookaheadIndexFollowsShuffleCompletionOrder() {
+        let tracks = makeTracks(["a", "b", "c", "d", "e", "f"])
+        var engine = QueueEngine(rng: SeededGenerator(seed: 7))
+        engine.setContext(tracks: tracks, startingAt: 0)
+        engine.toggleShuffle()
+
+        let firstNext = PlaybackController.lookaheadIndex(in: engine)
+        XCTAssertEqual(firstNext, 1)
+        XCTAssertEqual(firstNext, engine.nextIndex(manual: false))
+        // Seeded shuffle order is deterministic: a, c, e, b, d, f.
+        XCTAssertEqual(firstNext.map { engine.entries[$0].track.title }, "c")
+
+        engine.playEntry(at: 3) // b
+        let secondNext = PlaybackController.lookaheadIndex(in: engine)
+        XCTAssertEqual(secondNext, 4)
+        XCTAssertEqual(secondNext, engine.nextIndex(manual: false))
+        XCTAssertEqual(secondNext.map { engine.entries[$0].track.title }, "d")
+    }
 }
 
 /// `PlaybackController` restore / persist contract tests. They use a temporary
@@ -642,7 +701,9 @@ final class PlaybackControllerTests: XCTestCase {
         settings: SettingsStore,
         tracks: [Track],
         currentIndex: Int?,
-        position: String?
+        position: String?,
+        repeatMode: RepeatMode = .off,
+        stopAfterCurrent: Bool = false
     ) throws {
         let entries = tracks.map { QueueEntry(track: $0, origin: .context) }
         let state = QueueState(
@@ -651,8 +712,8 @@ final class PlaybackControllerTests: XCTestCase {
             currentIndex: currentIndex,
             shuffle: false,
             shuffleOriginalIDs: nil,
-            repeatMode: .off,
-            stopAfterCurrent: false
+            repeatMode: repeatMode,
+            stopAfterCurrent: stopAfterCurrent
         )
         let data = try JSONEncoder().encode(state)
         let json = try XCTUnwrap(String(data: data, encoding: .utf8))
@@ -1120,5 +1181,371 @@ final class PlaybackControllerTests: XCTestCase {
         controller.volume = 0.42
         controller.removeTracks(ids: [track.id])
         XCTAssertEqual(env.settings.string("volume"), "42")
+    }
+
+    // MARK: - Gapless lookahead and adoption
+
+    @MainActor
+    func testGaplessAdoptionAdvancesAndFiresOnTrackPlayedOncePerEntry() async throws {
+        let root = try makeTempDirectory("gapless-adopt")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a", duration: 2.0), makeLocalTrack("b", duration: 2.0)]
+        for track in tracks {
+            try writeTestWAV(
+                to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)),
+                duration: 2.0
+            )
+        }
+        try seedQueue(settings: env.settings, tracks: tracks, currentIndex: 0, position: "0")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertEqual(controller.currentIndex, 0)
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, controller.queue[1].entryID)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+        let firstGeneration = controller.generationForTesting
+        let firstItem = try XCTUnwrap(controller.currentItemForTesting)
+
+        var played: [String] = []
+        controller.onTrackPlayed = { track in played.append(track.id) }
+
+        // Entry 0 reaches its history threshold exactly once.
+        controller.simulatePeriodicTickForTesting(seconds: 1.1, playing: true)
+        XCTAssertEqual(played, [tracks[0].id])
+        controller.simulatePeriodicTickForTesting(seconds: 1.2, playing: true)
+        XCTAssertEqual(played, [tracks[0].id], "a play must be reported only once per entry")
+
+        // Natural end adopts the queued lookahead without reloading.
+        controller.simulateItemDidPlayToEndForTesting()
+
+        XCTAssertEqual(controller.currentIndex, 1)
+        XCTAssertEqual(controller.current?.id, tracks[1].id)
+        XCTAssertGreaterThan(controller.generationForTesting, firstGeneration)
+        let adoptedItem = try XCTUnwrap(controller.currentItemForTesting)
+        XCTAssertFalse(adoptedItem === firstItem)
+        XCTAssertEqual(controller.position, 0, accuracy: 0.001)
+        XCTAssertNil(controller.lookaheadIndexForTesting)
+        XCTAssertNil(controller.lookaheadEntryIDForTesting)
+
+        // Persisted queue index/position and Now Playing follow the adopted row.
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.currentIndex, 1)
+        XCTAssertEqual(env.settings.string("queue_index"), "1")
+        XCTAssertEqual(Double(env.settings.string("queue_position") ?? "nan") ?? .nan, 0, accuracy: 0.001)
+        XCTAssertEqual(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String,
+            tracks[1].title
+        )
+
+        // Adoption resets playedReported so the new entry reports once too.
+        controller.simulatePeriodicTickForTesting(seconds: 1.1, playing: true)
+        XCTAssertEqual(played, [tracks[0].id, tracks[1].id])
+        controller.simulatePeriodicTickForTesting(seconds: 1.2, playing: true)
+        XCTAssertEqual(played, [tracks[0].id, tracks[1].id], "the adopted entry reports once")
+    }
+
+    @MainActor
+    func testGaplessRepeatAllWrapsAndReprimesLookahead() async throws {
+        let root = try makeTempDirectory("gapless-repeat-all")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a"), makeLocalTrack("b")]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        try seedQueue(
+            settings: env.settings,
+            tracks: tracks,
+            currentIndex: 1,
+            position: "0",
+            repeatMode: .all
+        )
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertEqual(controller.currentIndex, 1)
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 0)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, controller.queue[0].entryID)
+        let generation = controller.generationForTesting
+
+        controller.simulateItemDidPlayToEndForTesting()
+
+        XCTAssertEqual(controller.currentIndex, 0)
+        XCTAssertEqual(controller.current?.id, tracks[0].id)
+        XCTAssertGreaterThan(controller.generationForTesting, generation)
+        XCTAssertEqual(controller.position, 0, accuracy: 0.001)
+        // The following entry is re-primed for the wrapped row.
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, controller.queue[1].entryID)
+        XCTAssertNotNil(controller.lookaheadItemForTesting)
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.currentIndex, 0)
+        XCTAssertEqual(env.settings.string("queue_index"), "0")
+    }
+
+    @MainActor
+    func testGaplessLookaheadInvalidatedOnRepeatStopQueueEditsAndKeptOnSeek() async throws {
+        let root = try makeTempDirectory("gapless-invalidate")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [
+            makeLocalTrack("a"),
+            makeLocalTrack("b"),
+            makeLocalTrack("c"),
+            makeLocalTrack("d")
+        ]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        try seedQueue(
+            settings: env.settings,
+            tracks: Array(tracks.prefix(3)),
+            currentIndex: 0,
+            position: "0"
+        )
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+
+        // Repeat-one has no distinct lookahead; turning repeat off re-primes it.
+        controller.setRepeatMode(.one)
+        XCTAssertNil(controller.lookaheadIndexForTesting)
+        XCTAssertNil(controller.lookaheadItemForTesting)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 1)
+
+        controller.setRepeatMode(.off)
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+
+        // Stop-after-current clears the lookahead; disarming re-primes it.
+        controller.toggleStopAfterCurrent()
+        XCTAssertNil(controller.lookaheadIndexForTesting)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 1)
+
+        controller.toggleStopAfterCurrent()
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+
+        // Inserting after the current row replaces the lookahead with the new next row.
+        controller.playNext(tracks[3])
+        XCTAssertEqual(controller.queue.map(\.track.id), [tracks[0].id, tracks[3].id, tracks[1].id, tracks[2].id])
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, controller.queue[1].entryID)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+
+        // Removing and moving queue rows re-primes against the new next row.
+        controller.removeFromQueue(at: 1)
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, controller.queue[1].entryID)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+
+        controller.moveInQueue(from: 2, to: 1)
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, controller.queue[1].entryID)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+
+        controller.toggleShuffle()
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, controller.queue[1].entryID)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+
+        // Seeking must not disturb the queued lookahead.
+        let lookaheadBeforeSeek = try XCTUnwrap(controller.lookaheadItemForTesting)
+        let lookaheadEntryBeforeSeek = controller.lookaheadEntryIDForTesting
+        controller.seek(to: 0.1)
+        XCTAssertTrue(controller.lookaheadItemForTesting === lookaheadBeforeSeek)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, lookaheadEntryBeforeSeek)
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+    }
+
+    @MainActor
+    func testManualNextReusesLocalLookaheadAndReprimesFollowingEntry() async throws {
+        let root = try makeTempDirectory("gapless-manual-next")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a"), makeLocalTrack("b"), makeLocalTrack("c")]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        try seedQueue(settings: env.settings, tracks: tracks, currentIndex: 0, position: "0")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        let preloadedItem = try XCTUnwrap(controller.lookaheadItemForTesting)
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        let generation = controller.generationForTesting
+
+        controller.next()
+
+        XCTAssertEqual(controller.currentIndex, 1)
+        XCTAssertEqual(controller.current?.id, tracks[1].id)
+        XCTAssertGreaterThan(controller.generationForTesting, generation)
+        XCTAssertTrue(
+            controller.currentItemForTesting === preloadedItem,
+            "manual next should reuse the preloaded local lookahead item"
+        )
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 2)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, controller.queue[2].entryID)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+    }
+
+    @MainActor
+    func testGaplessRemoteLookaheadResolvesOnceAndAdoptsWithoutReload() async throws {
+        let root = try makeTempDirectory("gapless-remote")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let local = makeLocalTrack("a")
+        try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(local.localPath)))
+        let remote = makeRemoteTrack(id: "sc:track:777", title: "Remote Next", duration: 2.0)
+        let streamURL = root.appendingPathComponent("remote-next.wav")
+        try writeTestWAV(to: streamURL, duration: 2.0)
+        try seedQueue(settings: env.settings, tracks: [local, remote], currentIndex: 0, position: "0")
+
+        let counter = ResolveCounter()
+        let resolver = makeStreamResolver(
+            musicRoot: env.musicRoot,
+            streamURL: streamURL,
+            canPlayRemote: true,
+            counter: counter
+        )
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot, resolver: resolver)
+        controller.restore()
+
+        await waitUntil(timeout: 10.0) {
+            controller.lookaheadIndexForTesting == 1 && counter.count == 1
+        }
+
+        XCTAssertEqual(counter.count, 1)
+        XCTAssertEqual(controller.lookaheadEntryIDForTesting, controller.queue[1].entryID)
+        XCTAssertNotNil(controller.lookaheadItemForTesting)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 2)
+        let generation = controller.generationForTesting
+
+        controller.simulateItemDidPlayToEndForTesting()
+
+        XCTAssertEqual(controller.currentIndex, 1)
+        XCTAssertEqual(controller.current?.id, remote.id)
+        XCTAssertGreaterThan(controller.generationForTesting, generation)
+        XCTAssertEqual(counter.count, 1, "adopting the resolved lookahead must not resolve it again")
+        XCTAssertNil(controller.lastError)
+        XCTAssertEqual(controller.position, 0, accuracy: 0.001)
+        XCTAssertEqual(try persistedQueueState(env.settings).currentIndex, 1)
+        XCTAssertEqual(env.settings.string("queue_index"), "1")
+    }
+
+    @MainActor
+    func testLookaheadFailureIsSilentAndDoesNotDisturbCurrentEntry() async throws {
+        let root = try makeTempDirectory("gapless-failure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a"), makeLocalTrack("b")]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        try seedQueue(settings: env.settings, tracks: tracks, currentIndex: 0, position: "0")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertEqual(controller.lookaheadIndexForTesting, 1)
+        let generation = controller.generationForTesting
+        let currentItem = try XCTUnwrap(controller.currentItemForTesting)
+
+        controller.simulateLookaheadFailureForTesting(message: "lookahead failed")
+
+        XCTAssertNil(controller.lookaheadIndexForTesting)
+        XCTAssertNil(controller.lookaheadEntryIDForTesting)
+        XCTAssertNil(controller.lookaheadItemForTesting)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 1)
+        XCTAssertEqual(controller.currentIndex, 0)
+        XCTAssertEqual(controller.current?.id, tracks[0].id)
+        XCTAssertTrue(controller.currentItemForTesting === currentItem)
+        XCTAssertEqual(controller.generationForTesting, generation)
+        XCTAssertNil(controller.lastError, "a failing lookahead must not surface an error")
+
+        // Manual next still advances to the following entry (paused) afterwards.
+        controller.next()
+        XCTAssertEqual(controller.currentIndex, 1)
+        XCTAssertEqual(controller.current?.id, tracks[1].id)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertNil(controller.lastError)
+    }
+
+    @MainActor
+    func testStopAfterCurrentEndHandlerPausesWithoutAdvancing() async throws {
+        let root = try makeTempDirectory("gapless-stop-after")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a"), makeLocalTrack("b")]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        try seedQueue(
+            settings: env.settings,
+            tracks: tracks,
+            currentIndex: 0,
+            position: "0",
+            stopAfterCurrent: true
+        )
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertTrue(controller.stopAfterCurrent)
+        XCTAssertNil(controller.lookaheadIndexForTesting)
+
+        controller.simulateItemDidPlayToEndForTesting()
+
+        XCTAssertFalse(controller.stopAfterCurrent)
+        XCTAssertEqual(controller.currentIndex, 0)
+        XCTAssertEqual(controller.current?.id, tracks[0].id)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(try persistedQueueState(env.settings).currentIndex, 0)
+    }
+
+    @MainActor
+    func testEndOfQueueWithRepeatOffPausesAtEnd() async throws {
+        let root = try makeTempDirectory("gapless-end-queue")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let track = makeLocalTrack("a")
+        try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        try seedQueue(settings: env.settings, tracks: [track], currentIndex: 0, position: "0")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        XCTAssertNil(controller.lookaheadIndexForTesting)
+
+        controller.simulateItemDidPlayToEndForTesting()
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.currentIndex, 0)
+        XCTAssertEqual(controller.current?.id, track.id)
+        XCTAssertGreaterThanOrEqual(controller.position, 0)
     }
 }

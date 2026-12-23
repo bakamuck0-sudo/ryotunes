@@ -82,11 +82,14 @@ enum SearchKind: String, Sendable, CaseIterable, Identifiable {
 
 struct SearchPage: Sendable, Equatable {
     let tracks: [Track]
+    /// Browse cards for card search kinds (`.albums`, `.artists`, `.playlists`).
+    let items: [BrowseItem]
     /// Opaque continuation token for `searchMore(_:)`.
     let next: String?
 
-    init(tracks: [Track], next: String? = nil) {
+    init(tracks: [Track] = [], items: [BrowseItem] = [], next: String? = nil) {
         self.tracks = tracks
+        self.items = items
         self.next = next
     }
 }
@@ -146,6 +149,9 @@ struct LibrarySnapshot: Sendable, Equatable {
 protocol MusicProvider: Sendable {
     var id: ProviderID { get }
 
+    /// Search kinds this provider can return, in display order.
+    var supportedSearchKinds: [SearchKind] { get }
+
     func home() async throws -> [Shelf]
     func search(_ query: String, kind: SearchKind, offset: Int, limit: Int) async throws -> SearchPage
     func searchMore(_ token: String) async throws -> SearchPage
@@ -159,6 +165,9 @@ protocol MusicProvider: Sendable {
 }
 
 extension MusicProvider {
+    /// Default: providers that only implement track search.
+    var supportedSearchKinds: [SearchKind] { [.tracks] }
+
     /// Convenience: first page of 20 results.
     func search(_ query: String, kind: SearchKind) async throws -> SearchPage {
         try await search(query, kind: kind, offset: 0, limit: 20)

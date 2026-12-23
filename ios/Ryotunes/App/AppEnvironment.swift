@@ -19,6 +19,12 @@ final class AppEnvironment {
     let tidalAuth: TidalAuthController
     let youtubeAuth: YouTubeAuthController
     let providers: ProviderRegistry
+    let equalizer: EqualizerController
+    let downloadStore: DownloadStore
+    let downloads: DownloadManager
+    /// Stream resolver wired into `PlaybackController`: local files first,
+    /// then completed downloads, then the provider registry.
+    let streamResolver: TrackStreamResolver
     let playback: PlaybackController
 
     /// Builds the store graph, reloads the library from disk/SQLite and restores
@@ -26,10 +32,16 @@ final class AppEnvironment {
     ///
     /// The playback controller gets a `TrackStreamResolver` backed by the
     /// provider registry: local tracks resolve straight from `musicRoot`
-    /// (`TrackStreamResolver.localOnly`), remote tracks go through the matching
-    /// provider (`registry.resolveStream(for:)`) and count as playable only
-    /// when a provider is registered for their source.
-    init(db: AppDatabase, musicRoot: URL = LocalPaths.musicRoot) throws {
+    /// (`TrackStreamResolver.localOnly`), completed offline downloads resolve
+    /// to their file under `downloadsRoot`, and other remote tracks go through
+    /// the matching provider (`registry.resolveStream(for:)`). A remote track
+    /// counts as playable when it is downloaded or a provider is registered
+    /// for its source.
+    init(
+        db: AppDatabase,
+        musicRoot: URL = LocalPaths.musicRoot,
+        downloadsRoot: URL = LocalPaths.downloadsRoot
+    ) throws {
         self.db = db
         let settings = SettingsStore(db: db)
         self.settings = settings
@@ -90,13 +102,31 @@ final class AppEnvironment {
         let registry = ProviderRegistry(providers: registeredProviders)
         self.providers = registry
 
-        // Both closures capture only Sendable values: the local-only resolver
-        // (which captures the `musicRoot` URL) and the immutable registry.
+        let equalizer = EqualizerController(settings: settings)
+        self.equalizer = equalizer
+
+        // Offline downloads: `DownloadStore` is Sendable so its
+        // `localFileURL(for:)` can be captured in the resolver closures below.
+        let downloadStore = DownloadStore(db: db, downloadsRoot: downloadsRoot)
+        self.downloadStore = downloadStore
+        let downloads = DownloadManager(
+            store: downloadStore,
+            resolve: { track in try await registry.resolveStream(for: track) },
+            downloadsRoot: downloadsRoot
+        )
+        self.downloads = downloads
+
+        // The resolver closures capture only Sendable values: the local-only
+        // resolver (which captures the `musicRoot` URL), the Sendable download
+        // store and the immutable registry.
         let localResolver = TrackStreamResolver.localOnly(musicRoot: musicRoot)
         let resolver = TrackStreamResolver(
             resolve: { track in
                 if track.isLocal {
                     return try await localResolver.resolve(track)
+                }
+                if let localURL = downloadStore.localFileURL(for: track) {
+                    return StreamInfo(url: localURL)
                 }
                 return try await registry.resolveStream(for: track)
             },
@@ -104,10 +134,19 @@ final class AppEnvironment {
                 if track.isLocal {
                     return localResolver.canPlay(track)
                 }
+                if downloadStore.localFileURL(for: track) != nil {
+                    return true
+                }
                 return registry.provider(forTrack: track) != nil
             }
         )
-        let playback = PlaybackController(settings: settings, musicRoot: musicRoot, resolver: resolver)
+        self.streamResolver = resolver
+        let playback = PlaybackController(
+            settings: settings,
+            musicRoot: musicRoot,
+            resolver: resolver,
+            equalizer: equalizer
+        )
         self.playback = playback
         // Counted plays land in local history; HistoryStore is Sendable and
         // skips radio/empty ids itself.

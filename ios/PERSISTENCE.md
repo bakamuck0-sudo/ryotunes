@@ -327,3 +327,34 @@ CREATE TABLE lyrics_cache (
 - `local_playlists` / `local_playlist_tracks` (from v1): now used by
   `PlaylistStore`; playlist ids `RYOTUNES_LOCAL_PLAYLIST:` + 24 hex chars;
   positions rewritten 0..n-1 on remove/reorder; `updated_at` touched on change.
+
+
+## Pass 7 — migration v3, downloads, equalizer key
+
+Additive GRDB migration `"v3"` (after `"v2"`, idempotent):
+
+```sql
+CREATE TABLE downloads (
+    track_id TEXT PRIMARY KEY,
+    track_json TEXT NOT NULL,        -- full Track JSON
+    file_path TEXT NOT NULL,         -- relative to downloadsRoot
+    file_size INTEGER NOT NULL DEFAULT 0,
+    codec TEXT,
+    created_at INTEGER NOT NULL      -- unix seconds
+);
+CREATE INDEX downloads_created_at ON downloads(created_at);
+```
+
+- `downloads`: completed offline downloads only (`DownloadStore`,
+  `Core/Downloads/DownloadStore.swift`). Files live under
+  `Application Support/Ryotunes/Downloads/` (`LocalPaths.downloadsRoot`,
+  excluded from backup); in-flight staging files under `Downloads/.staging/` are
+  removed at launch. Interrupted jobs are not resumed.
+- Settings keys added in pass 7:
+
+| Key | Type / values | Default when absent | Consumer |
+|---|---|---|---|
+| `equalizer_json` | JSON `{version:1, active: {enabled, preamp, preset?, bands:[{type, frequency, gain, q, enabled}]}}` (Go `model.Equalizer` shape) | bypassed five-band Flat curve | `EqualizerController` (`Core/Audio/EqualizerController.swift`). Corrupt/unknown version reads as `.flat` without overwriting until the next user edit. User presets (`equalizer_presets_json`) are not implemented on iOS. |
+
+- Filesystem: `LocalPaths.downloadsRoot = dataRoot/Downloads`; created by
+  `ensureDirectories()` and marked excluded from backup.

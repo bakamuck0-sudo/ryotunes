@@ -1,15 +1,22 @@
 import SwiftUI
 import Foundation
 
-/// The Search place (06 検索): one field and a source switch over SoundCloud
-/// and YouTube Music. Typing debounces for 300 ms and asks the chosen provider
-/// for songs; the results sit in a Lithic slab of track rows that play as a
-/// queue, page in more on reaching the end, and mark the current track.
-/// Switching source restarts the search for the current query at once. Every
-/// state is honest: an invitation before a query, a lapis working seal while
-/// the first page is on its way, a plain empty state when nothing matches, and
-/// a retry plaque when the request fails. Clearing the field cancels pending
-/// work and returns to the invitation.
+/// The Search place (06 検索): one field, a source switch over SoundCloud and
+/// YouTube Music and a kind chip row for the kinds the chosen provider
+/// supports (Tracks, Albums, Artists, Playlists). Typing debounces for 300 ms
+/// and asks the chosen provider for the chosen kind; tracks render as a Lithic
+/// slab of track rows that play as a queue, while albums, artists and
+/// playlists render as browse cards in a responsive grid that push their own
+/// pages inside Search's NavigationStack. Both kinds page in more on reaching
+/// the end; track results mark the current track. Switching source resets the
+/// kind to the
+/// source's first supported kind, clears results and paging and restarts the
+/// search for the current query at once; switching kind does the same for the
+/// new kind. Every state is honest: an invitation before a query, a lapis
+/// working seal while the first page is on its way, a plain empty state naming
+/// the kind and source when nothing matches, and a retry plaque when the
+/// request fails. Clearing the field cancels pending work and returns to the
+/// invitation.
 struct SearchView: View {
     let onOpenLibrary: () -> Void
 
@@ -18,12 +25,15 @@ struct SearchView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var providerID: ProviderID = .soundcloud
+    @State private var kind: SearchKind = .tracks
     @State private var query = ""
     @State private var lastRequestedQuery = ""
     @State private var phase: Phase = .idle
-    @State private var results: [Track] = []
+    @State private var tracks: [Track] = []
+    @State private var items: [BrowseItem] = []
     @State private var resultQuery = ""
     @State private var resultSource: ProviderID = .soundcloud
+    @State private var resultKind: SearchKind = .tracks
     @State private var nextToken: String?
     @State private var isSearching = false
     @State private var isLoadingMore = false
@@ -31,13 +41,15 @@ struct SearchView: View {
     @State private var generation = 0
     @State private var searchTask: Task<Void, Never>?
     @State private var loadMoreTask: Task<Void, Never>?
+    @State private var path: [BrowseRoute] = []
 
     private static let debounceNanoseconds: UInt64 = 300_000_000
     private static let pageSize = 20
 
-    /// What the results area is showing. `.results` with an empty list is the
-    /// no-results state; `.searching` only appears when there is no completed
-    /// result to keep on screen while the next query is on its way.
+    /// What the results area is showing. `.results` with nothing in the active
+    /// list is the no-results state; `.searching` only appears when there is
+    /// no completed result to keep on screen while the next query is on its
+    /// way.
     private enum Phase: Equatable {
         case idle
         case searching
@@ -50,8 +62,49 @@ struct SearchView: View {
         BrowseCopy.providerName(providerID)
     }
 
+    /// The kinds the chosen source supports, in the order it gives them. A
+    /// source with no answer falls back to Tracks so the chip row is never
+    /// empty.
+    private var supportedKinds: [SearchKind] {
+        let kinds = env.providers.provider(for: providerID)?.supportedSearchKinds ?? [.tracks]
+        return kinds.isEmpty ? [.tracks] : kinds
+    }
+
+    /// Whether the settled results hold rows or cards for the result kind.
+    private var hasResults: Bool {
+        resultKind == .tracks ? !tracks.isEmpty : !items.isEmpty
+    }
+
+    private var resultCount: Int {
+        resultKind == .tracks ? tracks.count : items.count
+    }
+
+    private var moreResultsNoun: String {
+        resultKind == .tracks ? "songs" : resultKind.title.lowercased()
+    }
+
     var body: some View {
         let providerAvailable = env.providers.provider(for: providerID) != nil
+        NavigationStack(path: $path) {
+            searchScroll(providerAvailable: providerAvailable)
+                .lithicPaperBackground()
+                .navigationDestination(for: BrowseRoute.self) { route in
+                    BrowseDestinationView(route: route, onOpen: { item in open(item) })
+                }
+                .toolbar(.hidden, for: .navigationBar)
+        }
+        .onAppear {
+            resumeSearchIfNeeded()
+        }
+        .onDisappear {
+            cancelTasks()
+            generation &+= 1
+        }
+    }
+
+    // MARK: - Page
+
+    private func searchScroll(providerAvailable: Bool) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
@@ -63,6 +116,10 @@ struct SearchView: View {
 
                 providerSwitch
                     .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(1)
+
+                kindSwitch
+                    .padding(.top, 4)
                     .lithicReveal(1)
 
                 LithicSearchField(
@@ -96,18 +153,14 @@ struct SearchView: View {
             guard trimmed != lastRequestedQuery else { return }
             beginSearch(trimmed, debounce: true)
         }
-        .onDisappear {
-            cancelTasks()
-            generation &+= 1
-        }
         .animation(reduceMotion ? nil : LithicMotion.quickAnimation, value: phase)
     }
 
-    // MARK: - Source switch
+    // MARK: - Source and kind switches
 
-    /// The source chips above the field. The chosen one wears the `sel` plane
-    /// with `onSel` ink (LithicChip); switching restarts the search for what is
-    /// already typed.
+    /// The source chips above the kind row. The chosen one wears the `sel`
+    /// plane with `onSel` ink (LithicChip); switching restarts the search for
+    /// what is already typed.
     private var providerSwitch: some View {
         HStack(spacing: LithicMetrics.chipGap) {
             ForEach(BrowseCopy.catalogProviders, id: \.self) { id in
@@ -121,6 +174,24 @@ struct SearchView: View {
         .accessibilityElement(children: .contain)
     }
 
+    /// The kind chips under the source switch: the chosen source's supported
+    /// kinds in its own order, in a horizontal run so small screens and large
+    /// Dynamic Type scroll instead of wrapping. The chosen kind wears the
+    /// `sel` plane like the source chips.
+    private var kindSwitch: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: LithicMetrics.chipGap) {
+                ForEach(supportedKinds) { option in
+                    LithicChip(title: option.title, isOn: option == kind) {
+                        selectKind(option)
+                    }
+                }
+            }
+        }
+        .frame(minHeight: LithicMetrics.hitTarget)
+        .accessibilityElement(children: .contain)
+    }
+
     // MARK: - States
 
     /// The line under the field while a new query is debounced or in flight
@@ -128,7 +199,7 @@ struct SearchView: View {
     /// reserved so results never jump when the line comes and goes.
     private var searchingZone: some View {
         ZStack(alignment: .leading) {
-            if isSearching && phase == .results && !results.isEmpty {
+            if isSearching && phase == .results && hasResults {
                 HStack(spacing: 8) {
                     WorkingSeal(size: 12, color: theme.colors.lapis)
                     LithicText("Searching \(providerName)", role: .detail, color: theme.colors.lapis, lineLimit: 1)
@@ -153,10 +224,10 @@ struct SearchView: View {
             case .searching:
                 searchingState
             case .results:
-                if results.isEmpty {
-                    emptyResultsState
-                } else {
+                if hasResults {
                     resultsState
+                } else {
+                    emptyResultsState
                 }
             case .failed(let message):
                 errorState(message)
@@ -216,10 +287,12 @@ struct SearchView: View {
     }
 
     private var emptyResultsState: some View {
-        EmptyState(
+        let sourceName = BrowseCopy.providerName(resultSource)
+        let noun = resultKind.title.lowercased()
+        return EmptyState(
             systemImage: "magnifyingglass",
-            title: "No results for “\(resultQuery)”",
-            message: "Nothing on \(providerName) matches. Try another spelling."
+            title: "No \(noun) for “\(resultQuery)” on \(sourceName)",
+            message: "Nothing on \(sourceName) matches. Try another spelling."
         )
     }
 
@@ -255,29 +328,75 @@ struct SearchView: View {
 
     private var resultsState: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SearchSpecStrip(count: results.count, query: resultQuery, source: resultSource)
-            LithicSlab(inset: 0) {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(results.enumerated()), id: \.element.id) { pair in
-                        LithicTrackRow(
-                            track: pair.element,
-                            index: pair.offset,
-                            tracks: results,
-                            isLast: pair.offset == results.count - 1
-                        )
+            SearchSpecStrip(count: resultCount, query: resultQuery, source: resultSource)
+            if resultKind == .tracks {
+                trackResults
+            } else {
+                cardResults
+            }
+        }
+    }
+
+    // MARK: - Track results
+
+    private var trackResults: some View {
+        LithicSlab(inset: 0) {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(tracks.enumerated()), id: \.element.id) { pair in
+                    LithicTrackRow(
+                        track: pair.element,
+                        index: pair.offset,
+                        tracks: tracks,
+                        isLast: pair.offset == tracks.count - 1
+                    )
+                    .onAppear {
+                        if pair.offset == tracks.count - 1 {
+                            loadMoreIfNeeded()
+                        }
+                    }
+                }
+                if showsResultsFooter {
+                    resultsFooter(horizontalInset: LithicMetrics.contentInsetCompact)
+                }
+            }
+        }
+        .padding(.top, LithicMetrics.sectionTitleGap)
+    }
+
+    // MARK: - Card results
+
+    /// Albums, artists and playlists as browse cards in a two-column (or
+    /// wider) adaptive grid inside a slab. Cards fill their column so the grid
+    /// has no empty gaps; the last card appearing asks for the next page.
+    private var cardColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: 132), spacing: LithicMetrics.sectionTitleGap, alignment: .top)]
+    }
+
+    private var cardResults: some View {
+        LithicSlab {
+            VStack(alignment: .leading, spacing: 0) {
+                LazyVGrid(columns: cardColumns, alignment: .leading, spacing: LithicMetrics.sectionBelow) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { pair in
+                        Button {
+                            open(pair.element)
+                        } label: {
+                            LithicBrowseCard(item: pair.element, fillsWidth: true)
+                        }
+                        .buttonStyle(LithicBrowseCardButtonStyle())
                         .onAppear {
-                            if pair.offset == results.count - 1 {
+                            if pair.offset == items.count - 1 {
                                 loadMoreIfNeeded()
                             }
                         }
                     }
-                    if showsResultsFooter {
-                        resultsFooter
-                    }
+                }
+                if showsResultsFooter {
+                    resultsFooter(horizontalInset: 0)
+                        .padding(.top, LithicMetrics.sectionTitleGap)
                 }
             }
-            .padding(.top, LithicMetrics.sectionTitleGap)
         }
+        .padding(.top, LithicMetrics.sectionTitleGap)
     }
 
     private var showsResultsFooter: Bool {
@@ -285,14 +404,14 @@ struct SearchView: View {
     }
 
     @ViewBuilder
-    private var resultsFooter: some View {
+    private func resultsFooter(horizontalInset: CGFloat) -> some View {
         if isLoadingMore {
             VStack(spacing: 0) {
                 LithicHairline(color: theme.colors.vein)
-                    .padding(.horizontal, LithicMetrics.contentInsetCompact)
+                    .padding(.horizontal, horizontalInset)
                 HStack(spacing: 8) {
                     WorkingSeal(size: 12, color: theme.colors.lapis)
-                    LithicText("Finding more songs", role: .detail, color: theme.colors.lapis, lineLimit: 1)
+                    LithicText("Finding more \(moreResultsNoun)", role: .detail, color: theme.colors.lapis, lineLimit: 1)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, LithicMetrics.contentInsetCompact)
@@ -302,7 +421,7 @@ struct SearchView: View {
         } else if let loadMoreError {
             VStack(spacing: 0) {
                 LithicHairline(color: theme.colors.vein)
-                    .padding(.horizontal, LithicMetrics.contentInsetCompact)
+                    .padding(.horizontal, horizontalInset)
                 HStack(spacing: 8) {
                     LithicText(loadMoreError, role: .detail, color: theme.colors.fg2, lineLimit: 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -336,40 +455,85 @@ struct SearchView: View {
         beginSearch(trimmed, debounce: false)
     }
 
-    /// Switches the source chip. With an empty field the page simply returns
-    /// to the invitation for the new source; with a query typed, the search
-    /// restarts at once so results, strip and states all speak for the source
-    /// now chosen.
+    /// Switches the source chip. The kind resets to the new source's first
+    /// supported kind, pending work is cancelled and results/paging are
+    /// cleared. With an empty field the page returns to the invitation for the
+    /// new source; with a query typed, the search restarts at once so results,
+    /// strip and states all speak for the source and kind now chosen.
     @MainActor
     private func selectProvider(_ newID: ProviderID) {
         guard newID != providerID else { return }
         providerID = newID
+        let kinds = env.providers.provider(for: newID)?.supportedSearchKinds ?? [.tracks]
+        kind = (kinds.isEmpty ? [.tracks] : kinds).first ?? .tracks
         LithicHaptics.select()
         let trimmed = trimmedQuery
         if trimmed.isEmpty {
-            cancelTasks()
-            generation &+= 1
-            lastRequestedQuery = ""
-            isSearching = false
-            isLoadingMore = false
-            loadMoreError = nil
-            nextToken = nil
-            results = []
-            resultQuery = ""
-            phase = .idle
+            resetToIdle()
+        } else {
+            beginSearch(trimmed, debounce: false, clearResults: true)
+        }
+    }
+
+    /// Switches the kind chip. Pending work is cancelled, results and paging
+    /// are cleared, and the current query is searched at once for the new kind;
+    /// an empty field simply returns to the invitation.
+    @MainActor
+    private func selectKind(_ newKind: SearchKind) {
+        guard newKind != kind else { return }
+        guard supportedKinds.contains(newKind) else { return }
+        kind = newKind
+        LithicHaptics.select()
+        let trimmed = trimmedQuery
+        if trimmed.isEmpty {
+            resetToIdle()
+        } else {
+            beginSearch(trimmed, debounce: false, clearResults: true)
+        }
+    }
+
+    /// Returning to the page after a cover cancelled a search in flight puts
+    /// the request back on its feet instead of leaving the working seal up
+    /// with no task behind it.
+    @MainActor
+    private func resumeSearchIfNeeded() {
+        guard isSearching, searchTask == nil else { return }
+        let trimmed = trimmedQuery
+        if trimmed.isEmpty {
+            resetToIdle()
         } else {
             beginSearch(trimmed, debounce: false)
         }
     }
 
-    /// Starts (or restarts) the search for `trimmed` on the chosen source.
-    /// Every query change bumps the generation and cancels the previous task,
-    /// so a late answer from an older query or the other provider is dropped
-    /// both by cancellation and by the generation check. Previous results stay
-    /// on screen while the next query is on its way; the working slab only
-    /// shows when there is nothing to keep.
+    /// Clears results, paging and pending work and returns to the invitation
+    /// for the current source and kind.
     @MainActor
-    private func beginSearch(_ trimmed: String, debounce: Bool) {
+    private func resetToIdle() {
+        cancelTasks()
+        generation &+= 1
+        lastRequestedQuery = ""
+        isSearching = false
+        isLoadingMore = false
+        loadMoreError = nil
+        nextToken = nil
+        tracks = []
+        items = []
+        resultQuery = ""
+        resultSource = providerID
+        resultKind = kind
+        phase = .idle
+    }
+
+    /// Starts (or restarts) the search for `trimmed` on the chosen source and
+    /// kind. Every query change bumps the generation and cancels the previous
+    /// task, so a late answer from an older query, kind or source is dropped
+    /// both by cancellation and by the generation check. Previous results stay
+    /// on screen while a typed query is on its way; a source or kind change
+    /// passes `clearResults` so stale rows or cards never sit under the new
+    /// chips. The working slab only shows when there is nothing to keep.
+    @MainActor
+    private func beginSearch(_ trimmed: String, debounce: Bool, clearResults: Bool = false) {
         lastRequestedQuery = trimmed
         cancelTasks()
         generation &+= 1
@@ -380,24 +544,35 @@ struct SearchView: View {
 
         guard !trimmed.isEmpty else {
             isSearching = false
-            results = []
+            tracks = []
+            items = []
             resultQuery = ""
+            resultSource = providerID
+            resultKind = kind
             phase = .idle
             return
         }
 
+        if clearResults {
+            tracks = []
+            items = []
+        }
+
         let source = providerID
+        let searchKind = kind
         guard let provider = env.providers.provider(for: source) else {
             isSearching = false
-            results = []
+            tracks = []
+            items = []
             resultQuery = trimmed
             resultSource = source
+            resultKind = searchKind
             phase = .unavailable
             return
         }
 
         isSearching = true
-        if results.isEmpty {
+        if tracks.isEmpty && items.isEmpty {
             phase = .searching
         }
 
@@ -410,32 +585,50 @@ struct SearchView: View {
                 }
                 guard !Task.isCancelled, gen == generation else { return }
             }
-            await performSearch(trimmed, source: source, generation: gen, provider: provider)
+            await performSearch(
+                trimmed,
+                source: source,
+                kind: searchKind,
+                generation: gen,
+                provider: provider
+            )
         }
     }
 
     @MainActor
-    private func performSearch(_ trimmed: String, source: ProviderID, generation gen: Int, provider: any MusicProvider) async {
+    private func performSearch(
+        _ trimmed: String,
+        source: ProviderID,
+        kind searchKind: SearchKind,
+        generation gen: Int,
+        provider: any MusicProvider
+    ) async {
         do {
-            let page = try await provider.search(trimmed, kind: .tracks, offset: 0, limit: Self.pageSize)
+            let page = try await provider.search(trimmed, kind: searchKind, offset: 0, limit: Self.pageSize)
             guard !Task.isCancelled, gen == generation, trimmedQuery == trimmed else { return }
-            let fresh = Self.deduped(page.tracks)
+            let freshTracks = searchKind == .tracks ? Self.deduped(page.tracks) : []
+            let freshItems = searchKind == .tracks ? [] : Self.deduped(page.items)
+            let hasFresh = searchKind == .tracks ? !freshTracks.isEmpty : !freshItems.isEmpty
             isSearching = false
             isLoadingMore = false
             loadMoreError = nil
-            results = fresh
+            tracks = freshTracks
+            items = freshItems
             resultQuery = trimmed
             resultSource = source
-            nextToken = fresh.isEmpty ? nil : page.next
+            resultKind = searchKind
+            nextToken = hasFresh ? page.next : nil
             phase = .results
         } catch {
             guard !Task.isCancelled, gen == generation, trimmedQuery == trimmed else { return }
             isSearching = false
             isLoadingMore = false
             loadMoreError = nil
-            results = []
+            tracks = []
+            items = []
             resultQuery = trimmed
             resultSource = source
+            resultKind = searchKind
             nextToken = nil
             phase = .failed(BrowseCopy.errorMessage(for: error, provider: source))
         }
@@ -443,13 +636,13 @@ struct SearchView: View {
 
     // MARK: - Pagination
 
-    /// Called when the last row appears. Asks for the next page only when the
-    /// list is settled, has a token, and is not already fetching or showing a
-    /// paging error (a failure waits for its inline Try again).
+    /// Called when the last row or card appears. Asks for the next page only
+    /// when the list is settled, has a token, and is not already fetching or
+    /// showing a paging error (a failure waits for its inline Try again).
     @MainActor
     private func loadMoreIfNeeded() {
         guard phase == .results,
-              !results.isEmpty,
+              hasResults,
               !isSearching,
               !isLoadingMore,
               loadMoreError == nil,
@@ -461,6 +654,7 @@ struct SearchView: View {
     private func loadMore() {
         guard !isLoadingMore, let token = nextToken else { return }
         let source = providerID
+        let searchKind = resultKind
         guard let provider = env.providers.provider(for: source) else { return }
         let gen = generation
         isLoadingMore = true
@@ -471,14 +665,25 @@ struct SearchView: View {
                 let page = try await provider.searchMore(token)
                 guard !Task.isCancelled, gen == generation else { return }
                 isLoadingMore = false
-                let existing = Set(results.map(\.id))
-                let fresh = page.tracks.filter { !existing.contains($0.id) }
-                if !fresh.isEmpty {
-                    results.append(contentsOf: fresh)
+                let freshCount: Int
+                if searchKind == .tracks {
+                    let existing = Set(tracks.map(\.id))
+                    let fresh = page.tracks.filter { !existing.contains($0.id) }
+                    freshCount = fresh.count
+                    if !fresh.isEmpty {
+                        tracks.append(contentsOf: fresh)
+                    }
+                } else {
+                    let existing = Set(items.map(\.id))
+                    let fresh = page.items.filter { !existing.contains($0.id) }
+                    freshCount = fresh.count
+                    if !fresh.isEmpty {
+                        items.append(contentsOf: fresh)
+                    }
                 }
                 // A page with nothing new, or the same token again, ends the
                 // run instead of asking for the same rows forever.
-                if fresh.isEmpty || page.next == token {
+                if freshCount == 0 || page.next == token {
                     nextToken = nil
                 } else {
                     nextToken = page.next
@@ -489,6 +694,15 @@ struct SearchView: View {
                 loadMoreError = BrowseCopy.errorMessage(for: error, provider: source)
             }
         }
+    }
+
+    // MARK: - Navigation
+
+    @MainActor
+    private func open(_ item: BrowseItem) {
+        guard let route = BrowseRoute(item: item) else { return }
+        LithicHaptics.select()
+        path.append(route)
     }
 
     // MARK: - Helpers
@@ -510,13 +724,23 @@ struct SearchView: View {
         }
         return unique
     }
+
+    private static func deduped(_ items: [BrowseItem]) -> [BrowseItem] {
+        var seen = Set<String>()
+        var unique: [BrowseItem] = []
+        unique.reserveCapacity(items.count)
+        for item in items where seen.insert(item.id).inserted {
+            unique.append(item)
+        }
+        return unique
+    }
 }
 
 // MARK: - Results spec strip
 
-/// The strip over the results: how many songs came back, the source they came
-/// from, and the query they answer, set like a page head's spec strip (mono
-/// capitals in `fg3`, values in `fg`, 18 apart). The first two facts hold
+/// The strip over the results: how many results came back, the source they
+/// came from, and the query they answer, set like a page head's spec strip
+/// (mono capitals in `fg3`, values in `fg`, 18 apart). The first two facts hold
 /// their width and the query takes what is left, truncating at the tail when
 /// it is long.
 private struct SearchSpecStrip: View {

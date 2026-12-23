@@ -15,6 +15,7 @@ import Foundation
 final class TidalProvider: MusicProvider, Sendable {
 
     let id: ProviderID = .tidal
+    let supportedSearchKinds: [SearchKind] = [.tracks, .albums, .artists, .playlists]
     private let client: TidalClient
     /// Resolves the current TIDAL auth (nil when signed out). When nil, the
     /// client's own auth closure enforces sign-in on every request.
@@ -170,13 +171,19 @@ final class TidalProvider: MusicProvider, Sendable {
 
     // MARK: - Search
 
-    /// TIDAL track search: `GET /search?query=&limit=&offset=`. Other kinds
-    /// return an empty page (TIDAL's mixed search is not exposed here).
+    /// TIDAL search: `GET /search?query=&limit=&offset=`.
+    ///
+    /// `.tracks` returns tracks with a continuation token; card kinds
+    /// (`.albums`, `.artists`, `.playlists`) map the same response to
+    /// `BrowseItem` cards and never emit a continuation (mixed search is one
+    /// page). Every kind requires a reusable auth.
     func search(_ query: String, kind: SearchKind, offset: Int, limit: Int) async throws -> SearchPage {
-        guard kind == .tracks else {
-            return SearchPage(tracks: [], next: nil)
+        switch kind {
+        case .tracks:
+            return try await searchTracks(query: query, offset: max(0, offset), limit: max(1, limit))
+        case .albums, .artists, .playlists:
+            return try await searchCards(query: query, kind: kind, offset: max(0, offset), limit: max(1, limit))
         }
-        return try await searchTracks(query: query, offset: max(0, offset), limit: max(1, limit))
     }
 
     /// Continues a track search from an opaque `SearchPage.next` token.
@@ -199,6 +206,28 @@ final class TidalProvider: MusicProvider, Sendable {
             next = TidalSearchToken.encodeToken(TidalSearchToken(query: query, offset: offset + tracks.count))
         }
         return SearchPage(tracks: tracks, next: next)
+    }
+
+    /// Card search for albums, artists or playlists from the same `/search`
+    /// response (one page, no continuation).
+    private func searchCards(query: String, kind: SearchKind, offset: Int, limit: Int) async throws -> SearchPage {
+        let result: TidalSearchResults = try await client.get("/search", query: [
+            "query": query,
+            "limit": String(limit),
+            "offset": String(offset)
+        ])
+        let items: [BrowseItem]
+        switch kind {
+        case .albums:
+            items = (result.albums?.items ?? []).map { $0.toBrowseItem() }
+        case .artists:
+            items = (result.artists?.items ?? []).map { $0.toBrowseItem() }
+        case .playlists:
+            items = (result.playlists?.items ?? []).map { $0.toBrowseItem() }
+        case .tracks:
+            items = []
+        }
+        return SearchPage(items: items)
     }
 
     // MARK: - Entities

@@ -452,14 +452,26 @@ struct LithicSlider: View {
     @Binding var value: Double
     var range: ClosedRange<Double>
     var label: String
+    /// Accessibility step for increment/decrement; defaults to 5% of the span.
+    var step: Double?
+    /// Spoken value for VoiceOver; defaults to the percentage of the range.
+    var valueText: ((Double) -> String)?
 
     @Environment(\.lithicTheme) private var theme
     @State private var isDragging = false
 
-    init(value: Binding<Double>, range: ClosedRange<Double> = 0...1, label: String = "Value") {
+    init(
+        value: Binding<Double>,
+        range: ClosedRange<Double> = 0...1,
+        label: String = "Value",
+        step: Double? = nil,
+        valueText: ((Double) -> String)? = nil
+    ) {
         self._value = value
         self.range = range
         self.label = label
+        self.step = step
+        self.valueText = valueText
     }
 
     private var span: Double {
@@ -509,18 +521,23 @@ struct LithicSlider: View {
         .frame(height: LithicMetrics.sliderHeight)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(label))
-        .accessibilityValue(Text(percentText))
+        .accessibilityValue(Text(spokenValue))
         .accessibilityAdjustableAction { direction in
-            let step = max(span, 0) * 0.05
+            let delta = step ?? max(span, 0) * 0.05
             switch direction {
             case .increment:
-                setValue(value + step)
+                setValue(value + delta)
             case .decrement:
-                setValue(value - step)
+                setValue(value - delta)
             default:
                 break
             }
         }
+    }
+
+    private var spokenValue: String {
+        if let valueText { return valueText(value) }
+        return percentText
     }
 
     private var percentText: String {

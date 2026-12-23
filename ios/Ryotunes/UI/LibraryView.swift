@@ -33,16 +33,16 @@ private struct ProviderLibraryShelf: Identifiable {
 }
 
 /// The Library place: every imported local track as a Lithic slab of ruled
-/// rows, then the last week of listening ("Recently played") and the
-/// "Playlists" shelf (device playlists and the three smart playlists, plus
-/// "New playlist"), then what the signed-in providers keep for the reader
-/// (SoundCloud likes and playlists, TIDAL favorites and playlists, YouTube
-/// Music liked songs with playlists, albums and artists). The page lives in its
-/// own NavigationStack so playlist, album, artist, device playlist and smart
-/// playlist cards push their pages inside the place; import, delete, pull to
-/// refresh and the local empty state keep working as before, and each provider
-/// keeps its own loading, error and retry state so one failing never hides
-/// the rest.
+/// rows, the downloaded tracks kept for offline listening ("Downloads"), the
+/// last week of listening ("Recently played") and the "Playlists" shelf
+/// (device playlists and the three smart playlists, plus "New playlist"), then
+/// what the signed-in providers keep for the reader (SoundCloud likes and
+/// playlists, TIDAL favorites and playlists, YouTube Music liked songs with
+/// playlists, albums and artists). The page lives in its own NavigationStack
+/// so playlist, album, artist, device playlist and smart playlist cards push
+/// their pages inside the place; import, delete, pull to refresh and the local
+/// empty state keep working as before, and each provider keeps its own
+/// loading, error and retry state so one failing never hides the rest.
 struct LibraryView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(LithicOverlayCenter.self) private var overlays
@@ -113,6 +113,19 @@ struct LibraryView: View {
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(2)
 
+                if hasDownloadsSection {
+                    LithicSectionHead(
+                        title: "Downloads",
+                        mark: LithicOrdinal.mark(downloadsNumber, of: sectionTotal)
+                    )
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(2)
+
+                    downloadsSection
+                        .padding(.top, LithicMetrics.sectionTitleGap)
+                        .lithicReveal(3)
+                }
+
                 if hasRecentSection {
                     LithicSectionHead(
                         title: "Recently played",
@@ -172,7 +185,7 @@ struct LibraryView: View {
     private func pageHead(tracks: [Track], importing: Bool) -> some View {
         LithicPageHead(
             title: "Library",
-            lead: "Your music on this iPhone, your playlists and recent plays, and your likes on SoundCloud, TIDAL and YouTube Music.",
+            lead: "Your music on this iPhone, downloads, your playlists and recent plays, and your likes on SoundCloud, TIDAL and YouTube Music.",
             facts: [
                 SpecFact(label: "Songs", value: TimeFormat.count(tracks.count)),
                 SpecFact(label: "Time", value: TimeFormat.clock(tracks.reduce(0) { $0 + $1.duration })),
@@ -269,6 +282,34 @@ struct LibraryView: View {
                     }
                     .accessibilityHint(Text("Choose audio files or folders from Files"))
                     Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    // MARK: Downloads
+
+    private var hasDownloadsSection: Bool {
+        !env.downloads.items.isEmpty
+    }
+
+    /// Downloaded tracks, newest first, as a slab of rows that play the
+    /// downloaded list from the tapped row. Each row carries its cover, title,
+    /// artists and album, duration, file size and a small download indicator;
+    /// the context menu offers Play, Play next, Add to queue and Remove
+    /// download. Hidden while nothing is downloaded.
+    private var downloadsSection: some View {
+        let items = env.downloads.items
+        let tracks = items.map(\.track)
+        return LithicSlab(inset: 0) {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { pair in
+                    DownloadedTrackRow(
+                        entry: pair.element,
+                        index: pair.offset,
+                        tracks: tracks,
+                        isLast: pair.offset == items.count - 1
+                    )
                 }
             }
         }
@@ -585,21 +626,28 @@ struct LibraryView: View {
         return 1 + shelves(for: snapshot).count
     }
 
-    /// Local music is 1, Recently played is 2 when it shows (the store had
-    /// something from the last week), Playlists follows, then each loaded
-    /// provider's sections in order.
+    /// Local music is 1, Downloads is 2 when it shows, Recently played follows
+    /// when it shows, Playlists follows, then each loaded provider's sections
+    /// in order.
     private var sectionTotal: Int {
-        2 + (hasRecentSection ? 1 : 0) + BrowseCopy.libraryProviders.reduce(0) { partial, provider in
-            partial + sectionCount(for: provider)
-        }
+        2
+            + (hasDownloadsSection ? 1 : 0)
+            + (hasRecentSection ? 1 : 0)
+            + BrowseCopy.libraryProviders.reduce(0) { partial, provider in
+                partial + sectionCount(for: provider)
+            }
     }
 
-    private var recentlyPlayedNumber: Int { 2 }
+    private var downloadsNumber: Int { 2 }
 
-    private var playlistsNumber: Int { hasRecentSection ? 3 : 2 }
+    private var recentlyPlayedNumber: Int { hasDownloadsSection ? 3 : 2 }
+
+    private var playlistsNumber: Int {
+        2 + (hasDownloadsSection ? 1 : 0) + (hasRecentSection ? 1 : 0)
+    }
 
     private func sectionStart(for provider: ProviderID) -> Int {
-        var index = 3 + (hasRecentSection ? 1 : 0)
+        var index = 3 + (hasDownloadsSection ? 1 : 0) + (hasRecentSection ? 1 : 0)
         for id in BrowseCopy.libraryProviders {
             if id == provider { break }
             index += sectionCount(for: id)
@@ -961,5 +1009,145 @@ private struct LibraryPlaylistCard: View {
                 CutRect(cut: LithicCut.tooltip)
                     .strokeBorder(theme.colors.vein, lineWidth: LithicMetrics.hairline)
             }
+    }
+}
+
+// MARK: - Downloaded track row
+
+/// One downloaded track in the Library's Downloads slab. It keeps
+/// `LithicTrackRow`'s measurements (ordinal or moving bars, 40 pt cover cut 6,
+/// title over artists and album, a hairline between rows) and adds the file
+/// size beside the duration plus a small jade download glyph so the row reads
+/// as kept for offline listening. Tapping plays the downloaded list from this
+/// position; the context menu offers Play, Play next, Add to queue and Remove
+/// download (which asks nothing, removes the file and raises a placard, or a
+/// Lithic dialog when the store refuses).
+private struct DownloadedTrackRow: View {
+    @Environment(AppEnvironment.self) private var env
+    @Environment(LithicOverlayCenter.self) private var overlays
+    @Environment(\.lithicTheme) private var theme
+
+    let entry: DownloadedTrack
+    let index: Int
+    let tracks: [Track]
+    let isLast: Bool
+
+    private var track: Track {
+        entry.track
+    }
+
+    private var isCurrent: Bool {
+        env.playback.current?.id == track.id
+    }
+
+    private var subtitleLine: String {
+        let album = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        if album.isEmpty { return track.artistLine }
+        return "\(track.artistLine) · \(album)"
+    }
+
+    private var accessibilityState: String {
+        guard isCurrent else { return "" }
+        return env.playback.isPlaying ? "Now playing" : "Paused"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                env.playback.play(tracks: tracks, startingAt: index)
+                LithicHaptics.tap()
+            } label: {
+                rowContent
+            }
+            .buttonStyle(LithicRowButtonStyle(selected: isCurrent, cut: LithicCut.small))
+            .contextMenu {
+                Button {
+                    env.playback.play(tracks: tracks, startingAt: index)
+                } label: {
+                    Label("Play", systemImage: "play.fill")
+                }
+                Button {
+                    env.playback.playNext(track)
+                } label: {
+                    Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                }
+                Button {
+                    env.playback.addToQueue(track)
+                } label: {
+                    Label("Add to queue", systemImage: "text.line.last.and.arrowtriangle.forward")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    removeDownload()
+                } label: {
+                    Label("Remove download", systemImage: "trash")
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text("\(track.title), \(track.artistLine), \(track.durationClock), \(DownloadCopy.size(entry.fileSize))"))
+            .accessibilityValue(Text(accessibilityState))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint(Text("Plays this downloaded song and the songs after it"))
+
+            if !isLast {
+                LithicHairline(color: theme.colors.vein)
+                    .padding(.horizontal, LithicMetrics.contentInsetCompact)
+            }
+        }
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: 0) {
+            Group {
+                if isCurrent {
+                    NowPlayingBars(isPlaying: env.playback.isPlaying)
+                        .frame(width: 22, height: 14, alignment: .leading)
+                } else {
+                    LithicText(String(format: "%02d", index + 1), role: .mono, color: theme.colors.fg3, tracking: 0.4)
+                }
+            }
+            .frame(width: 26, alignment: .leading)
+
+            ArtworkView(thumbnailURL: track.thumbnailURL, side: 40, cut: LithicCut.artThumb)
+
+            VStack(alignment: .leading, spacing: 2) {
+                LithicText(track.title, role: .row, color: theme.colors.fg, lineLimit: 1)
+                LithicText(subtitleLine, role: .detail, color: theme.colors.fg2, lineLimit: 1)
+            }
+            .padding(.leading, LithicMetrics.sectionTitleGap)
+
+            Spacer(minLength: 8)
+
+            VStack(alignment: .trailing, spacing: 2) {
+                LithicText(track.durationClock, role: .mono, color: theme.colors.fg3, tracking: 0.2)
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.colors.jade)
+                        .accessibilityHidden(true)
+                    LithicText(DownloadCopy.size(entry.fileSize), role: .monoSm, color: theme.colors.fg3, tracking: 0.4, lineLimit: 1)
+                }
+            }
+        }
+        .padding(.horizontal, LithicMetrics.contentInsetCompact)
+        .frame(minHeight: 60)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    @MainActor
+    private func removeDownload() {
+        let title = track.title
+        do {
+            try env.downloads.remove(track.id)
+            overlays.showPlacard("Removed “\(title)” from downloads")
+        } catch {
+            let message = error.localizedDescription
+            overlays.present(LithicDialogModel(
+                title: "Could not remove “\(title)”",
+                message: "\(message) Try again.",
+                actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+            ))
+        }
     }
 }

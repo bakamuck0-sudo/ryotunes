@@ -161,6 +161,28 @@ final class AppDatabase: @unchecked Sendable {
                 """)
         }
 
+        migrator.registerMigration("v3") { db in
+            // Completed offline downloads. `track_json` is the full encoded
+            // `Track`; `file_path` is relative to `LocalPaths.downloadsRoot`
+            // (files are named `<uuid>.<ext>`); `created_at` is unix seconds.
+            // Only finished files are recorded: in-flight staging files live
+            // under `Downloads/.staging/` and are never persisted.
+            try db.execute(sql: """
+                CREATE TABLE downloads (
+                    track_id TEXT PRIMARY KEY,
+                    track_json TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    codec TEXT,
+                    created_at INTEGER NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE INDEX downloads_created_at
+                ON downloads(created_at)
+                """)
+        }
+
         return migrator
     }
 }
