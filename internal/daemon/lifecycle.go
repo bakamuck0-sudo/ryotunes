@@ -160,6 +160,9 @@ func appIdle(app *App) bool {
 	if app.Server != nil && app.Server.Clients() != 0 {
 		return false
 	}
+	if app.Remote != nil && app.Remote.Clients() != 0 {
+		return false
+	}
 	if app.Queue != nil {
 		playback := app.Queue.Playback()
 		if playback.Now != nil && !playback.Paused {

@@ -211,6 +211,12 @@ func New(ctx context.Context, bootstrapLog *slog.Logger) (_ *App, err error) {
 			a.scanLocalOnStart()
 		}()
 	}
+	a.Remote = NewRemoteServer(a)
+	if settings.RemoteControl {
+		if err := a.Remote.Start(); err != nil {
+			log.Warn("phone remote listener unavailable", "error", err)
+		}
+	}
 	return a, nil
 }
 
@@ -407,6 +413,11 @@ func (a *App) Close(ctx context.Context) error {
 		return nil
 	}
 	var errs []error
+	if a.Remote != nil {
+		if err := a.Remote.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if a.Server != nil {
 		if err := a.Server.Close(); err != nil {
 			errs = append(errs, err)

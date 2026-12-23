@@ -277,6 +277,8 @@ func (p *page) sectionBody(index int, e *env.Env, snapshot state.State) layout.W
 			return p.layoutAppearance(gtx, e, snapshot)
 		case "integrations":
 			return p.layoutIntegrations(gtx, e, snapshot)
+		case "remote":
+			return p.layoutRemote(gtx, e, snapshot)
 		case "data":
 			return p.layoutData(gtx, e)
 		case "diagnostics":

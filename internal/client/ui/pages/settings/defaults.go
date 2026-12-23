@@ -25,6 +25,8 @@ var settingDefaults = map[model.SettingKey]string{
 	model.SettingDiscordRPC:            "false",
 	model.SettingUIScale:               "100",
 	model.SettingDisabledStreamClients: "",
+	model.SettingRemoteControl:         "false",
+	model.SettingRemotePort:            "8765",
 }
 
 // settingDefaultKeys orders settingDefaults for counting.
@@ -32,7 +34,7 @@ var settingDefaultKeys = []model.SettingKey{
 	model.SettingQuality, model.SettingAutoplay, model.SettingPreventDuplicates, model.SettingEnableHistory,
 	model.SettingCloseToTray, model.SettingAutostart, model.SettingLyricsBoidu, model.SettingLyricsPrefetch,
 	model.SettingLyricsRomanize, model.SettingLowResourceMode, model.SettingDiscordRPC, model.SettingUIScale,
-	model.SettingDisabledStreamClients,
+	model.SettingDisabledStreamClients, model.SettingRemoteControl, model.SettingRemotePort,
 }
 
 // value is a daemon setting as the page shows it: a write still on its way,
@@ -173,6 +175,10 @@ func (p *page) resetWithUndo(title string, reset func()) {
 			}
 			if key == model.SettingQuality {
 				p.setQuality(e, prior[index])
+				continue
+			}
+			if key == model.SettingRemoteControl {
+				p.setRemoteEnabled(e, prior[index] == "true")
 				continue
 			}
 			p.write(e, key, prior[index], "", nil)

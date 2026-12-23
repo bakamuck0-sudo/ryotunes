@@ -64,6 +64,8 @@ const (
 	ErrorSoundCloud ErrorCode = "soundcloud"
 	// ErrorTidal is a TIDAL provider failure.
 	ErrorTidal ErrorCode = "tidal"
+	// ErrorUnauthorized reports a failed remote pairing code or token.
+	ErrorUnauthorized ErrorCode = "unauthorized"
 )
 
 // Error is a typed wire error.

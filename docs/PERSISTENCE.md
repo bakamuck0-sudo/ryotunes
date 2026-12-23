@@ -59,6 +59,8 @@ Every value is a string, even when its logical type is boolean, integer, JSON, o
 | `disabled_stream_clients` | sorted, deduplicated comma list of known stream-client names | empty | YouTube stream fallback selection. |
 | `ui_scale` | `80`, `90`, `100`, `110`, `120`, `130`, or `140` | `100` | Client interface scale. |
 | `discord_presence_name` | trimmed empty value or 2–128 Unicode characters | `Ryotunes` | Discord activity title. |
+| `remote_control` | `true` or `false` | `false` | Enables the LAN phone remote TCP listener while `true`. |
+| `remote_port` | integer string `1024..65535` | `8765` | LAN phone remote TCP port; changing it restarts an active listener. |
 
 `SettingsSnapshot` returns only persisted rows from this table, not synthesized defaults and not daemon-only keys.
 
@@ -92,6 +94,8 @@ Every value is a string, even when its logical type is boolean, integer, JSON, o
 | `tidal_credentials` | TIDAL device/PKCE override JSON; shipped defaults when absent | TIDAL sign-in. |
 | `tidal_quality` | TIDAL quality name; `LOSSLESS` when absent | TIDAL playback ceiling below the account entitlement. |
 | `lt_server_url` | empty or `ws://`/`wss://` URL | Listen Together; there is no default server. |
+| `remote_code` | 8 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`; generated when remote is first enabled or reset; daemon-only | LAN phone pairing code, displayed grouped `XXXX-XXXX` by the local client and never sent over a remote connection. |
+| `remote_token` | 64 lowercase hex characters; generated with the code and persisted across restarts; daemon-only | LAN phone authentication token; rotated only by `remote_reset_pairing`. |
 | `lastfm_session_key` | Last.fm session secret; absent means disconnected | Last.fm scrobbling. |
 | `lastfm_username` | Last.fm display name; absent means disconnected | Last.fm status. |
 | `playlist_cover:<id>` | absolute local cover path; absent means automatic art | Device/YouTube playlist custom artwork. `VL` is stripped from YouTube IDs. |

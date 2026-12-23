@@ -114,8 +114,31 @@ internal/
   update/       release lookup, verification, pacman / xbps / dnf paths
   spawn/        starts the window and browser handoffs in their own systemd scope, so
                 stopping ryotunesd.service never takes them with it
-  daemon/       App, Server, Methods, Lifecycle, Diagnostics, Logs
+  daemon/       App, Server, RemoteServer, mDNS responder, Methods, Lifecycle, Diagnostics, Logs
 ```
+
+### Phone remote (LAN control)
+
+When `remote_control` is `true`, `RemoteServer` (`internal/daemon/remote.go`)
+listens on `0.0.0.0:<remote_port>` with the same NDJSON framing as the local
+socket (8 MB line limit). Pairing (`remote_pair`) exchanges the 8-character
+`remote_code` for the persistent `remote_token`; later connections use
+`remote_auth`. Before authentication only `remote_pair`, `remote_auth` and
+`hello` are accepted; five failed attempts close the connection and lock the
+source address for a minute. Authenticated connections dispatch through the
+daemon with a fixed allowlist of playback, browse, search, library and
+`remote_status` methods, and `subscribe` attaches to the same event bus as a
+local subscriber (counted by `Server.Clients()` and the 250 ms position
+cadence). `remote_status` redacts the pairing code on remote connections, and
+`remote_reset_pairing` rotates both secrets and disconnects every phone.
+
+While enabled, a stdlib-only mDNS responder (`internal/daemon/mdns.go`) joins
+`224.0.0.251:5353`, advertises `Ryotunes on <hostname>._ryotunes._tcp.local.`
+with SRV port, TXT `proto=1`, `name=<hostname>`, `v=1`, and A records for
+non-loopback IPv4 addresses, answers PTR/SRV/TXT/A/ANY queries (unicast for
+the QU bit), announces on start and sends a TTL-zero goodbye on stop. A bind or
+multicast failure is logged and never stops the daemon; manual `host:port`
+entry still works.
 
 ### Provider contract
 

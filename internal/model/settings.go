@@ -45,6 +45,14 @@ const (
 	SettingUIScale SettingKey = "ui_scale"
 	// SettingDiscordPresenceName is the Discord activity title.
 	SettingDiscordPresenceName SettingKey = "discord_presence_name"
+	// SettingRemoteControl enables the LAN phone remote listener.
+	SettingRemoteControl SettingKey = "remote_control"
+	// SettingRemotePort is the LAN phone remote TCP port.
+	SettingRemotePort SettingKey = "remote_port"
+	// SettingRemoteCode is the daemon-only phone pairing code.
+	SettingRemoteCode SettingKey = "remote_code"
+	// SettingRemoteToken is the daemon-only phone remote auth token.
+	SettingRemoteToken SettingKey = "remote_token"
 )
 
 // Settings is the daemon's typed view of every renderer-visible setting.
@@ -65,6 +73,8 @@ type Settings struct {
 	DisabledStreamClients []StreamClient `json:"disabled_stream_clients"`
 	UIScale               int            `json:"ui_scale"`
 	DiscordPresenceName   string         `json:"discord_presence_name"`
+	RemoteControl         bool           `json:"remote_control"`
+	RemotePort            int            `json:"remote_port"`
 }
 
 // SettingsSnapshot preserves the legacy string-to-string settings wire.
@@ -120,6 +130,7 @@ func DefaultSettings() Settings {
 		Autoplay:            true,
 		UIScale:             100,
 		DiscordPresenceName: "Ryotunes",
+		RemotePort:          8765,
 	}
 }
 
@@ -141,9 +152,15 @@ func ValidateSetting(key, value string) error {
 			return settingError("Unknown audio quality.")
 		}
 	case "enable_history", "discord_rpc", "close_to_tray", "autostart", "autoplay",
-		"prevent_duplicates", "lyrics_boidu", "lyrics_prefetch", "lyrics_romanize", "low_resource_mode":
+		"prevent_duplicates", "lyrics_boidu", "lyrics_prefetch", "lyrics_romanize", "low_resource_mode",
+		"remote_control":
 		if value != "true" && value != "false" {
 			return settingError(fmt.Sprintf("%s must be true or false.", key))
+		}
+	case "remote_port":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1024 || n > 65535 {
+			return settingError("Remote port must be between 1024 and 65535.")
 		}
 	case "disabled_stream_clients":
 		known := make(map[string]struct{}, len(KnownStreamClients))

@@ -450,3 +450,45 @@ type InstallUpdateParams struct {
 
 // RawResult is an explicitly unstructured compatibility result.
 type RawResult = json.RawMessage
+
+// RemoteStatus describes the phone remote listener. Code is empty while the
+// listener is disabled and always empty for remote connections.
+type RemoteStatus struct {
+	Enabled   bool     `json:"enabled"`
+	Port      int      `json:"port"`
+	Code      string   `json:"code"`
+	Name      string   `json:"name"`
+	Addresses []string `json:"addresses"`
+	Clients   int      `json:"clients"`
+	Protocol  int      `json:"protocol"`
+}
+
+// RemoteSetEnabledParams toggles the phone remote listener.
+type RemoteSetEnabledParams struct {
+	Enabled bool `json:"enabled"`
+}
+
+// RemotePairParams exchanges a pairing code for a persistent token.
+type RemotePairParams struct {
+	Code       string `json:"code"`
+	DeviceName string `json:"deviceName"`
+}
+
+// RemotePairResult is the issued remote token and computer identity.
+type RemotePairResult struct {
+	Token    string `json:"token"`
+	Protocol int    `json:"protocol"`
+	Name     string `json:"name"`
+}
+
+// RemoteAuthParams authenticates with a previously issued remote token.
+type RemoteAuthParams struct {
+	Token string `json:"token"`
+}
+
+// RemoteHello reports a successful remote authentication.
+type RemoteHello struct {
+	OK       bool   `json:"ok"`
+	Protocol int    `json:"protocol"`
+	Name     string `json:"name"`
+}

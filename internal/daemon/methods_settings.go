@@ -76,6 +76,19 @@ func setSetting(_ context.Context, a *App, p protocol.SetSettingParams) (protoco
 		if err := a.Queue.SetVolume(settings.Volume); err != nil {
 			return protocol.Null{}, err
 		}
+	case model.SettingRemoteControl:
+		if a.Remote != nil {
+			if err := a.Remote.SetEnabled(settings.RemoteControl); err != nil && a.Log != nil {
+				a.Log.Warn("phone remote listener unavailable", "error", err)
+			}
+		}
+	case model.SettingRemotePort:
+		if a.Remote != nil && settings.RemoteControl {
+			_ = a.Remote.Stop()
+			if err := a.Remote.Start(); err != nil && a.Log != nil {
+				a.Log.Warn("phone remote listener unavailable", "error", err)
+			}
+		}
 	}
 	return protocol.Null{}, nil
 }

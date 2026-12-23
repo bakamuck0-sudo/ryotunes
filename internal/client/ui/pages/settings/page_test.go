@@ -312,7 +312,7 @@ func TestChangedCountsSettingsAwayFromTheirDefaults(t *testing.T) {
 }
 
 func TestSectionsAreNumberedUnderSettings(t *testing.T) {
-	if len(sections) != 12 {
+	if len(sections) != 13 {
 		t.Fatalf("%d sections", len(sections))
 	}
 	for index, section := range sections {

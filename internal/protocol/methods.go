@@ -186,6 +186,16 @@ const (
 	MethodRadioStations = "radio_stations"
 	// MethodRate changes one track rating.
 	MethodRate = "rate"
+	// MethodRemoteAuth authenticates a paired phone remote connection.
+	MethodRemoteAuth = "remote_auth"
+	// MethodRemotePair exchanges a pairing code for a remote token.
+	MethodRemotePair = "remote_pair"
+	// MethodRemoteResetPairing rotates the pairing code and token.
+	MethodRemoteResetPairing = "remote_reset_pairing"
+	// MethodRemoteSetEnabled turns the LAN phone remote listener on or off.
+	MethodRemoteSetEnabled = "remote_set_enabled"
+	// MethodRemoteStatus returns phone remote listener state.
+	MethodRemoteStatus = "remote_status"
 	// MethodRemoveFromPlaylist removes a playlist row.
 	MethodRemoveFromPlaylist = "remove_from_playlist"
 	// MethodRemoveFromQueue removes a queue row.
@@ -385,6 +395,11 @@ var Methods = []Method{
 	def[Null, Null](MethodQuit, "Shut the daemon down."),
 	def[RadioStationsParams, []model.RadioStation](MethodRadioStations, "Search the internet radio directory."),
 	def[RateParams, Null](MethodRate, "Change one track rating."),
+	def[RemoteAuthParams, RemoteHello](MethodRemoteAuth, "Authenticate a paired phone remote connection."),
+	def[RemotePairParams, RemotePairResult](MethodRemotePair, "Exchange a pairing code for a remote token."),
+	def[Null, RemoteStatus](MethodRemoteResetPairing, "Rotate the pairing code and token and disconnect remote clients."),
+	def[RemoteSetEnabledParams, RemoteStatus](MethodRemoteSetEnabled, "Turn the LAN phone remote listener on or off."),
+	def[Null, RemoteStatus](MethodRemoteStatus, "Return phone remote listener state."),
 	def[RemoveFromPlaylistParams, Null](MethodRemoveFromPlaylist, "Remove a playlist row."),
 	def[IndexParams, Null](MethodRemoveFromQueue, "Remove a queue row."),
 	def[PathParams, model.LocalLibrary](MethodRemoveLocalFolder, "Remove a local scan root."),

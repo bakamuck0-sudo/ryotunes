@@ -64,6 +64,7 @@ type App struct {
 	Tray      *tray.Tray
 
 	Server *Server
+	Remote *RemoteServer
 
 	// ctx is cancelled on quit; long work started by handlers derives from it.
 	ctx    context.Context

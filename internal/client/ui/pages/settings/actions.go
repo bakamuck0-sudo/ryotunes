@@ -130,6 +130,8 @@ func (p *page) Refresh(e *env.Env) {
 			p.diagnostics = result
 		}
 	})
+	p.remote.loaded = false
+	p.fetchRemoteStatus(e)
 	p.local.busy = false
 	p.loadLocal(e, generation)
 }

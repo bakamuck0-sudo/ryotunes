@@ -27,6 +27,8 @@ var rendererSettingKeys = []model.SettingKey{
 	model.SettingDisabledStreamClients,
 	model.SettingUIScale,
 	model.SettingDiscordPresenceName,
+	model.SettingRemoteControl,
+	model.SettingRemotePort,
 }
 
 // Setting returns one persisted setting without applying a default.
@@ -80,6 +82,10 @@ func (s *Store) Settings() model.Settings {
 	}
 	if value, ok := s.validSetting(model.SettingDiscordPresenceName); ok {
 		out.DiscordPresenceName = value
+	}
+	out.RemoteControl = s.boolSetting(model.SettingRemoteControl, out.RemoteControl)
+	if value, ok := s.validSetting(model.SettingRemotePort); ok {
+		out.RemotePort, _ = strconv.Atoi(value)
 	}
 	return out
 }

@@ -31,6 +31,7 @@ var sections = func() []section {
 		{id: "playlists", title: "Playlists", gloss: sheet.Playlists.Gloss},
 		{id: "appearance", title: "Appearance"},
 		{id: "integrations", title: "Integrations", gloss: "連携"},
+		{id: "remote", title: "Phone remote", gloss: "接続"},
 		{id: "data", title: "Data and storage", gloss: "保管"},
 		{id: "diagnostics", title: "Diagnostics", gloss: "診断"},
 		{id: "about", title: "About"},
@@ -265,6 +266,7 @@ type page struct {
 	local         localControls
 	playlists     playlistControls
 	integrations  integrationControls
+	remote        remoteControls
 	data          dataControls
 	diagnosticsUI diagnosticsControls
 	about         aboutControls
