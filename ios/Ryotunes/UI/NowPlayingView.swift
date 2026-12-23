@@ -841,28 +841,26 @@ private struct NowPlayingQueueSection: View {
                 )
                 .padding(.top, LithicMetrics.sectionTitleGap)
             } else {
-                HStack(spacing: 0) {
-                    ViewThatFits(in: .horizontal) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        reorderButton
+                        saveButton
+                        clearButton
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
                             reorderButton
                             saveButton
-                            clearButton
                         }
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                reorderButton
-                                saveButton
-                            }
-                            clearButton
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            reorderButton
-                            saveButton
-                            clearButton
-                        }
+                        clearButton
                     }
-                    Spacer(minLength: 0)
+                    VStack(alignment: .leading, spacing: 4) {
+                        reorderButton
+                        saveButton
+                        clearButton
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, LithicMetrics.sectionTitleGap)
 
                 VStack(spacing: 0) {

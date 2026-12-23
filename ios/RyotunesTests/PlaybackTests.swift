@@ -1996,6 +1996,25 @@ private final class AutoplayRecorder: @unchecked Sendable {
     }
 }
 
+/// Duration clamp for streams whose container reports twice the real length
+/// (YouTube progressive m4a on AVFoundation).
+final class PlaybackDurationClampTests: XCTestCase {
+    func testClampsOnlyClearlyDoubledAssetDurations() {
+        // YouTube m4a: metadata 200 s, AVFoundation reports ~400 s.
+        XCTAssertEqual(PlaybackController.clampedPlaybackDuration(assetDuration: 400, metadataDuration: 200), 200)
+        XCTAssertEqual(PlaybackController.clampedPlaybackDuration(assetDuration: 396.5, metadataDuration: 200), 200)
+        // Normal streams (SoundCloud, local files): asset and metadata agree.
+        XCTAssertNil(PlaybackController.clampedPlaybackDuration(assetDuration: 200, metadataDuration: 200))
+        XCTAssertNil(PlaybackController.clampedPlaybackDuration(assetDuration: 201.4, metadataDuration: 200))
+        XCTAssertNil(PlaybackController.clampedPlaybackDuration(assetDuration: 290, metadataDuration: 200))
+        // Unknown metadata or invalid asset durations are never clamped.
+        XCTAssertNil(PlaybackController.clampedPlaybackDuration(assetDuration: 400, metadataDuration: 0))
+        XCTAssertNil(PlaybackController.clampedPlaybackDuration(assetDuration: .nan, metadataDuration: 200))
+        XCTAssertNil(PlaybackController.clampedPlaybackDuration(assetDuration: 400, metadataDuration: .infinity))
+        XCTAssertNil(PlaybackController.clampedPlaybackDuration(assetDuration: 0, metadataDuration: 200))
+    }
+}
+
 /// Queue -> playlist saver tests: YouTube Music path vs device playlist path.
 final class QueuePlaylistSaverTests: XCTestCase {
 

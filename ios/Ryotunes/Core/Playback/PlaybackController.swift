@@ -122,6 +122,11 @@ final class PlaybackController {
     /// Whether the current entry load has already reported its play through
     /// `onTrackPlayed`. Reset whenever an entry is loaded.
     @ObservationIgnored private var playedReported = false
+    /// True when the item's asset duration was clearly longer than the
+    /// provider's metadata duration (YouTube's progressive m4a states its
+    /// length twice and AVFoundation adds the two), so `duration` is pinned to
+    /// the metadata value and `forwardPlaybackEndTime` caps playback there.
+    @ObservationIgnored private var durationClamped = false
     /// Autoplay fetch bookkeeping: only one fetch runs at a time and a stale
     /// result is discarded when the token or playback generation moved on.
     @ObservationIgnored private var autoplayFetchToken: UInt64 = 0
@@ -591,6 +596,7 @@ final class PlaybackController {
         }
         position = clampedStart ?? 0
         duration = metadataDuration
+        durationClamped = false
         lastError = nil
 
         if entry.track.isLocal {
@@ -807,7 +813,20 @@ final class PlaybackController {
                   current === item else { return }
 
             if let loaded {
-                self.duration = loaded
+                if let clamped = Self.clampedPlaybackDuration(
+                    assetDuration: loaded,
+                    metadataDuration: fallbackDuration
+                ) {
+                    self.duration = clamped
+                    self.durationClamped = true
+                    current.forwardPlaybackEndTime = CMTime(
+                        seconds: clamped,
+                        preferredTimescale: 600
+                    )
+                } else {
+                    self.duration = loaded
+                    self.durationClamped = false
+                }
             } else if fallbackDuration > 0 {
                 self.duration = fallbackDuration
             }
@@ -1273,10 +1292,19 @@ final class PlaybackController {
         retryProgressBaseline = 0
         position = 0
         let itemDuration = item.duration.seconds
-        if itemDuration.isFinite && itemDuration > 0 {
+        if let clamped = Self.clampedPlaybackDuration(
+            assetDuration: itemDuration,
+            metadataDuration: entry.track.duration
+        ) {
+            duration = clamped
+            durationClamped = true
+            item.forwardPlaybackEndTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        } else if itemDuration.isFinite && itemDuration > 0 {
             duration = itemDuration
+            durationClamped = false
         } else {
             duration = max(0, entry.track.duration)
+            durationClamped = false
         }
         playedReported = false
         lastError = nil
@@ -1562,7 +1590,7 @@ final class PlaybackController {
         if !isSeeking, seconds.isFinite, seconds >= 0 {
             position = seconds
         }
-        if let itemDuration = currentItem?.duration {
+        if !durationClamped, let itemDuration = currentItem?.duration {
             let value = itemDuration.seconds
             if value.isFinite && value > 0 {
                 duration = value
@@ -1630,6 +1658,22 @@ final class PlaybackController {
         listenAccruedMs = 0
         lastListenTickDate = nil
         listenTrackID = nil
+    }
+
+    /// YouTube's progressive m4a streams state their length twice (track
+    /// header plus fragments); AVFoundation adds the two and reports roughly
+    /// twice the real length, leaving the second half silent. When the asset
+    /// duration is clearly longer than the provider metadata, return the
+    /// metadata duration so callers can pin `duration` and cap playback with
+    /// `forwardPlaybackEndTime`. Returns nil when the asset duration is sane.
+    nonisolated static func clampedPlaybackDuration(
+        assetDuration: Double,
+        metadataDuration: Double
+    ) -> Double? {
+        guard metadataDuration.isFinite, metadataDuration > 0,
+              assetDuration.isFinite, assetDuration > 0 else { return nil }
+        guard assetDuration > metadataDuration * 1.5 else { return nil }
+        return metadataDuration
     }
 
     /// Whether playback at `seconds` counts as meaningful progress for
@@ -1972,6 +2016,7 @@ final class PlaybackController {
         isPlaying = false
         position = 0
         duration = 0
+        durationClamped = false
         retryProgressBaseline = 0
         playedReported = false
         lastPositionPersistDate = Date.distantPast
