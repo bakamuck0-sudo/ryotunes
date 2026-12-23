@@ -434,18 +434,19 @@ enum EqualizerTap {
             unprepare: unprepareCallback,
             process: processCallback
         )
-        var tap: MTAudioProcessingTap?
+        var unmanagedTap: Unmanaged<MTAudioProcessingTap>?
         let status = MTAudioProcessingTapCreate(
             kCFAllocatorDefault,
             &callbacks,
             kMTAudioProcessingTapCreationFlag_PostEffects,
-            &tap
+            &unmanagedTap
         )
-        if status != noErr || tap == nil {
+        if status != noErr || unmanagedTap == nil {
             Unmanaged<EqualizerTapContext>.fromOpaque(clientInfo).release()
             return nil
         }
-        return tap
+        // Create rule: MTAudioProcessingTapCreate returns a +1 reference.
+        return unmanagedTap?.takeRetainedValue()
     }
 
     // MARK: Callbacks
