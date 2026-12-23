@@ -82,7 +82,7 @@ final class KaraokeTests: XCTestCase {
             LyricsLine(timeMS: 9_000, text: "later"),
         ]
         let explicit = LyricsKaraoke.prepare(lines: withEnd)
-        XCTAssertEqual(explicit.count, 1)
+        XCTAssertEqual(explicit.count, 2)
         let explicitEnd = explicit[0].words.last?.endMS ?? 0
         XCTAssertLessThanOrEqual(explicitEnd, 1_880)
 

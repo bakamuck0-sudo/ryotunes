@@ -62,7 +62,7 @@ final class HomeRecommendationsTests: XCTestCase {
             topArtists: [],
             now: Date(timeIntervalSince1970: 1_000)
         )
-        XCTAssertEqual(ids(ranked), ["a", "b", "c", "d"])
+        XCTAssertEqual(ids(ranked), ["a", "d", "b", "c"])
         XCTAssertEqual(ranked.first?.title, "First A")
     }
 

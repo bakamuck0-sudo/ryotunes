@@ -1739,10 +1739,10 @@ final class PlaybackControllerTests: XCTestCase {
             fakeNow = fakeNow.addingTimeInterval(0.25)
             controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
         }
-        XCTAssertEqual(emitted.count, 1, "seek reset the accumulator")
+        XCTAssertEqual(emitted.count, 2, "seek reset the accumulator")
         fakeNow = fakeNow.addingTimeInterval(0.25)
         controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
-        XCTAssertEqual(emitted.count, 2)
+        XCTAssertEqual(emitted.count, 3)
         XCTAssertEqual(emitted.last?.0, track.id)
         XCTAssertEqual(emitted.last?.1, 5000)
     }

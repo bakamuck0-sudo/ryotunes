@@ -186,8 +186,11 @@ final class AppDatabase: @unchecked Sendable {
         migrator.registerMigration("v4") { db in
             // Heard milliseconds accrued while playing onto the newest play
             // row of a track (pass 8). Legacy rows default to 0; recap falls
-            // back to the track's known duration then.
-            try db.execute(sql: "ALTER TABLE plays ADD COLUMN listened_ms INTEGER NOT NULL DEFAULT 0")
+            // back to the track's known duration then. Very old or synthetic
+            // databases may not carry `plays` yet, so only alter when present.
+            if try db.tableExists("plays") {
+                try db.execute(sql: "ALTER TABLE plays ADD COLUMN listened_ms INTEGER NOT NULL DEFAULT 0")
+            }
         }
 
         return migrator
