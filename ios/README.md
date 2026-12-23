@@ -5,6 +5,14 @@ no App Store constraints (personal sideload). The contract for the port — deci
 module layout, shared Swift API, persistence rules and pass 1 scope — lives in
 [`ARCHITECTURE.md`](ARCHITECTURE.md). Read that first before changing anything here.
 
+## Screenshots
+
+Device captures from an iPhone XR (iOS 18.7.12, pass 10) covering Home, Search,
+artist pages, Now Playing, Queue, Lyrics, share cards, Library, Radio, Settings,
+Equalizer and Diagnostics: [`docs/screenshots/`](../docs/screenshots/).
+
+![Now Playing](../docs/screenshots/07-now-playing.png)
+
 ## Pass 1 scope
 
 Buildable app in CI plus a real end-to-end local music loop:
