@@ -3,6 +3,7 @@ import Network
 import XCTest
 @testable import Ryotunes
 
+@MainActor
 final class RemoteDiscoveryTests: XCTestCase {
 
     private func serviceEndpoint(_ name: String = "Ryotunes on studio") -> NWEndpoint {
