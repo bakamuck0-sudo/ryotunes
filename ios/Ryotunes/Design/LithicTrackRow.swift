@@ -78,7 +78,7 @@ struct LithicTrackRow: View {
                 }
                 if TrackRadioAction.canStart(track, provider: env.providers.provider(forTrack: track)) {
                     Button {
-                        TrackRadioAction.startFromMenu(track: track, env: env, overlays: overlays)
+                        TrackRadioAction.startFromMenu(track, env: env, overlays: overlays)
                     } label: {
                         Label("Start radio", systemImage: "dot.radiowaves.left.and.right")
                     }
