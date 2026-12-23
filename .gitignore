@@ -39,3 +39,6 @@ ios/.build/
 ios/SourcePackages/
 ios/DerivedData/
 ios/xcuserdata/
+
+# Local IPA archive
+/ipas/
