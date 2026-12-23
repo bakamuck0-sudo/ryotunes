@@ -923,6 +923,20 @@ enum YouTubeParser {
         return (status, reason)
     }
 
+    /// `playerConfig.audioConfig.loudnessDb` from a `player` response root,
+    /// or nil when the path is absent, the value is non-finite, or it is 0
+    /// (mirrors Go `stream.go`: `if loudness != 0 { stream.LoudnessDB = &loudness }`).
+    static func loudnessDB(from root: [String: Any]) -> Double? {
+        guard let playerConfig = root["playerConfig"] as? [String: Any],
+              let audioConfig = playerConfig["audioConfig"] as? [String: Any],
+              let loudness = YTJSON.double(audioConfig["loudnessDb"]),
+              loudness.isFinite,
+              loudness != 0 else {
+            return nil
+        }
+        return loudness
+    }
+
     /// `LOGIN_REQUIRED` with a reason mentioning "not a bot" (the reason is
     /// straightened first so both apostrophe forms match).
     static func isBotGate(status: String, reason: String) -> Bool {

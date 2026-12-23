@@ -1,11 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// Settings: only what is real. Volume, autoplay and lyrics bound to the
-/// playback and settings stores, the parametric equalizer with saved presets
-/// and profile import/export, the SoundCloud, TIDAL and YouTube Music
-/// accounts, the library's actual counts and downloads, and the app's own
-/// facts with a colophon in the Lithic voice. No switches that do nothing.
+/// Settings: only what is real. Volume, autoplay, loudness normalization and
+/// lyrics bound to the playback and settings stores, the parametric equalizer
+/// with saved presets and profile import/export, the SoundCloud, TIDAL and
+/// YouTube Music accounts, the library's actual counts and downloads, data and
+/// diagnostics with storage facts and clear actions, and the app's own facts
+/// with a colophon in the Lithic voice. No switches that do nothing.
 struct SettingsView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(LithicOverlayCenter.self) private var overlays
@@ -14,6 +15,9 @@ struct SettingsView: View {
 
     @State private var savePresetPrompt: EqualizerSavePrompt?
     @State private var showImportProfile = false
+    @State private var showDiagnostics = false
+    @State private var storageUsage: StorageUsage?
+    @State private var storageCounts: StorageCounts?
 
     private var version: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.0"
@@ -35,7 +39,7 @@ struct SettingsView: View {
 
                 // MARK: Playback
 
-                LithicSectionHead(title: "Playback", mark: "01 / 08")
+                LithicSectionHead(title: "Playback", mark: "01 / 09")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(1)
                 LithicSlab {
@@ -46,7 +50,7 @@ struct SettingsView: View {
 
                 // MARK: Lyrics
 
-                LithicSectionHead(title: "Lyrics", mark: "02 / 08")
+                LithicSectionHead(title: "Lyrics", mark: "02 / 09")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(2)
                 SettingsLyricsSection()
@@ -55,7 +59,7 @@ struct SettingsView: View {
 
                 // MARK: Equalizer
 
-                LithicSectionHead(title: "Equalizer", mark: "03 / 08")
+                LithicSectionHead(title: "Equalizer", mark: "03 / 09")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(3)
                 SettingsEqualizerSection(
@@ -67,7 +71,7 @@ struct SettingsView: View {
 
                 // MARK: SoundCloud
 
-                LithicSectionHead(title: "SoundCloud", mark: "04 / 08")
+                LithicSectionHead(title: "SoundCloud", mark: "04 / 09")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 SettingsSoundCloudSection()
@@ -76,7 +80,7 @@ struct SettingsView: View {
 
                 // MARK: TIDAL
 
-                LithicSectionHead(title: "TIDAL", mark: "05 / 08")
+                LithicSectionHead(title: "TIDAL", mark: "05 / 09")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 SettingsTidalSection()
@@ -85,7 +89,7 @@ struct SettingsView: View {
 
                 // MARK: YouTube Music
 
-                LithicSectionHead(title: "YouTube Music", mark: "06 / 08")
+                LithicSectionHead(title: "YouTube Music", mark: "06 / 09")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 SettingsYouTubeSection()
@@ -94,16 +98,30 @@ struct SettingsView: View {
 
                 // MARK: Library
 
-                LithicSectionHead(title: "Library", mark: "07 / 08")
+                LithicSectionHead(title: "Library", mark: "07 / 09")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 SettingsLibrarySection(tracks: tracks)
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(4)
 
+                // MARK: Data & diagnostics
+
+                LithicSectionHead(title: "Data & diagnostics", mark: "08 / 09")
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(4)
+                SettingsDataSection(
+                    usage: storageUsage,
+                    counts: storageCounts,
+                    onOpenDiagnostics: { showDiagnostics = true },
+                    onRefresh: { refreshStorage() }
+                )
+                .padding(.top, LithicMetrics.sectionTitleGap)
+                .lithicReveal(4)
+
                 // MARK: About
 
-                LithicSectionHead(title: "About", mark: "08 / 08")
+                LithicSectionHead(title: "About", mark: "09 / 09")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 LithicSlab {
@@ -153,9 +171,26 @@ struct SettingsView: View {
             .environment(env)
             .environment(\.lithicTheme, theme)
         }
+        .fullScreenCover(isPresented: $showDiagnostics, onDismiss: { refreshStorage() }) {
+            DiagnosticsView()
+                .environment(env)
+                .environment(\.lithicTheme, theme)
+        }
+        .onAppear {
+            refreshStorage()
+        }
+        .onChange(of: env.downloads.items.count) { _, _ in
+            refreshStorage()
+        }
     }
 
     // MARK: Actions
+
+    @MainActor
+    private func refreshStorage() {
+        storageUsage = env.storageUsage()
+        storageCounts = env.storageCounts()
+    }
 
     @MainActor
     private func presentSavePreset() {
@@ -173,10 +208,12 @@ struct SettingsView: View {
     }
 }
 
-/// Volume and autoplay, bound straight to `PlaybackController`: volume is
-/// 0...1 (persisted by the controller) and the percentage in `label` uses
-/// tabular figures; autoplay persists the `autoplay` setting and keeps the
-/// queue going with similar songs at its end.
+/// Volume, autoplay and loudness normalization, bound straight to
+/// `PlaybackController`: volume is 0...1 (persisted by the controller) and the
+/// percentage in `label` uses tabular figures; autoplay persists the `autoplay`
+/// setting and keeps the queue going with similar songs at its end; loudness
+/// normalization persists `loudness_normalization` and evens out YouTube Music
+/// tracks without changing the base volume.
 private struct SettingsPlaybackSection: View {
     @Bindable var playback: PlaybackController
 
@@ -203,6 +240,17 @@ private struct SettingsPlaybackSection: View {
                     .toggleStyle(LithicToggleStyle())
                     .accessibilityLabel(Text("Autoplay"))
                     .accessibilityHint(Text("Keep playing similar songs when the queue ends"))
+            }
+            LithicHairline(color: theme.colors.vein)
+            LithicSettingRow(
+                title: "Loudness normalization",
+                detail: "Even out loudness across YouTube Music tracks."
+            ) {
+                Toggle("Loudness normalization", isOn: $playback.loudnessNormalizationEnabled)
+                    .labelsHidden()
+                    .toggleStyle(LithicToggleStyle())
+                    .accessibilityLabel(Text("Loudness normalization"))
+                    .accessibilityHint(Text("Even out loudness across YouTube Music tracks."))
             }
         }
     }
@@ -271,16 +319,13 @@ private struct SettingsToggleRow: View {
 }
 
 /// The Library slab: real song count, total time, the downloads summary
-/// ("3 tracks · 24.1 MB" or "No downloads yet"), where files live, and a
-/// dangerLine "Remove all downloads" plaque that asks in a Lithic confirm
-/// before clearing the downloaded files. A failure raises a Lithic dialog;
-/// success raises a placard. The plaque only shows while there is something
-/// to remove.
+/// ("3 tracks · 24.1 MB" or "No downloads yet"), where files live, and the
+/// note that imported files and downloads stay on this iPhone. Removing
+/// downloads lives in the Data & diagnostics slab below.
 private struct SettingsLibrarySection: View {
     let tracks: [Track]
 
     @Environment(AppEnvironment.self) private var env
-    @Environment(LithicOverlayCenter.self) private var overlays
     @Environment(\.lithicTheme) private var theme
 
     private var downloads: [DownloadedTrack] {
@@ -311,28 +356,181 @@ private struct SettingsLibrarySection: View {
                     color: theme.colors.fg3
                 )
                 .fixedSize(horizontal: false, vertical: true)
-                if !downloads.isEmpty {
-                    HStack(spacing: 8) {
-                        LithicPlaqueButton(
+            }
+        }
+    }
+}
+
+/// The Data & diagnostics slab: storage used and counts measured on this
+/// iPhone, a "Diagnostics" plaque that opens the log cover, and the clear
+/// actions. Every clear asks in a Lithic confirm first, raises a placard,
+/// gives a selection haptic and refreshes the facts; a failed download removal
+/// raises a Lithic dialog with the reason. "Remove all downloads" appears only
+/// while there is something to remove.
+private struct SettingsDataSection: View {
+    let usage: StorageUsage?
+    let counts: StorageCounts?
+    let onOpenDiagnostics: () -> Void
+    let onRefresh: () -> Void
+
+    @Environment(AppEnvironment.self) private var env
+    @Environment(LithicOverlayCenter.self) private var overlays
+    @Environment(\.lithicTheme) private var theme
+
+    private var downloadCount: Int {
+        env.downloads.items.count
+    }
+
+    var body: some View {
+        LithicSlab {
+            VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
+                LithicFacts(rows: [
+                    LithicFact(
+                        label: "Storage used",
+                        value: usage.map { DownloadCopy.size($0.totalBytes) } ?? "…"
+                    ),
+                    LithicFact(label: "Songs", value: counts.map { TimeFormat.count($0.songs) } ?? "…"),
+                    LithicFact(label: "Downloads", value: counts.map { TimeFormat.count($0.downloads) } ?? "…"),
+                    LithicFact(label: "Plays", value: counts.map { TimeFormat.count($0.plays) } ?? "…")
+                ])
+                LithicHairline(color: theme.colors.vein)
+                LithicText(
+                    "Storage is measured on this iPhone. Clearing removes the chosen data from this iPhone.",
+                    role: .caption,
+                    color: theme.colors.fg3
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    LithicPlaqueButton(
+                        title: "Diagnostics",
+                        systemImage: "doc.text.magnifyingglass",
+                        tier: .line,
+                        size: .small
+                    ) {
+                        onOpenDiagnostics()
+                    }
+                    .accessibilityHint(Text("Opens recent log entries and storage details"))
+                    Spacer(minLength: 0)
+                }
+                LithicHairline(color: theme.colors.vein)
+                VStack(alignment: .leading, spacing: 8) {
+                    actionRow(
+                        title: "Clear lyrics cache",
+                        hint: "Removes cached lyrics from this iPhone"
+                    ) {
+                        confirmClearLyricsCache()
+                    }
+                    actionRow(
+                        title: "Clear play history",
+                        hint: "Removes recorded plays, the weekly recap and listening insights"
+                    ) {
+                        confirmClearPlayHistory()
+                    }
+                    actionRow(
+                        title: "Clear search recents",
+                        hint: "Removes recent search queries saved on this iPhone"
+                    ) {
+                        confirmClearSearchRecents()
+                    }
+                    if downloadCount > 0 {
+                        actionRow(
                             title: "Remove all downloads",
-                            systemImage: "trash",
-                            tier: .dangerLine,
-                            size: .small
+                            hint: "Removes all downloaded files from this iPhone"
                         ) {
-                            confirmRemoveAll()
+                            confirmRemoveAllDownloads()
                         }
-                        Spacer(minLength: 0)
                     }
                 }
             }
         }
     }
 
+    private func actionRow(
+        title: String,
+        hint: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            LithicPlaqueButton(
+                title: title,
+                systemImage: "trash",
+                tier: .dangerLine,
+                size: .small,
+                action: action
+            )
+            .accessibilityHint(Text(hint))
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: Actions
+
     @MainActor
-    private func confirmRemoveAll() {
-        let count = downloads.count
+    private func confirmClearLyricsCache() {
+        let appEnv = env
+        let refresh = onRefresh
+        let overlayCenter = overlays
+        overlayCenter.present(LithicDialogModel(
+            title: "Clear lyrics cache?",
+            message: "Cached lyrics on this iPhone are removed. They load again from the lyrics service the next time you open a song.",
+            actions: [
+                LithicDialogAction(title: "Cancel", kind: .quiet, action: {}),
+                LithicDialogAction(title: "Clear", kind: .danger) {
+                    appEnv.clearLyricsCache()
+                    refresh()
+                    overlayCenter.showPlacard("Cleared lyrics cache")
+                    LithicHaptics.select()
+                }
+            ]
+        ))
+    }
+
+    @MainActor
+    private func confirmClearPlayHistory() {
+        let appEnv = env
+        let refresh = onRefresh
+        let overlayCenter = overlays
+        overlayCenter.present(LithicDialogModel(
+            title: "Clear play history?",
+            message: "Recorded plays, the weekly recap and listening insights on this iPhone are removed. Your library, downloads and playlists stay as they are.",
+            actions: [
+                LithicDialogAction(title: "Cancel", kind: .quiet, action: {}),
+                LithicDialogAction(title: "Clear", kind: .danger) {
+                    appEnv.clearPlayHistory()
+                    refresh()
+                    overlayCenter.showPlacard("Cleared play history")
+                    LithicHaptics.select()
+                }
+            ]
+        ))
+    }
+
+    @MainActor
+    private func confirmClearSearchRecents() {
+        let appEnv = env
+        let refresh = onRefresh
+        let overlayCenter = overlays
+        overlayCenter.present(LithicDialogModel(
+            title: "Clear search recents?",
+            message: "Recent search queries saved on this iPhone are removed. Your library and accounts stay as they are.",
+            actions: [
+                LithicDialogAction(title: "Cancel", kind: .quiet, action: {}),
+                LithicDialogAction(title: "Clear", kind: .danger) {
+                    appEnv.clearSearchRecents()
+                    refresh()
+                    overlayCenter.showPlacard("Cleared search recents")
+                    LithicHaptics.select()
+                }
+            ]
+        ))
+    }
+
+    @MainActor
+    private func confirmRemoveAllDownloads() {
+        let count = downloadCount
         guard count > 0 else { return }
         let downloadsManager = env.downloads
+        let refresh = onRefresh
         let overlayCenter = overlays
         let subject = count == 1 ? "The downloaded track is" : "All \(count) downloaded tracks are"
         overlayCenter.present(LithicDialogModel(
@@ -343,6 +541,7 @@ private struct SettingsLibrarySection: View {
                 LithicDialogAction(title: "Remove all", kind: .danger) {
                     do {
                         try downloadsManager.removeAll()
+                        refresh()
                         overlayCenter.showPlacard("Removed all downloads")
                         LithicHaptics.select()
                     } catch {

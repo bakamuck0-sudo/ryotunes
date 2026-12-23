@@ -392,3 +392,17 @@ No new tables and no new GRDB migration. Settings key added in pass 9:
 | `remote_pairing` | JSON `{"name": String, "host": String, "port": Int, "token": String}` | absent (unpaired) | `RemoteController` (`Core/Remote/RemoteController.swift`). Persists the paired computer's Bonjour service name (or manual host), port, display name and pairing token returned by the desktop `remote_pair`; cleared on `unauthorized` or `forget()`. Token is a 64-char hex secret from the desktop; never logged. |
 
 The desktop Go app stores its own `remote_control`, `remote_port` (renderer-visible), `remote_code` and `remote_token` (daemon-only) in its `settings` table (see `docs/PERSISTENCE.md`).
+
+## Pass 10 — loudness normalization, diagnostics log
+
+No new tables and no new GRDB migration. Settings key added in pass 10:
+
+| Key | Type / values | Default when absent | Consumer |
+|---|---|---|---|
+| `loudness_normalization` | `"true"` / `"false"` | `true` | `PlaybackController.loudnessNormalizationEnabled`: applies YouTube Music's stream loudness attenuation (`LoudnessNormalization.gainDB`, Go `loudnessGain`) to the player volume without changing the stored base volume. |
+
+Filesystem: `LocalPaths.logsRoot = dataRoot/logs` (created by
+`ensureDirectories()`, excluded from backup) holds the diagnostics log
+`ryotunes.log` and its rotation `ryotunes.log.1` (2 MiB limit, ring of the last
+2000 entries loaded at launch). `ShareCardSheet` renders PNGs to temporary
+files for the system share sheet; nothing persistent is written for share cards.

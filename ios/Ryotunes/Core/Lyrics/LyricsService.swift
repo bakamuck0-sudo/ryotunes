@@ -174,6 +174,14 @@ actor LyricsService {
 
     // MARK: - Cache
 
+    /// Empties the `lyrics_cache` table. Nonisolated and synchronous so it can
+    /// be called from `AppEnvironment` on the main actor.
+    nonisolated func clearCache() {
+        try? db.dbQueue.write { database in
+            try database.execute(sql: "DELETE FROM lyrics_cache")
+        }
+    }
+
     private enum CacheLookup {
         case hit(Lyrics)
         case miss

@@ -2183,16 +2183,25 @@ final class YouTubeTests: XCTestCase {
 
     // MARK: - Provider: stream resolution
 
-    private func playerResponse(formats: String, hls: String? = nil, status: String = "OK", reason: String? = nil) -> String {
+    private func playerResponse(
+        formats: String,
+        hls: String? = nil,
+        status: String = "OK",
+        reason: String? = nil,
+        loudness: String? = nil
+    ) -> String {
         var streaming = "\"adaptiveFormats\": [\(formats)]"
         if let hls {
             streaming += ", \"hlsManifestUrl\": \"\(hls)\""
         }
         let reasonField = reason.map { ", \"reason\": \"\($0)\"" } ?? ""
+        let playerConfigField = loudness.map {
+            ", \"playerConfig\": {\"audioConfig\": {\"loudnessDb\": \($0)}}"
+        } ?? ""
         return """
         {
           "playabilityStatus": {"status": "\(status)"\(reasonField)},
-          "streamingData": {\(streaming)}
+          "streamingData": {\(streaming)}\(playerConfigField)
         }
         """
     }
@@ -3781,5 +3790,87 @@ final class YouTubeTests: XCTestCase {
         // Session still attaches when signed in even though authenticated=false.
         let cookie = log.snapshot()[0].value(forHTTPHeaderField: "Cookie") ?? ""
         XCTAssertTrue(cookie.contains("SAPISID=TEST_SAPISID"))
+    }
+
+    // MARK: - Pass 10: loudness normalization
+
+    func testResolveStreamParsesLoudnessOnProgressiveAndHLS() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+
+        // Progressive AAC stream carries playerConfig.audioConfig.loudnessDb.
+        YTStubURLProtocol.handler = { _ in
+            self.stub(body: self.playerResponse(
+                formats: """
+                {"itag": 141, "url": "https://rr1.googlevideo.com/videoplayback?itag=141&expire=1766400000", "mimeType": "audio/mp4; codecs=\\"mp4a.40.2\\"", "bitrate": 256000, "audioQuality": "AUDIO_QUALITY_HIGH", "audioChannels": 2}
+                """,
+                loudness: "-8.5"
+            ))
+        }
+        let provider = try makeStreamProvider(settings: settings, session: makeStubbedSession())
+        let track = Track(id: "vid123", title: "Loud", source: .youtube)
+        let progressive = try await provider.resolveStream(track)
+        XCTAssertEqual(progressive.loudnessDB, -8.5)
+
+        // HLS fallback also carries the parsed loudness.
+        YTStubURLProtocol.handler = { _ in
+            self.stub(body: self.playerResponse(
+                formats: #"{"itag": 251, "url": "https://rr1.googlevideo.com/videoplayback?itag=251", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 130000, "audioChannels": 2}"#,
+                hls: "https://manifest.googlevideo.com/api/manifest/hls_variant/playlist/index.m3u8?expire=1766400200",
+                loudness: "5"
+            ))
+        }
+        let fallback = try await provider.resolveStream(track)
+        XCTAssertEqual(fallback.url.absoluteString, "https://manifest.googlevideo.com/api/manifest/hls_variant/playlist/index.m3u8?expire=1766400200")
+        XCTAssertEqual(fallback.loudnessDB, 5)
+    }
+
+    func testResolveStreamAbsentZeroAndNonFiniteLoudnessIsNil() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let provider = try makeStreamProvider(settings: settings, session: makeStubbedSession())
+        let track = Track(id: "vid123", title: "Quiet", source: .youtube)
+        let format = """
+        {"itag": 141, "url": "https://rr1.googlevideo.com/videoplayback?itag=141&expire=1766400000", "mimeType": "audio/mp4; codecs=\\"mp4a.40.2\\"", "bitrate": 256000, "audioQuality": "AUDIO_QUALITY_HIGH", "audioChannels": 2}
+        """
+
+        // playerConfig / audioConfig / loudnessDb absent.
+        YTStubURLProtocol.handler = { _ in
+            self.stub(body: self.playerResponse(formats: format))
+        }
+        let absent = try await provider.resolveStream(track)
+        XCTAssertNil(absent.loudnessDB)
+
+        // loudnessDb 0 is treated as unknown (Go: `if loudness != 0`).
+        YTStubURLProtocol.handler = { _ in
+            self.stub(body: self.playerResponse(formats: format, loudness: "0"))
+        }
+        let zero = try await provider.resolveStream(track)
+        XCTAssertNil(zero.loudnessDB)
+
+        // Non-finite values (string NaN) are dropped.
+        YTStubURLProtocol.handler = { _ in
+            self.stub(body: self.playerResponse(formats: format, loudness: "\"NaN\""))
+        }
+        let nan = try await provider.resolveStream(track)
+        XCTAssertNil(nan.loudnessDB)
+    }
+
+    func testParserLoudnessHelperRejectsMissingZeroAndNonFinite() {
+        XCTAssertNil(YouTubeParser.loudnessDB(from: [:]))
+        XCTAssertNil(YouTubeParser.loudnessDB(from: ["playerConfig": "nope"]))
+        XCTAssertNil(YouTubeParser.loudnessDB(from: ["playerConfig": ["audioConfig": [:]]]))
+        XCTAssertNil(YouTubeParser.loudnessDB(from: ["playerConfig": ["audioConfig": ["loudnessDb": 0]]]))
+        XCTAssertNil(YouTubeParser.loudnessDB(from: ["playerConfig": ["audioConfig": ["loudnessDb": Double.nan]]]))
+        XCTAssertNil(YouTubeParser.loudnessDB(from: ["playerConfig": ["audioConfig": ["loudnessDb": Double.infinity]]]))
+        XCTAssertNil(YouTubeParser.loudnessDB(from: ["playerConfig": ["audioConfig": ["loudnessDb": -Double.infinity]]]))
+        XCTAssertEqual(
+            YouTubeParser.loudnessDB(from: ["playerConfig": ["audioConfig": ["loudnessDb": -7.25]]]),
+            -7.25
+        )
+        XCTAssertEqual(
+            YouTubeParser.loudnessDB(from: ["playerConfig": ["audioConfig": ["loudnessDb": "-7.25"]]]),
+            -7.25
+        )
     }
 }

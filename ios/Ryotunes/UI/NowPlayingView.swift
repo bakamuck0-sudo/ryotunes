@@ -3,10 +3,10 @@ import Foundation
 
 /// Now Playing, presented full screen from the mini player: the large cover
 /// registered by plate ticks over the blurred cover backdrop, the title with
-/// its like plaque, artists and album, the Lyrics, Add to playlist and
-/// download plaques, the seek bar, the transport, the stop-after-current chip
-/// and volume, and the queue below. Everything is read from `env.playback`;
-/// with nothing loaded it shows an honest empty state.
+/// its like plaque, artists and album, the Lyrics, Share card, Add to playlist
+/// and download plaques, the seek bar, the transport, the stop-after-current
+/// chip and volume, and the queue below. Everything is read from
+/// `env.playback`; with nothing loaded it shows an honest empty state.
 ///
 /// The like plaque sits beside the title and appears only when the current
 /// track's provider keeps likes and the reader is signed in to it (SoundCloud,
@@ -65,6 +65,7 @@ struct NowPlayingView: View {
     @State private var overlays = LithicOverlayCenter()
 
     var body: some View {
+        @Bindable var shareCards = env.shareCards
         ZStack(alignment: .top) {
             theme.colors.ground
                 .ignoresSafeArea()
@@ -93,7 +94,8 @@ struct NowPlayingView: View {
                             onToggleLike: { toggleLike(track) },
                             onOpenLyrics: { lyricsTrack = track },
                             onAddToPlaylist: { addTrack = track },
-                            onStartRadio: { startRadio(track) }
+                            onStartRadio: { startRadio(track) },
+                            onShare: { env.shareCards.present(track) }
                         )
                         .padding(.top, LithicMetrics.slabInset)
 
@@ -163,6 +165,11 @@ struct NowPlayingView: View {
         }
         .fullScreenCover(isPresented: $showQueueReorder) {
             QueueReorderView()
+                .environment(env)
+                .environment(\.lithicTheme, theme)
+        }
+        .fullScreenCover(item: $shareCards.request) { request in
+            ShareCardSheet(request: request)
                 .environment(env)
                 .environment(\.lithicTheme, theme)
         }
@@ -404,11 +411,12 @@ private struct NowPlayingTopBar: View {
 
 /// The title, artists and album, with the like plaque beside the title when
 /// the track's provider can take a like, and a row of small plaques beneath
-/// the words: Lyrics, Add to playlist and the download control for the current
-/// track (hidden for local and radio tracks). The like plaque keeps its 44 pt
-/// target and rests at the title's top edge so the words keep the rest of the
-/// width. The action row falls back to a column when the plaques cannot share
-/// one line at large Dynamic Type sizes or on narrow screens.
+/// the words: Lyrics, Share card, Add to playlist and the download control
+/// for the current track (hidden for local and radio tracks). The like plaque
+/// keeps its 44 pt target and rests at the title's top edge so the words keep
+/// the rest of the width. The action row wraps to two or three rows (and
+/// finally a column) when the plaques cannot share one line at large Dynamic
+/// Type sizes or on narrow screens.
 private struct NowPlayingInfo: View {
     let track: Track
     let canRate: Bool
@@ -419,6 +427,7 @@ private struct NowPlayingInfo: View {
     let onOpenLyrics: () -> Void
     let onAddToPlaylist: () -> Void
     let onStartRadio: () -> Void
+    let onShare: () -> Void
 
     @Environment(\.lithicTheme) private var theme
 
@@ -447,7 +456,8 @@ private struct NowPlayingInfo: View {
                 isStartingRadio: isStartingRadio,
                 onOpenLyrics: onOpenLyrics,
                 onAddToPlaylist: onAddToPlaylist,
-                onStartRadio: onStartRadio
+                onStartRadio: onStartRadio,
+                onShare: onShare
             )
             .padding(.top, 8)
         }
@@ -458,12 +468,13 @@ private struct NowPlayingInfo: View {
 // MARK: - Lyrics, playlist and download actions
 
 /// The quiet-outlined plaques under the title block: "Lyrics" opens the lyrics
-/// cover for the current track, "Add to playlist" opens the shared picker, and
-/// the download control follows `env.downloads.state(for:)` for the current
-/// track (hidden for local and radio tracks). All are `line` small plaques so
-/// they read as controls on the cover backdrop without spending the gold that
-/// belongs to play/pause. The row keeps one line when the three fit and folds
-/// to two rows or a column on narrow screens and at large Dynamic Type sizes.
+/// cover for the current track, "Share card" opens the share-card cover with
+/// this song, "Add to playlist" opens the shared picker, and the download
+/// control follows `env.downloads.state(for:)` for the current track (hidden
+/// for local and radio tracks). All are `line` small plaques so they read as
+/// controls on the cover backdrop without spending the gold that belongs to
+/// play/pause. The row keeps one line when all fit, then wraps to two rows,
+/// three rows, or a column on narrow screens and at large Dynamic Type sizes.
 /// A failed download adds its reason as a caption under the row; the retry
 /// plaque is in the row itself.
 private struct NowPlayingActionRow: View {
@@ -472,6 +483,7 @@ private struct NowPlayingActionRow: View {
     let onOpenLyrics: () -> Void
     let onAddToPlaylist: () -> Void
     let onStartRadio: () -> Void
+    let onShare: () -> Void
 
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
@@ -500,6 +512,7 @@ private struct NowPlayingActionRow: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     lyricsButton
+                    shareButton
                     addButton
                     if showsRadio {
                         radioButton
@@ -511,19 +524,36 @@ private struct NowPlayingActionRow: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         lyricsButton
+                        shareButton
                         if showsDownload {
                             downloadButton
                         }
                     }
                     HStack(spacing: 8) {
+                        addButton
                         if showsRadio {
                             radioButton
                         }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        lyricsButton
+                        shareButton
+                    }
+                    HStack(spacing: 8) {
                         addButton
+                        if showsDownload {
+                            downloadButton
+                        }
+                    }
+                    if showsRadio {
+                        radioButton
                     }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     lyricsButton
+                    shareButton
                     addButton
                     if showsRadio {
                         radioButton
@@ -550,6 +580,17 @@ private struct NowPlayingActionRow: View {
             action: onOpenLyrics
         )
         .accessibilityHint(Text("Shows lyrics for this song"))
+    }
+
+    private var shareButton: some View {
+        LithicPlaqueButton(
+            title: "Share card",
+            systemImage: "square.and.arrow.up",
+            tier: .line,
+            size: .small,
+            action: onShare
+        )
+        .accessibilityHint(Text("Makes a poster of this song to share"))
     }
 
     private var addButton: some View {

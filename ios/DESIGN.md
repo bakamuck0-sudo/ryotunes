@@ -2020,6 +2020,89 @@ the computer's state through `env.remote` (`RemoteController`).
   cards/shelves, artwork view, prompt dialog, error/load slabs, empty state,
   overlays and paper.
 
+### Share cards (pass 10)
+
+A share card is a poster of one song, rendered as a PNG at the exact pixel
+size of its shape and shared through the system sheet. Any screen can ask
+for one through `env.shareCards.present(track)` (`ShareCardPresenter` in
+`Core/Share/**`); `RootView` hosts the cover (`ShareCardSheet`) above every
+place, and the model comes from `ShareCardBuilder` (feature split, title /
+artist fallbacks, rarity from plays in the last 30 days, synced lyric line
+and next line, serial `1...9999`).
+
+- **Canvas (`UI/ShareCardCanvas.swift`)**: `ShareCardCanvas(model:artwork:
+  size:)` draws one `ShareCardModel` at `format.pixelSize` (1080x1920 story,
+  1080x1350 post, 1080x1080 square, 1600x900 wide) or at a scaled size of the
+  same aspect for the sheet's preview. It is its own dark print: fixed Lithic
+  dark-poster colours (warm white ink, deep ground, `sel` orange and the
+  minerals), no Dynamic Type, and every measurement derived from the format's
+  pixel size and safe insets (story 120/160/120/200, post 100/84/100/84,
+  square 96/80/96/80, wide 110/96/110/96). Type follows Go's per-format scale
+  (story 1, post .86, square .76, wide .8).
+  - Ground: the cover filled, blurred and darkened under a deep tint and a
+    vignette; with no cover, a seeded gradient from the Lithic minerals
+    (`sel`, `lapis`, `jade`, `amber`). Light and dark grain specks sit over
+    the whole card.
+  - Holo card: a graded case filling the safe area. Its rim wears the
+    rarity's finish (common graphite, rare silver, epic bronze, legendary
+    gold, mythic obsidian with a fine gold line and a full-art cover face).
+    Inside: title (hero, bold, two lines) and artists at the head; the cover
+    in a cut panel (a hatched Lithic gradient with a note when missing);
+    the song's signature row — clocks `TimeFormat.clock(position)` and
+    `TimeFormat.clock(duration)` at the ends of 46 deterministic bars seeded
+    from the title and artists (FNV-1a), lit up to the position fraction with
+    a bright head; the serial and rarity line `"No. 0042 · Common"` in the
+    rarity's accent; and the brand row `"Ryotunes"` + `"ryoku.dev"` with the
+    cut mark. The wide shape sets the cover panel beside the words (title,
+    artists, signature, serial, brand) like Go's aside.
+  - Lyrics: the current lyric line huge (or the title when the lyric is
+    plain, absent or instrumental) with a `sel`/rarity blade at its start,
+    the next line smaller and fainter below, over the cover-colour ground.
+    The foot holds the cover tile, title and artists, the signature row with
+    clocks, and the brand row.
+- **Sheet (`UI/ShareCardSheet.swift`)**: a full-screen Lithic cover on
+  `ground` + `RegistrationSheet` with the top bar "Ryotunes / Share card" +
+  gloss `共有` and the close chevron. The preview is the canvas itself scaled
+  to fit the screen (max 360 x 460 pt, aspect kept), clipped to cut 8 with
+  vein hairline and plate ticks; a slow sheen crosses the preview only (never
+  the PNG) and is hidden with motion reduced.
+  - Chips: "Look" (`01 / 02`) Holo card / Lyrics; "Shape" (`02 / 02`) Story
+    / Post / Square / Wide with the format's hint caption ("Reels, TikTok,
+    Shorts, Stories", "X, Instagram, Threads, Bluesky", "Discord, Telegram,
+    WhatsApp", "X, Mastodon, YouTube posts"). The chips use `LithicChip`
+    (sel when on) and wrap to two rows or a column when they cannot share a
+    line. Switching style loads the synced lyrics once and caches them; the
+    model rebuilds on style, format, lyrics or position change. Opening a
+    track resets the choices, draws a fresh serial, reads
+    `env.history.playCount(trackID:since:)` for the last 30 days and loads
+    the cover through `ArtworkCache` (disk file or URLSession with the URL
+    cache; nil falls back to the gradient).
+  - Actions: "Share" (gold, `square.and.arrow.up`, busy seal while working)
+    renders the canvas with `ImageRenderer` at `scale = 1` and proposed size
+    = `format.pixelSize`, encodes PNG, writes it to a unique file in the
+    temporary directory and opens `UIActivityViewController` through a
+    `UIViewControllerRepresentable` sheet (Save Image, Copy, send). "Copy
+    image" (quiet, `square.on.square`) renders the same PNG and sets
+    `UIPasteboard.general.image`, then raises the placard "Copied the card.
+    Paste it into a chat or a post." While rendering the preview is dimmed
+    with a `WorkingSeal` and "Drawing the card", and both plaques are busy.
+    A failed render or file write logs under source `share` and shows the
+    Lithic dialog "Could not make the card" (or "Could not share the card")
+    with what happened and "Try again."
+  - Accessibility: preview labelled "Share card preview" with value "style,
+    format, title by artists"; chips announce On/Off and selected; plaques
+    carry hints; the busy overlay reads "Drawing the card".
+- **Entry points**: Now Playing's action row adds the `line` small plaque
+  "Share card" (`square.and.arrow.up`) for the current track, wrapping to
+  two or three rows (then a column) with the other plaques; `LithicTrackRow`
+  adds "Share card" to the long-press menu for any track. `RootView` presents
+  `ShareCardSheet` with `.fullScreenCover(item: $shareCards.request)` and
+  injects `env` and the theme. Because Now Playing is itself a full-screen
+  cover, it hosts the same `.fullScreenCover(item: $shareCards.request)` while
+  it is open (RootView's binding stays nil while `showNowPlaying` is true), so
+  the plaque in Now Playing presents the poster above Now Playing rather than
+  asking the root presenter to stack two covers.
+
 ### Copy
 
 All strings are English, sentence case, second person, no em dashes, no
@@ -2044,7 +2127,7 @@ ios/Ryotunes/Design/
   ArtworkView.swift         artwork source/cache/view, empty cover, backdrop
   SeekBar.swift             TimeFormat, Track helpers, SeekBar
   TransportControls.swift   play/pause, toggle transport, step buttons
-  LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists (+ add/remove from playlist actions, pass 6; download menu action, pass 7)
+  LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists (+ add/remove from playlist actions, pass 6; download menu action, pass 7; Share card menu item, pass 10)
   LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card (+ fillsWidth, pass 7) + style, browse shelf (pass 3; libraryProviders pass 4, YouTube Music added in the pass 5 follow-up)
   LithicDetail.swift        detail bar, detail head, loading slab, error slab (pass 3)
   LithicPlaylists.swift     PlaylistCopy, LithicPromptModel + LithicPromptDialogView, LithicAddToPlaylistPicker (pass 6; YouTube Music playlists + new-playlist rules pass 8)
@@ -2052,7 +2135,7 @@ ios/Ryotunes/Design/
   LithicInsights.swift      InsightCopy, LithicBarChart, LithicChartAxis (pass 8)
   LithicPaper.swift         LithicPaperBackground + lithicPaperBackground() for pages inside a NavigationStack (pass 3)
 ios/Ryotunes/UI/
-  RootView.swift            LithicPlace (six places, including remote Computer 03), RootView, MastheadBar, LithicBottomBar
+  RootView.swift            LithicPlace (six places, including remote Computer 03), RootView (+ share-card cover host, pass 10), MastheadBar, LithicBottomBar
   HomeView.swift            HomeView (provider shelves, Jump back in, Picked for you, Your listening, NavigationStack), HomeNowPlayingCard
   BrowseRoute.swift         BrowseRoute (playlist/album, artist; localPlaylist + smartPlaylist pass 6; recap pass 8) + BrowseDestinationView shared by Home's, Search's and Library's stacks (pass 4, extended pass 6 and pass 8)
   PlaylistDetailView.swift  PlaylistDetailView (playlist and album pages; YouTube remove-from-playlist and Save album pass 8)
@@ -2062,7 +2145,7 @@ ios/Ryotunes/UI/
   LocalPlaylistDetailView.swift  LocalPlaylistDetailView, ReorderTrackRow (device playlist page: play, reorder, rename, delete; pass 6)
   SmartPlaylistView.swift   SmartPlaylistInfo, SmartPlaylistCatalog, SmartPlaylistView (On Repeat / Recently Played / Rediscover; pass 6)
   LibraryView.swift         LibraryView (local music, Downloads, Recently played, Playlists, SoundCloud/TIDAL/YouTube Music sections, NavigationStack), PlaylistCardShelf, LibraryPlaylistCard, DownloadedTrackRow, import/delete flows
-  NowPlayingView.swift      NowPlayingView and its private sections (like plaque pass 5; lyrics cover, synced/plain lyrics, action row pass 6; download control pass 7; queue actions/reorder cover, start radio, karaoke + romanized lyrics pass 8)
+  NowPlayingView.swift      NowPlayingView and its private sections (like plaque pass 5; lyrics cover, synced/plain lyrics, action row pass 6; download control pass 7; queue actions/reorder cover, start radio, karaoke + romanized lyrics pass 8; Share card plaque and cover host pass 10)
   MiniPlayerBar.swift       MiniPlayerBar
   SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsEqualizerSection, EqualizerBandRow, EqualizerFormat, SettingsLibrarySection, SettingsSoundCloudSection, SettingsTidalSection, SettingsYouTubeSection, TidalDeviceCodePanel
   SearchView.swift          SearchView (source and kind chips, track rows and browse-card grid, recent searches, suggestions, link handling, NavigationStack), SearchSpecStrip, RecentSearchRow, SuggestionRow
@@ -2073,6 +2156,8 @@ ios/Ryotunes/UI/
   RemoteBrowseView.swift    RemoteSearchSection (search field, kind chips, debounced search, track/card results; pass 9)
   RemoteDetailViews.swift   RemoteRouteDestination, RemotePlaylistDetailView, RemoteArtistDetailView (remote playlist/album/artist pages; pass 9)
   RemoteSupport.swift       RemoteCopy, RemoteCode, RemoteBrowseMap, RemoteRoute, RemoteFeedback, RemoteActions, RemoteTextField, RemoteRefreshButton, RemoteVolumeSlider, RemoteTrackRow (pass 9)
+  ShareCardCanvas.swift     ShareCardCanvas, poster ground and grain, holo and lyrics posters, art panel, clocks, signature bars, brand row (pass 10)
+  ShareCardSheet.swift      ShareCardSheet, preview and sheen, style/format chips, PNG render/share/copy, ShareCardTopBar, ShareActivityView (pass 10)
 ios/DESIGN.md               this file
 ```
 
@@ -3037,3 +3122,78 @@ third-party packages. Points to watch on the first macOS build:
   `UI/RemoteBrowseView.swift` and `UI/RemoteDetailViews.swift`. Check that the
   existing places still render at `P 0x/06` and the ruler marker spacing
   across six places matches the new count.
+
+### Pass 10 share-card risks (written without a compiler)
+
+- **Core/Share API.** The UI is written against the landed `Core/Share/**`:
+  `ShareCardModel` (`title`, `artists`, `album`, `duration`, `position`,
+  `style`, `format`, `serial`, `rarity`, `lyricLine`, `lyricNextLine`,
+  `artworkURL`, `brandName`, `site`), `ShareCardStyle` (`.holo`, `.lyrics`),
+  `ShareCardFormat` (`.story`, `.post`, `.square`, `.wide` with `title`,
+  `hint`, `pixelSize`, `safeInsets`), `ShareCardRarity` (`.common` ... `.mythic`),
+  `ShareCardBuilder.build(track:position:style:format:lyrics:plays30d:serial:)`,
+  `ShareCardRequest` (`id`, `track`) and `ShareCardPresenter` (`request`,
+  `present(_:)`, `dismiss()`). `HistoryStore.playCount(trackID:since:)` and
+  `env.diag.error(source:target:_:)` are called from the sheet; the share
+  errors use source `share`, target `card`. If the diagnostics method's
+  label changes, update `ShareCardSheet.fail`.
+- **`ImageRenderer` capture.** The PNG is drawn by `ImageRenderer(content:)`
+  with `scale = 1`, `proposedSize = format.pixelSize` and `isOpaque = true`,
+  from a `ShareCardCanvas` whose frame is the same pixel size. The canvas
+  uses only SwiftUI primitives that ImageRenderer renders (shapes, gradients,
+  `Canvas`, `Text`, `Image`, blur, clip shapes, `HStack`/`VStack`/
+  `GeometryReader`) and no UIKit views or materials. Check in the simulator
+  that the exported PNG is exactly 1080x1920 / 1080x1350 / 1080x1080 /
+  1600x900, that the blurred ground and grain appear, and that the artwork
+  is present (it is loaded before rendering). If a blurred `Image` or a
+  `Canvas` filter does not capture on a device, the fallback is the seeded
+  palette ground, which still renders.
+- **Preview scale.** The preview draws `ShareCardCanvas` at the fitted size
+  (same aspect as `pixelSize`) rather than scaling a full-size view with
+  `scaleEffect`; safe insets, blur radius and type scale all multiply by
+  `width / pixelSize.width`. Check that Story stays inside its safe band on
+  a 375 pt screen, Wide keeps its horizontal layout, and that the preview
+  does not redraw heavily while playback advances (the model reads
+  `env.playback.position` when the card is for the current track, so the
+  bars move with the song).
+- **Artwork loading.** The sheet uses `ArtworkSource.resolve` +
+  `ArtworkCache` (the same cache as `ArtworkView`): local files and http(s)
+  URLs, with `URLSession` and the URL cache, nil on any failure. The cover
+  is requested when the cover opens and again before a render if it has not
+  arrived; the canvas falls back to the Lithic palette gradient when nil.
+  Check a local track with a file cover, a provider track with a remote
+  cover, a failed URL, and a track with no cover.
+- **`UIActivityViewController` in a sheet.** "Share" writes
+  `ryotunes-card-<format>-<uuid>.png` into `FileManager.default.temporaryDirectory`
+  and presents `UIActivityViewController` through
+  `UIViewControllerRepresentable` in a `.sheet(item:)`. On iPhone this gives
+  Save Image, Copy and send targets; check that the share sheet opens from
+  inside the full-screen cover, that Save Image writes the PNG to Photos,
+  and that the temporary file is still present while the sheet reads it
+  (each render uses a fresh name). The app is iPhone-only
+  (`TARGETED_DEVICE_FAMILY = 1`), so no iPad popover source is set.
+- **Observation and resets.** `RootView` uses a local `@Bindable var
+  shareCards = env.shareCards` and `.fullScreenCover(item:)`; while Now
+  Playing is open RootView passes a constant nil binding so it never tries to
+  stack a cover on the root presenter, and `NowPlayingView` hosts the same
+  `$shareCards.request` cover itself. The sheet's close calls
+  `env.shareCards.dismiss()` and `dismiss()`. The sheet resets style, format,
+  serial, plays, lyrics and artwork in `.task(id: request.id)`, and loads
+  lyrics lazily in `.task(id:)` keyed by request id and style. If the cover
+  is reused for a new request, check that the serial changes, the preview
+  returns to Holo card / Story, and a Lyrics load from the previous track
+  cannot land on the new one. Check that presenting from a place (track row)
+  and from Now Playing both show the cover, and that closing it clears
+  `env.shareCards.request` in both paths.
+- **SF Symbols added in pass 10.** `square.and.arrow.up`,
+  `square.on.square`, `music.note`, `chevron.down` are expected in iOS 17;
+  the first two are the new ones to confirm first. A missing name renders an
+  empty glyph rather than failing the build.
+- **Untouched behaviour.** No files under `Core/**`, `AppEnvironment.swift`,
+  `SettingsView`/`DiagnosticsView`, `ARCHITECTURE.md` or `PERSISTENCE.md` are
+  edited; `Design/**` only gains the `LithicTrackRow` menu item. `RootView`
+  only gains the cover; `NowPlayingView` only gains the Share card plaque,
+  its wrapping fallbacks and the share cover host. Check that the existing Now Playing action row
+  still wraps cleanly on iPhone XR and 375 pt at default and large Dynamic
+  Type with and without the radio/download plaques, and that the track row
+  menu still plays, queues, downloads and deletes as before.

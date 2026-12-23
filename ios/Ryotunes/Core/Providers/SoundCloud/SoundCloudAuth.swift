@@ -119,6 +119,7 @@ final class SoundCloudAuthController {
     /// drop it so the UI flips back to signed out, and clear the browser
     /// cookies so a stale `oauth_token` cannot trap the next sign-in.
     func handleRejected() {
+        DiagLog.shared.warn(source: "auth", target: "soundcloud", "Session rejected; signed out")
         clearState()
         scheduleCookieClear()
     }

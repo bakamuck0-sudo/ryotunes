@@ -31,6 +31,7 @@ final class PlaybackController {
         static let queueIndex = "queue_index"
         static let queuePosition = "queue_position"
         static let autoplay = "autoplay"
+        static let loudnessNormalization = "loudness_normalization"
     }
 
     private static let previousRestartThreshold: Double = 5.0
@@ -56,6 +57,7 @@ final class PlaybackController {
 
     private var volumeStorage: Double = 1.0
     private var autoplayStorage: Bool = true
+    private var loudnessNormalizationStorage: Bool = true
 
     private(set) var isPlaying: Bool = false
     private(set) var position: Double = 0
@@ -89,6 +91,7 @@ final class PlaybackController {
     @ObservationIgnored private var lookaheadEntryID: UUID?
     @ObservationIgnored private var lookaheadGeneration: UInt64?
     @ObservationIgnored private var lookaheadDurationURL: URL?
+    @ObservationIgnored private var lookaheadLoudnessDB: Double?
     @ObservationIgnored private var lookaheadResolveTask: Task<Void, Never>?
     @ObservationIgnored private var lookaheadSequence: UInt64 = 0
     @ObservationIgnored private var lookaheadFailedObserverToken: NSObjectProtocol?
@@ -127,6 +130,9 @@ final class PlaybackController {
     /// length twice and AVFoundation adds the two), so `duration` is pinned to
     /// the metadata value and `forwardPlaybackEndTime` caps playback there.
     @ObservationIgnored private var durationClamped = false
+    /// Provider-reported loudness (LUFS) of the currently loaded stream, or
+    /// nil for local files and streams without `loudnessDb`.
+    @ObservationIgnored private var currentLoudnessDB: Double?
     /// Autoplay fetch bookkeeping: only one fetch runs at a time and a stale
     /// result is discarded when the token or playback generation moved on.
     @ObservationIgnored private var autoplayFetchToken: UInt64 = 0
@@ -180,6 +186,19 @@ final class PlaybackController {
         }
     }
 
+    /// Whether YouTube streams are loudness-normalized. Persisted as
+    /// `"true"` / `"false"` under the setting key `loudness_normalization`;
+    /// absent reads as `true`. The base volume (`volume`) is unchanged; the
+    /// AVPlayer volume is the effective (attenuated) value.
+    var loudnessNormalizationEnabled: Bool {
+        get { loudnessNormalizationStorage }
+        set {
+            loudnessNormalizationStorage = newValue
+            try? settings.set(newValue ? "true" : "false", for: Keys.loudnessNormalization)
+            applyEffectiveVolume()
+        }
+    }
+
     /// Playback volume, 0...1. Persisted as the integer percent setting "volume".
     /// The AVPlayer volume updates immediately; persistence is trailing-debounced
     /// (250 ms) and skipped when the rounded percent has not changed, so dragging
@@ -192,7 +211,7 @@ final class PlaybackController {
             let clamped = min(max(finite, 0), 1)
             guard clamped != volumeStorage else { return }
             volumeStorage = clamped
-            player.volume = Float(clamped)
+            applyEffectiveVolume()
             scheduleVolumePersist()
         }
     }
@@ -220,11 +239,23 @@ final class PlaybackController {
         let loadedVolume = Self.loadVolume(from: settings)
         self.volumeStorage = loadedVolume
         self.autoplayStorage = settings.bool(Keys.autoplay) ?? true
+        self.loudnessNormalizationStorage = settings.bool(Keys.loudnessNormalization) ?? true
         self.lastPersistedVolumePercent = Int((loadedVolume * 100).rounded())
-        self.player.volume = Float(loadedVolume)
+        applyEffectiveVolume()
         installTimeObserver()
         installNotificationObservers()
         installRemoteCommands()
+    }
+
+    /// Sets the AVPlayer volume from the base volume and the active stream's
+    /// loudness attenuation. `volumeStorage` stays the user's base volume.
+    private func applyEffectiveVolume() {
+        let gain = loudnessNormalizationEnabled
+            ? LoudnessNormalization.gainDB(for: currentLoudnessDB)
+            : nil
+        player.volume = Float(
+            LoudnessNormalization.effectiveVolume(base: volumeStorage, gainDB: gain)
+        )
     }
 
     private static func loadVolume(from settings: SettingsStore) -> Double {
@@ -561,6 +592,8 @@ final class PlaybackController {
         let entry = engine.entries[index]
         resetListenAccrual()
         cancelAutoplayFetch()
+        currentLoudnessDB = nil
+        applyEffectiveVolume()
 
         // Manual next/prev/jump onto a preloaded local entry: detach the queued
         // lookahead item and reuse it as the new current item. Remote lookahead
@@ -641,10 +674,13 @@ final class PlaybackController {
         startPosition: Double?,
         generation gen: UInt64,
         durationURL: URL? = nil,
+        loudnessDB: Double? = nil,
         extendAutoplay: Bool = true
     ) {
         currentItem = item
         isResolvingRemote = false
+        currentLoudnessDB = loudnessDB
+        applyEffectiveVolume()
         player.replaceCurrentItem(with: item)
         installItemObservers(for: item, generation: gen)
 
@@ -747,6 +783,7 @@ final class PlaybackController {
             startPosition: startPosition,
             generation: gen,
             durationURL: stream.url.isFileURL ? stream.url : nil,
+            loudnessDB: stream.loudnessDB,
             extendAutoplay: extendAutoplay
         )
     }
@@ -766,10 +803,13 @@ final class PlaybackController {
     /// stream resolve): stay on the row, paused, surface the error. The entry
     /// stays in the queue so a later play attempt retries it.
     private func handleLoadFailure(message: String) {
+        DiagLog.shared.warn(source: "playback", target: engine.current?.track.id ?? "", message)
         resetListenAccrual()
         invalidateLookahead()
         currentItem = nil
         isResolvingRemote = false
+        currentLoudnessDB = nil
+        applyEffectiveVolume()
         player.pause()
         player.replaceCurrentItem(with: nil)
         isPlaying = false
@@ -928,6 +968,7 @@ final class PlaybackController {
                 index: nextIndex,
                 entryID: entry.entryID,
                 durationURL: url,
+                loudnessDB: nil,
                 generation: gen
             )
             return
@@ -957,6 +998,7 @@ final class PlaybackController {
                     index: nextIndex,
                     entryID: entry.entryID,
                     durationURL: stream.url.isFileURL ? stream.url : nil,
+                    loudnessDB: stream.loudnessDB,
                     generation: gen
                 )
                 self.lookaheadResolveTask = nil
@@ -979,6 +1021,7 @@ final class PlaybackController {
         index: Int,
         entryID: UUID,
         durationURL: URL?,
+        loudnessDB: Double? = nil,
         generation gen: UInt64
     ) {
         guard gen == generation,
@@ -996,6 +1039,7 @@ final class PlaybackController {
         lookaheadEntryID = entryID
         lookaheadGeneration = gen
         lookaheadDurationURL = durationURL
+        lookaheadLoudnessDB = loudnessDB
         installLookaheadObservers(for: item, generation: gen)
     }
 
@@ -1017,6 +1061,7 @@ final class PlaybackController {
         lookaheadEntryID = nil
         lookaheadGeneration = nil
         lookaheadDurationURL = nil
+        lookaheadLoudnessDB = nil
         return item
     }
 
@@ -1038,6 +1083,7 @@ final class PlaybackController {
         lookaheadEntryID = nil
         lookaheadGeneration = nil
         lookaheadDurationURL = nil
+        lookaheadLoudnessDB = nil
     }
 
     // MARK: - Item observers
@@ -1263,6 +1309,7 @@ final class PlaybackController {
         let entry = engine.entries[index]
         let previousEntryID = engine.current?.entryID
         let durationURL = lookaheadDurationURL
+        let adoptedLoudnessDB = lookaheadLoudnessDB
 
         generation &+= 1
         let gen = generation
@@ -1277,8 +1324,11 @@ final class PlaybackController {
         lookaheadEntryID = nil
         lookaheadGeneration = nil
         lookaheadDurationURL = nil
+        lookaheadLoudnessDB = nil
 
         currentItem = item
+        currentLoudnessDB = adoptedLoudnessDB
+        applyEffectiveVolume()
         engine.playEntry(at: index)
         resetListenAccrual()
         isResolvingRemote = false
@@ -1356,6 +1406,7 @@ final class PlaybackController {
               let current = currentItem,
               ObjectIdentifier(current) == itemID else { return }
         let failureMessage = message ?? "Playback failed."
+        DiagLog.shared.warn(source: "playback", target: engine.current?.track.id ?? "", failureMessage)
 
         // Remote streams carry signed, expiring URLs: re-resolve once and retry
         // the same entry before falling back to skipping/pausing. The per-entry
@@ -1395,6 +1446,8 @@ final class PlaybackController {
         currentItem = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
+        currentLoudnessDB = nil
+        applyEffectiveVolume()
         isResolvingRemote = true
         // Queue the resume position as a pending seek: `installLoadedItem`
         // only consumes `pendingSeek` (via `loadDuration`), so it must be set
@@ -1481,6 +1534,8 @@ final class PlaybackController {
         player.replaceCurrentItem(with: nil)
         currentItem = nil
         isResolvingRemote = false
+        currentLoudnessDB = nil
+        applyEffectiveVolume()
         pendingSeek = nil
         resumeAfterPendingSeek = false
         isSeeking = false
@@ -1844,8 +1899,8 @@ final class PlaybackController {
         player.pause()
         player.replaceCurrentItem(with: nil)
         let fresh = AVQueuePlayer()
-        fresh.volume = Float(volumeStorage)
         player = fresh
+        applyEffectiveVolume()
         installTimeObserver()
         // Defensive: if a current item is still attached, restore it on the new
         // queue player and re-prime lookahead. Media-services reset normally
@@ -2009,6 +2064,8 @@ final class PlaybackController {
         player.replaceCurrentItem(with: nil)
         currentItem = nil
         isResolvingRemote = false
+        currentLoudnessDB = nil
+        applyEffectiveVolume()
         streamRetryCounts.removeAll()
         pendingSeek = nil
         resumeAfterPendingSeek = false
@@ -2030,6 +2087,15 @@ final class PlaybackController {
     var currentItemForTesting: AVPlayerItem? { currentItem }
     var queuedItemCountForTesting: Int { player.items().count }
     var generationForTesting: UInt64 { generation }
+    var currentLoudnessDBForTesting: Double? { currentLoudnessDB }
+    var playerVolumeForTesting: Float { player.volume }
+
+    /// Test seam: sets the active stream's loudness and re-applies the
+    /// effective volume without resolving a real stream.
+    func applyLoudnessForTesting(_ loudnessDB: Double?) {
+        currentLoudnessDB = loudnessDB
+        applyEffectiveVolume()
+    }
 
     /// Drives the natural end-of-item handler for the current item without
     /// waiting on real audio playback. `playing` optionally overrides the

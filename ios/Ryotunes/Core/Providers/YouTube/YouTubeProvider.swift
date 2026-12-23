@@ -429,20 +429,21 @@ final class YouTubeProvider: MusicProvider, Sendable {
         let streaming = root["streamingData"] as? [String: Any] ?? [:]
         let hlsURL = YTJSON.nonEmptyString(streaming["hlsManifestUrl"]).flatMap { URL(string: $0) }
         let formats = YTPlayerFormat.formats(from: root)
+        let loudnessDB = YouTubeParser.loudnessDB(from: root)
 
         if let selected = YTFormatSelector.chooseAudioFormat(formats) {
             do {
                 let url = try await resolveFormatURL(selected)
-                return makeStreamInfo(url: url, config: config)
+                return makeStreamInfo(url: url, config: config, loudnessDB: loudnessDB)
             } catch {
                 if let hlsURL {
-                    return makeStreamInfo(url: hlsURL, config: config)
+                    return makeStreamInfo(url: hlsURL, config: config, loudnessDB: loudnessDB)
                 }
                 throw error
             }
         }
         if let hlsURL {
-            return makeStreamInfo(url: hlsURL, config: config)
+            return makeStreamInfo(url: hlsURL, config: config, loudnessDB: loudnessDB)
         }
         throw ProviderError.unavailable
     }
@@ -481,7 +482,7 @@ final class YouTubeProvider: MusicProvider, Sendable {
         return url
     }
 
-    private func makeStreamInfo(url: URL, config: YTClientConfig) -> StreamInfo {
+    private func makeStreamInfo(url: URL, config: YTClientConfig, loudnessDB: Double? = nil) -> StreamInfo {
         StreamInfo(
             url: url,
             headers: [
@@ -490,7 +491,8 @@ final class YouTubeProvider: MusicProvider, Sendable {
                 "User-Agent": config.userAgent
             ],
             codec: "aac",
-            expiresAt: YTStreamURL.expiry(from: url)
+            expiresAt: YTStreamURL.expiry(from: url),
+            loudnessDB: loudnessDB
         )
     }
 }

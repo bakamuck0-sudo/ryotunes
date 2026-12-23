@@ -12,7 +12,8 @@ import Foundation
 /// the caller passes `onAddToPlaylist` (the Library's local rows), Remove from
 /// playlist when it passes `onRemoveFromPlaylist` (a device playlist page or a
 /// signed-in YouTube playlist), Start radio for YouTube Music tracks (pass 8),
-/// and Delete when it passes `onDelete`.
+/// Share card for any track (pass 10, opens the poster cover), and Delete
+/// when it passes `onDelete`.
 ///
 /// Shared by the Library slab, Search results, playlists and artists so both
 /// rows keep the same measurements, washes and VoiceOver wording.
@@ -75,6 +76,11 @@ struct LithicTrackRow: View {
                     env.playback.addToQueue(track)
                 } label: {
                     Label("Add to queue", systemImage: "text.line.last.and.arrowtriangle.forward")
+                }
+                Button {
+                    env.shareCards.present(track)
+                } label: {
+                    Label("Share card", systemImage: "square.and.arrow.up")
                 }
                 if TrackRadioAction.canStart(track, provider: env.providers.provider(forTrack: track)) {
                     Button {

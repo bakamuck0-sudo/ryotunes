@@ -360,6 +360,7 @@ final class YouTubeAuthController {
     /// drop it so the UI flips back to signed out. Cookies are cleared by the
     /// next `signIn()` before presenting the sheet.
     func handleRejected() {
+        DiagLog.shared.warn(source: "auth", target: "youtube", "Session rejected; signed out")
         clearState()
     }
 

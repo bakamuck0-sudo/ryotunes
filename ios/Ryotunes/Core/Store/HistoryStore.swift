@@ -87,6 +87,23 @@ final class HistoryStore: Sendable {
 
     // MARK: - Queries
 
+    /// Number of recorded plays for `trackID` at or after `since` (unix
+    /// seconds). Empty ids and read failures return 0.
+    func playCount(trackID: String, since: Date) -> Int {
+        guard !trackID.isEmpty else { return 0 }
+        do {
+            return try db.dbQueue.read { database in
+                try Int.fetchOne(
+                    database,
+                    sql: "SELECT COUNT(*) FROM plays WHERE track_id = ? AND played_at >= ?",
+                    arguments: [trackID, Int64(since.timeIntervalSince1970)]
+                ) ?? 0
+            }
+        } catch {
+            return 0
+        }
+    }
+
     /// Distinct tracks played at or after `since`, newest first. Each track
     /// appears once, carrying the metadata from its latest play. A
     /// non-positive `limit` returns every distinct track.

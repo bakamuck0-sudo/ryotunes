@@ -475,12 +475,18 @@ final class DownloadManager {
             if let stagingURL { try? fileManager.removeItem(at: stagingURL) }
             activeJobs.removeValue(forKey: trackID)
             states[trackID] = .failed(message)
+            DiagLog.shared.warn(source: "downloads", target: trackID, message)
             pumpQueue()
 
         case .success:
             guard let stagingURL, fileManager.fileExists(atPath: stagingURL.path) else {
                 activeJobs.removeValue(forKey: trackID)
                 states[trackID] = .failed("The download did not produce a file.")
+                DiagLog.shared.warn(
+                    source: "downloads",
+                    target: trackID,
+                    "The download did not produce a file."
+                )
                 pumpQueue()
                 return
             }
@@ -514,6 +520,11 @@ final class DownloadManager {
                 try? fileManager.removeItem(at: stagingURL)
                 activeJobs.removeValue(forKey: trackID)
                 states[trackID] = .failed("The download could not be saved.")
+                DiagLog.shared.warn(
+                    source: "downloads",
+                    target: trackID,
+                    "The download could not be saved."
+                )
                 pumpQueue()
             }
         }
@@ -531,6 +542,7 @@ final class DownloadManager {
         }
         activeJobs.removeValue(forKey: trackID)
         states[trackID] = .failed(message)
+        DiagLog.shared.warn(source: "downloads", target: trackID, message)
         pumpQueue()
     }
 

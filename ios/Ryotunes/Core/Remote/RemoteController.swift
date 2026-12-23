@@ -267,6 +267,7 @@ final class RemoteController {
 
     private func handleConnectFailure(_ error: Error, connection: RemoteConnection) async {
         let remoteError = (error as? RemoteError) ?? RemoteError.connection(error.localizedDescription)
+        DiagLog.shared.warn(source: "remote", target: "connect", remoteError.message)
         if let current = self.connection, current === connection {
             self.connection = nil
         }
@@ -879,6 +880,7 @@ final class RemoteController {
 
     private func handleActionError(_ error: Error) async {
         let remoteError = (error as? RemoteError) ?? RemoteError.connection(error.localizedDescription)
+        DiagLog.shared.warn(source: "remote", target: "action", remoteError.message)
         switch remoteError {
         case .unauthorized(let message):
             clearSavedPairing()

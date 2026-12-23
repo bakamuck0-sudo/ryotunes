@@ -297,6 +297,7 @@ final class TidalAuthController {
     /// TIDAL rejected the refresh token (`invalid_grant`/`access_denied`):
     /// drop the stored session so the UI flips back to signed out.
     func handleRejected() {
+        DiagLog.shared.warn(source: "auth", target: "tidal", "Session rejected; signed out")
         clearAuth()
     }
 

@@ -29,6 +29,15 @@ final class AppEnvironment {
     /// Phone-remote controller (pass 9): discovers and controls Ryotunes on
     /// the computer over the local network. Audio stays on the computer.
     let remote: RemoteController
+    /// Diagnostics log (pass 10), shared with every core component through
+    /// `DiagLog.shared`; this is the configured instance.
+    let diag: DiagLog
+    /// Share-card sheet presenter (pass 10): any screen can ask for a poster
+    /// of a track; RootView hosts the cover.
+    let shareCards: ShareCardPresenter
+    /// Roots this environment was built with (used by storage reporting).
+    let musicRoot: URL
+    let downloadsRoot: URL
 
     /// Builds the store graph, reloads the library from disk/SQLite and restores
     /// the persisted playback queue in a paused state.
@@ -46,6 +55,11 @@ final class AppEnvironment {
         downloadsRoot: URL = LocalPaths.downloadsRoot
     ) throws {
         self.db = db
+        self.musicRoot = musicRoot
+        self.downloadsRoot = downloadsRoot
+        let diag = DiagLog.shared
+        diag.configure(logsRoot: LocalPaths.logsRoot)
+        self.diag = diag
         let settings = SettingsStore(db: db)
         self.settings = settings
         let library = LibraryStore(db: db, settings: settings, musicRoot: musicRoot)
@@ -167,6 +181,8 @@ final class AppEnvironment {
             }
         }
         self.remote = remote
+        let shareCards = ShareCardPresenter()
+        self.shareCards = shareCards
 
         // Counted plays land in local history; HistoryStore is Sendable and
         // skips radio/empty ids itself.
@@ -187,6 +203,49 @@ final class AppEnvironment {
         }
         try library.reload()
         playback.restore()
+        diag.info(source: "app", target: "launch", "Ryotunes launched")
+    }
+
+    // MARK: - Storage and data maintenance (pass 10)
+
+    /// Current on-disk usage of music, downloads, covers, logs and database.
+    func storageUsage() -> StorageUsage {
+        StorageReport.usage(
+            db: db,
+            musicRoot: musicRoot,
+            downloadsRoot: downloadsRoot,
+            coversRoot: LocalPaths.coversRoot,
+            logsRoot: LocalPaths.logsRoot
+        )
+    }
+
+    /// Library and history row counts shown beside the storage facts.
+    func storageCounts() -> StorageCounts {
+        StorageReport.counts(db: db)
+    }
+
+    /// Empties the lyrics cache table. Local sidecar files are untouched.
+    func clearLyricsCache() {
+        lyrics.clearCache()
+        diag.info(source: "settings", target: "lyrics cache", "Cleared lyrics cache")
+    }
+
+    /// Empties the play history ledger.
+    func clearPlayHistory() {
+        history.clear()
+        diag.info(source: "settings", target: "play history", "Cleared play history")
+    }
+
+    /// Empties the saved search queries.
+    func clearSearchRecents() {
+        SearchRecents.clear(in: settings)
+        diag.info(source: "settings", target: "search recents", "Cleared search recents")
+    }
+
+    /// Clears the diagnostics ring and its log files.
+    func clearLogs() {
+        diag.clear()
+        diag.info(source: "settings", target: "logs", "Cleared logs")
     }
 
     /// Opens the default on-device database and builds the live environment.

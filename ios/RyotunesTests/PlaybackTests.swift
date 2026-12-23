@@ -1628,6 +1628,62 @@ final class PlaybackControllerTests: XCTestCase {
         XCTAssertFalse(reloaded.autoplayEnabled)
     }
 
+    // MARK: - Loudness normalization
+
+    @MainActor
+    func testLoudnessNormalizationDefaultsTruePersistsAndAppliesEffectiveVolume() throws {
+        let root = try makeTempDirectory("loudness-setting")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        XCTAssertTrue(controller.loudnessNormalizationEnabled, "loudness normalization defaults to on when the key is absent")
+        XCTAssertNil(env.settings.string("loudness_normalization"))
+
+        controller.volume = 0.8
+        XCTAssertEqual(controller.volume, 0.8, accuracy: 0.0001)
+        XCTAssertEqual(controller.playerVolumeForTesting, 0.8, accuracy: 0.0001)
+
+        // Loudness 10 LUFS → gain -3 dB → 0.8 * 10^(-3/20) ≈ 0.5664.
+        controller.applyLoudnessForTesting(10)
+        XCTAssertEqual(controller.currentLoudnessDBForTesting ?? .nan, 10, accuracy: 0.0001)
+        let attenuated = Float(0.8 * pow(10.0, -3.0 / 20.0))
+        XCTAssertEqual(controller.playerVolumeForTesting, attenuated, accuracy: 0.0005)
+
+        // Volume changes keep the base volume and re-apply the gain.
+        controller.volume = 0.5
+        XCTAssertEqual(controller.volume, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(controller.playerVolumeForTesting, attenuated * 0.5 / 0.8, accuracy: 0.0005)
+
+        // Disabling normalization restores the base volume and persists "false".
+        controller.loudnessNormalizationEnabled = false
+        XCTAssertFalse(controller.loudnessNormalizationEnabled)
+        XCTAssertEqual(env.settings.string("loudness_normalization"), "false")
+        XCTAssertEqual(controller.playerVolumeForTesting, 0.5, accuracy: 0.0001)
+
+        // Re-enabling applies the gain again and persists "true".
+        controller.loudnessNormalizationEnabled = true
+        XCTAssertTrue(controller.loudnessNormalizationEnabled)
+        XCTAssertEqual(env.settings.string("loudness_normalization"), "true")
+        XCTAssertEqual(controller.playerVolumeForTesting, attenuated * 0.5 / 0.8, accuracy: 0.0005)
+
+        // A stream without loudness (or reset) plays at the base volume.
+        controller.applyLoudnessForTesting(nil)
+        XCTAssertNil(controller.currentLoudnessDBForTesting)
+        XCTAssertEqual(controller.playerVolumeForTesting, 0.5, accuracy: 0.0001)
+
+        // Clearing the queue resets loudness and the effective volume.
+        controller.applyLoudnessForTesting(10)
+        controller.clearQueue()
+        XCTAssertNil(controller.currentLoudnessDBForTesting)
+        XCTAssertEqual(controller.playerVolumeForTesting, 0.5, accuracy: 0.0001)
+
+        // The persisted false setting survives a reload.
+        try env.settings.set("false", for: "loudness_normalization")
+        let reloaded = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        XCTAssertFalse(reloaded.loudnessNormalizationEnabled)
+    }
+
     // MARK: - Clear queue
 
     @MainActor

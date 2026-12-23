@@ -2014,3 +2014,248 @@ network to find and control Ryotunes running on your computer.") and
 - ios-remote-core (@fixer): new ios/Ryotunes/Core/Remote/**, ios/Ryotunes/Info.plist, ios/RyotunesTests/Remote*Tests.swift
 - ios-remote-ui (@designer): ios/Ryotunes/UI/{RootView,RemoteView,new remote views}.swift, ios/Ryotunes/Design/**, ios/DESIGN.md
 - orchestrator: contracts, docs/PERSISTENCE.md + docs/ARCHITECTURE.md, ios/PERSISTENCE.md, AppEnvironment wiring, Go tests, Codemagic, IPA archive `ipas/pass9/`.
+
+## Pass 10 contract — share cards, diagnostics & storage, loudness normalization
+
+Scope (approved by user: "бери след пасс"): picture share cards (PNG) from the
+playing song or any track menu; in-app diagnostics log with a Diagnostics page
+and Data & diagnostics settings (storage usage, clear actions); YouTube Music
+loudness normalization. Deferred to a later pass: Last.fm (the desktop client
+takes API credentials via build-time `-ldflags` and this repo/build does not
+configure them), Listen Together, downloads history/settings and HLS downloads.
+Go references: `internal/client/ui/{share/render.go,look/card.go,widgets/share.go}`,
+`internal/diag/diag.go`, `internal/daemon/methods_misc.go`,
+`internal/client/ui/pages/diagnostics/*`, `internal/client/ui/pages/settings/{data.go,integrations.go}`,
+`internal/provider/youtube/stream.go` (loudness), `internal/player/audio.go` (`loudnessGain`).
+
+### Share cards (Core/Share/** + UI)
+
+```swift
+enum ShareCardStyle: String, CaseIterable, Identifiable, Sendable {
+    case holo, lyrics
+    var title: String   // "Holo card", "Lyrics"
+}
+enum ShareCardFormat: String, CaseIterable, Identifiable, Sendable {
+    case story, post, square, wide
+    var title: String      // "Story", "Post", "Square", "Wide"
+    var hint: String       // "Reels, TikTok, Shorts, Stories" / "X, Instagram, Threads, Bluesky" / "Discord, Telegram, WhatsApp" / "X, Mastodon, YouTube posts"
+    var pixelSize: CGSize  // 1080x1920, 1080x1350, 1080x1080, 1600x900
+    var safeInsets: (left: CGFloat, top: CGFloat, right: CGFloat, bottom: CGFloat)
+    // story 120/160/120/200, post 100/84/100/84, square 96/80/96/80, wide 110/96/110/96
+}
+enum ShareCardRarity: String, CaseIterable, Sendable {
+    case common, rare, epic, legendary, mythic
+    var title: String      // "Common", "Rare", "Epic", "Legendary", "Mythic"
+    static func forPlays(_ plays: Int) -> ShareCardRarity   // 0,3,6,12,25 plays in 30 days
+}
+struct ShareCardModel: Equatable, Sendable {
+    let title: String; let artists: String; let album: String?
+    let duration: Double; let position: Double
+    let style: ShareCardStyle; let format: ShareCardFormat
+    let serial: Int; let rarity: ShareCardRarity
+    let lyricLine: String?; let lyricNextLine: String?
+    let artworkURL: URL?
+    let brandName: String   // "Ryotunes"
+    let site: String        // "ryoku.dev"
+}
+enum ShareCardBuilder {
+    static func build(track: Track, position: Double, style: ShareCardStyle,
+                      format: ShareCardFormat, lyrics: Lyrics?, plays30d: Int,
+                      serial: Int? = nil) -> ShareCardModel
+}
+```
+Builder rules: split featured credit out of the title (`(feat. X)`, `(ft. X)`,
+`feat. X`, `ft. X`, case-insensitive) and append to artists; title fallback
+"Unknown title", artists fallback "Unknown artist"; album trimmed or nil;
+duration = `track.duration`; position clamped 0...duration; serial random
+1...9999 when nil; rarity from `plays30d` (history top plays last 30 days for
+this track id); for synced `lyrics`, `lyricLine` = last timed line whose
+`timeMS <= position*1000` (or first line), `lyricNextLine` = next non-empty
+line; plain/absent lyrics → both nil (Lyrics style falls back to the title).
+No `Codable` requirement beyond what tests use.
+
+```swift
+struct ShareCardRequest: Identifiable, Equatable, Sendable { let id: UUID; let track: Track }
+@MainActor @Observable final class ShareCardPresenter {
+    var request: ShareCardRequest?
+    func present(_ track: Track)
+    func dismiss()
+}
+```
+`AppEnvironment` exposes `let shareCards: ShareCardPresenter`.
+
+UI (designer): `UI/ShareCardCanvas.swift` draws the poster with fixed
+`format.pixelSize` in SwiftUI (rendered through `ImageRenderer`, scale 1):
+- Ground: cover artwork loaded to `UIImage` (fallback to a gradient from the
+  Lithic palette) blurred/filled + dark vignette; grain optional.
+- Holo card: artwork panel, title (hero), artists, clocks (position / duration,
+  `TimeFormat.clock`), deterministic spectrum/signature bars seeded from the
+  title and lit up to `position/duration`, rarity/serial line
+  (`"No. 0042 · Common"`), brand row `"Ryotunes"` + `"ryoku.dev"`.
+- Lyrics: large current lyric line (`lyricLine` or title) with the next line
+  smaller, over the cover-colour ground, plus title/artists, clocks and brand.
+- `UI/ShareCardSheet.swift` presented from `RootView` as
+  `.fullScreenCover(item: $env.shareCards.request)` (or sheet) with Lithic top
+  bar "Share card" + close, scaled preview, style chips (Holo card / Lyrics),
+  format chips (Story / Post / Square / Wide) with the format hint caption,
+  "Share" gold plaque → render PNG at exact pixel size → write to a temp file →
+  `UIActivityViewController` (share sheet covers Save Image / Copy / send),
+  "Copy image" quiet plaque → `UIPasteboard.general.image`, busy seal while
+  rendering, honest error placard/dialog. Load artwork data before rendering
+  (`URLSession`/`UIImage(data:)`) so `ImageRenderer` captures it.
+- Entry points: Now Playing action row adds a "Share card" plaque
+  (`square.and.arrow.up`) for the current track; `LithicTrackRow` context menu
+  adds "Share card" calling `env.shareCards.present(track)`; RootView hosts the
+  cover above all places. Update `ios/DESIGN.md` with the canvas/sheet/copy.
+- Tests `ShareCardTests.swift`: format sizes/hints/insets, rarity thresholds,
+  builder feature split, title/artist/album fallbacks, position clamp, serial
+  range, lyric line/next selection, plain lyrics nil.
+
+### Diagnostics & storage (Core/Diagnostics/** + UI)
+
+`Core/Diagnostics/DiagLog.swift`:
+```swift
+enum DiagLevel: String, Codable, Sendable { case debug, info, warn, error }
+struct DiagEntry: Codable, Equatable, Sendable {
+    let timestamp: String   // UTC "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
+    let level: String       // "debug" | "info" | "warn" | "error"
+    let source: String      // app, playback, downloads, remote, auth, lyrics, providers, settings, share
+    let target: String
+    let message: String
+}
+struct LogsResult: Equatable, Sendable {
+    let entries: [DiagEntry]; let total: Int; let errors: Int; let warnings: Int
+    let path: String; let fileBytes: Int64
+}
+final class DiagLog: @unchecked Sendable {
+    static let shared: DiagLog
+    static let ringCapacity = 2000
+    static let fileLimit = 2 << 20          // rotate to ryotunes.log.1
+    static let fileName = "ryotunes.log"
+    func configure(logsRoot: URL)            // creates dir, loads existing tail into ring
+    func log(level: DiagLevel, source: String, target: String = "", message: String)
+    func debug/info/warn/error(source: String, target: String = "", _ message: String)
+    func query(level: String = "all", source: String = "all", query: String = "",
+               limit: Int = 500) -> LogsResult
+    func clear()                             // empties ring + truncates/removes log files
+    func exportText() -> String              // query(level:"all", limit: ringCapacity) lines
+}
+```
+Behaviour mirrors Go `internal/diag/diag.go`: single-line messages (newlines
+replaced by spaces), message cap 2000 chars, target cap 120; line format
+`TS [LEVEL] source target: message`; append to `logsRoot/ryotunes.log`
+(rotate at 2 MiB to `ryotunes.log.1`); ring holds last 2000; `query` newest
+first, level `"all"` / `"warn"` (exclude info/debug) / `"error"`, source
+`"all"` or exact match, query case-insensitive substring in message or target,
+limit clamped 1...2000; counts total/errors/warnings across the ring; missing
+file/dir tolerated; safe from any thread (lock + serial file writes).
+`exportText()` lines joined by `\n` in newest-first order.
+
+`Core/Diagnostics/StorageReport.swift`:
+```swift
+struct StorageUsage: Equatable, Sendable {
+    let musicBytes: Int64; let downloadsBytes: Int64; let coversBytes: Int64
+    let logsBytes: Int64; let databaseBytes: Int64
+    var totalBytes: Int64 { ... }
+}
+struct StorageCounts: Equatable, Sendable {
+    let songs: Int; let downloads: Int; let plays: Int; let playlists: Int
+}
+enum StorageReport {
+    static func usage(db: AppDatabase, musicRoot: URL, downloadsRoot: URL,
+                      coversRoot: URL, logsRoot: URL) -> StorageUsage
+    static func counts(db: AppDatabase) -> StorageCounts   // COUNT rows in local_tracks, downloads, plays, local_playlists
+}
+```
+Byte walks skip missing paths, sum regular file sizes recursively (database
+includes `-wal`/`-shm` siblings).
+
+`LocalPaths`: add `logsRoot = dataRoot/logs`; `ensureDirectories()` creates it
+and excludes it from backup (like the other rebuildable roots).
+
+`LyricsService`: add `func clearCache()` (`DELETE FROM lyrics_cache`).
+
+`AppEnvironment` additions (orchestrator): `let diag: DiagLog` (configured with
+`LocalPaths.logsRoot`, `DiagLog.shared` configured too), `let shareCards:
+ShareCardPresenter`; methods `func storageUsage() -> StorageUsage`, `func
+storageCounts() -> StorageCounts`, `func clearLyricsCache()`, `func
+clearPlayHistory()`, `func clearSearchRecents()`, `func clearLogs()`; log app
+launch info. Integrations (owner files): PlaybackController logs load failures
+(`error`/`warn`, source `playback`), DownloadManager logs failures/cancel? (source
+`downloads`), RemoteController logs connect/action failures (source `remote`),
+auth controllers log `handleRejected` (source `auth`), clear actions log info
+(source `settings`), share card errors (source `share`).
+
+UI (designer): Settings adds a "Data & diagnostics" section (after Library,
+before About; renumber marks consistently): facts Storage used / Songs /
+Downloads / Plays; plaques "Diagnostics" (opens `DiagnosticsView` cover),
+"Clear lyrics cache", "Clear play history", "Clear search recents", "Remove
+all downloads" (confirm dialogs + toasts, refresh storage afterwards). New
+`UI/DiagnosticsView.swift` (full-screen Lithic cover with top bar
+"Diagnostics" + close): header "Diagnostics" / "Recent evidence from this
+iPhone."; runtime facts (App, iOS, Device, Database, Logs, Storage used,
+Songs, Downloads, Plays, Playlists); storage breakdown (Music, Downloads,
+Covers, Logs, Database); level chips All / Warnings / Errors; source chips
+All / Playback / Downloads / Remote / Auth / App / Settings / Share / Providers;
+search field "Search messages or targets"; log rows with timestamp, level
+badge (Info / Warning / Error), source/target and message; footer "Showing N of
+M · log X KB"; plaques "Copy all" (pasteboard + placard "Logs copied") and
+"Clear logs" (confirm); empty state "No log entries" / "Try a broader level,
+source, or search filter."; honest loading/refresh. Tests:
+`RyotunesTests/DiagLogTests.swift` (ring cap, filters, search, counts, file
+write/rotation/load tail, clear, export), `StorageReportTests.swift` (usage
+sums, missing dirs, db siblings, counts).
+
+### YouTube loudness normalization (Core/Playback + YouTube)
+
+- `StreamInfo` gains `loudnessDB: Double? = nil` (last init parameter with
+  default; existing call sites compile).
+- `YouTubeProvider.resolveStream` reads `playerConfig.audioConfig.loudnessDb`
+  (number; absent/0/non-finite → nil) and sets it on every returned `StreamInfo`
+  (progressive and HLS fallback). Tests in YouTubeTests.
+- `Core/Playback/LoudnessNormalization.swift`:
+```swift
+enum LoudnessNormalization {
+    static func gainDB(for loudnessDB: Double?) -> Double?
+    static func effectiveVolume(base: Double, gainDB: Double?) -> Double
+}
+```
+Go `loudnessGain`: nil when loudness nil/NaN/Inf; `gain = -7 - (loudness - 14)`;
+if `gain >= -0.05` → nil (never boost); clamp `gain >= -24`; return gain.
+`effectiveVolume`: base clamped 0...1; gain nil → base; else `base * pow(10,
+gain / 20)`, clamped 0...1.
+- `PlaybackController`: `@ObservationIgnored private var currentLoudnessDB:
+  Double?` set from `StreamInfo.loudnessDB` when installing a remote item
+  (thread through `installRemoteItem`/`installLoadedItem`; nil for local) and
+  cleared on load/reset/adopt as appropriate; `var loudnessNormalizationEnabled:
+  Bool { get set }` persisted under setting `loudness_normalization` (absent =
+  true); `applyEffectiveVolume()` sets `player.volume =
+  Float(LoudnessNormalization.effectiveVolume(base: volumeStorage, gainDB:
+  loudnessNormalizationEnabled ? LoudnessNormalization.gainDB(for:
+  currentLoudnessDB) : nil))`; called from init, volume setter, loudness setter,
+  install/adopt/reset. `volumeStorage`/`volume` keep the base volume (persisted
+  percent unchanged). Tests `LoudnessTests.swift` (formula cases: nil, 0, 4,
+  7, 7.05, 10, 100, NaN, Inf; effective volume clamp) + PlaybackTests for
+  setting persistence and volume application.
+- Settings UI: Playback section toggle "Loudness normalization" bound to
+  `env.playback.loudnessNormalizationEnabled`, detail "Even out loudness across
+  YouTube Music tracks."
+
+### Persistence (pass 10)
+
+- Settings key `loudness_normalization` boolean string (`"true"`/`"false"`,
+  default `true`).
+- No new tables/migrations. Filesystem: `LocalPaths.logsRoot =
+  dataRoot/logs` created by `ensureDirectories()` and excluded from backup;
+  contains `ryotunes.log` and rotated `ryotunes.log.1`. Share cards are rendered
+  to temporary PNG files for the system share sheet; no persistent share-card
+  folder on iOS.
+
+### Pass 10 lanes (disjoint scopes)
+
+- core-diag (@fixer): new Core/Diagnostics/{DiagLog,StorageReport}.swift, Core/Local/LocalPaths.swift, Core/Lyrics/LyricsService.swift (clearCache only), Core/Downloads/DownloadManager.swift (log failures), Core/Remote/RemoteController.swift (log failures), Core/Providers/{SoundCloud/SoundCloudAuth,Tidal/TidalAuth,YouTube/YouTubeAuth}.swift (handleRejected logs), RyotunesTests/{DiagLogTests,StorageReportTests}.swift
+- loudness (@fixer): Core/Providers/MusicProvider.swift (StreamInfo field), Core/Providers/YouTube/{YouTubeProvider,YouTubeModels,YouTubeParser}.swift, new Core/Playback/LoudnessNormalization.swift, Core/Playback/PlaybackController.swift (loudness volume + playback DiagLog calls), RyotunesTests/{YouTubeTests,PlaybackTests,LoudnessTests}.swift
+- share-core (@fixer): new Core/Share/{ShareCardModels,ShareCardBuilder,ShareCardPresenter}.swift, RyotunesTests/ShareCardTests.swift
+- design-share (@designer): new UI/{ShareCardCanvas,ShareCardSheet}.swift, UI/{RootView,NowPlayingView}.swift, Design/LithicTrackRow.swift, Design/** as needed, ios/DESIGN.md
+- design-settings (@designer): UI/SettingsView.swift, new UI/DiagnosticsView.swift, no Design/** edits, no DESIGN.md
+- orchestrator: AppEnvironment (diag/shareCards/storage/clear methods, launch log), PERSISTENCE.md, final validation.

@@ -54,12 +54,22 @@ struct StreamInfo: Sendable, Equatable {
     /// "aac", "mp3", "opus", "flac", ...
     let codec: String?
     let expiresAt: Date?
+    /// Provider-reported integrated loudness in LUFS (YouTube `loudnessDb`);
+    /// nil when unknown or zero.
+    let loudnessDB: Double?
 
-    init(url: URL, headers: [String: String] = [:], codec: String? = nil, expiresAt: Date? = nil) {
+    init(
+        url: URL,
+        headers: [String: String] = [:],
+        codec: String? = nil,
+        expiresAt: Date? = nil,
+        loudnessDB: Double? = nil
+    ) {
         self.url = url
         self.headers = headers
         self.codec = codec
         self.expiresAt = expiresAt
+        self.loudnessDB = loudnessDB
     }
 }
 

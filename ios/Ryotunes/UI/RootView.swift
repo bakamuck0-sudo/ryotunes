@@ -103,6 +103,8 @@ enum LithicPlace: String, CaseIterable, Identifiable {
 /// The full-screen Lithic shell for iPhone: the registration sheet and ground
 /// paper, the masthead with its tick ruler, the current place, and the docked
 /// mini player and bottom navigation. Now Playing opens as a full-screen cover.
+/// RootView also hosts the share-card cover (`env.shareCards.request`) above
+/// every place, so any screen can present a poster of a track.
 struct RootView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.colorScheme) private var colorScheme
@@ -129,6 +131,7 @@ struct RootView: View {
     }
 
     var body: some View {
+        @Bindable var shareCards = env.shareCards
         ZStack(alignment: .top) {
             theme.colors.ground
                 .ignoresSafeArea()
@@ -166,6 +169,13 @@ struct RootView: View {
         .environment(overlays)
         .fullScreenCover(isPresented: $showNowPlaying) {
             NowPlayingView()
+                .environment(env)
+                .environment(\.lithicTheme, theme)
+        }
+        .fullScreenCover(
+            item: showNowPlaying ? Binding<ShareCardRequest?>.constant(nil) : $shareCards.request
+        ) { request in
+            ShareCardSheet(request: request)
                 .environment(env)
                 .environment(\.lithicTheme, theme)
         }
