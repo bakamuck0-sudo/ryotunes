@@ -25,7 +25,7 @@ Ryotunes does not play music videos.
 
 Ryotunes also comes as a native SwiftUI app for iPhone (iOS 17+): YouTube Music, SoundCloud, TIDAL, internet radio and local files, with the Lithic look, share cards, synced lyrics, a twenty-band equalizer, diagnostics and a remote for the desktop player — all on the phone, no daemon needed. The app is sideloaded as an unsigned IPA; build and install notes live in [ios/README.md](ios/README.md).
 
-Captured on an iPhone XR running the pass 10 build with tracks by the cabs and Sundae May Club:
+Captured on an iPhone XR running the pass 10 build:
 
 <table>
   <tr>
