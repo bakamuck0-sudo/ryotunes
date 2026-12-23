@@ -346,7 +346,7 @@ struct RemoteTrack: Identifiable, Codable, Equatable, Hashable, Sendable {
 }
 
 /// Go `model.PlaybackTrack` (camelCase now-playing projection).
-struct RemotePlaybackTrack: Identifiable, Equatable, Sendable {
+struct RemotePlaybackTrack: Decodable, Identifiable, Equatable, Sendable {
     let isUpload: Bool
     let videoID: String
     let title: String
@@ -464,7 +464,7 @@ struct RemotePlaybackTrack: Identifiable, Equatable, Sendable {
 }
 
 /// Go `model.PlaybackSnapshot`.
-struct RemotePlaybackSnapshot: Equatable, Sendable {
+struct RemotePlaybackSnapshot: Decodable, Equatable, Sendable {
     let now: RemotePlaybackTrack?
     let paused: Bool
     let position: Double
@@ -504,7 +504,7 @@ struct RemotePlaybackSnapshot: Equatable, Sendable {
 }
 
 /// Go `model.QueueSnapshot`.
-struct RemoteQueueSnapshot: Equatable, Sendable {
+struct RemoteQueueSnapshot: Decodable, Equatable, Sendable {
     let items: [RemoteTrack]
     let currentIndex: Int
     let playedFrom: Int
@@ -547,7 +547,7 @@ struct RemoteQueueSnapshot: Equatable, Sendable {
 }
 
 /// Go `model.QueueIndex` (compact queue pointer patch).
-struct RemoteQueueIndex: Equatable, Sendable {
+struct RemoteQueueIndex: Decodable, Equatable, Sendable {
     let currentIndex: Int
     let playedFrom: Int
     let shuffle: Bool
@@ -609,7 +609,7 @@ enum RemoteBrowseKind: String, Codable, Sendable {
 
 /// Go `model.BrowseItem` (mixed camelCase tags: `artistRuns`, `playCount`,
 /// `isVideo`, `isUpload`).
-struct RemoteBrowseItem: Identifiable, Equatable, Sendable {
+struct RemoteBrowseItem: Decodable, Identifiable, Equatable, Sendable {
     let kind: String
     let id: String
     let title: String
@@ -723,7 +723,7 @@ struct RemoteBrowseItem: Identifiable, Equatable, Sendable {
 }
 
 /// Go `model.Shelf`.
-struct RemoteShelf: Equatable, Sendable {
+struct RemoteShelf: Decodable, Equatable, Sendable {
     let title: String
     let titleIsArtist: Bool
     let items: [RemoteBrowseItem]
@@ -761,7 +761,7 @@ struct RemoteShelf: Equatable, Sendable {
 }
 
 /// Go `model.FeedChip`.
-struct RemoteFeedChip: Equatable, Sendable {
+struct RemoteFeedChip: Decodable, Equatable, Sendable {
     let title: String
     let params: String
 
@@ -782,7 +782,7 @@ struct RemoteFeedChip: Equatable, Sendable {
 }
 
 /// Go `model.Feed`.
-struct RemoteFeed: Equatable, Sendable {
+struct RemoteFeed: Decodable, Equatable, Sendable {
     let chips: [RemoteFeedChip]
     let sections: [RemoteShelf]
     let continuation: String?
@@ -812,7 +812,7 @@ struct RemoteFeed: Equatable, Sendable {
 }
 
 /// Go `model.PlaylistSortMenu`.
-struct RemotePlaylistSortMenu: Equatable, Sendable {
+struct RemotePlaylistSortMenu: Decodable, Equatable, Sendable {
     let selected: String?
     let editable: Bool
 
@@ -833,7 +833,7 @@ struct RemotePlaylistSortMenu: Equatable, Sendable {
 }
 
 /// Go `model.PlaylistPage` (also the `AlbumPage` alias).
-struct RemotePlaylistPage: Equatable, Sendable {
+struct RemotePlaylistPage: Decodable, Equatable, Sendable {
     let title: String?
     let subtitle: String?
     let thumbnail: String?
@@ -917,7 +917,7 @@ struct RemotePlaylistPage: Equatable, Sendable {
 }
 
 /// Go `model.ArtistSection`.
-struct RemoteArtistSection: Equatable, Sendable {
+struct RemoteArtistSection: Decodable, Equatable, Sendable {
     let title: String
     let items: [RemoteBrowseItem]
     let moreBrowseID: String?
@@ -951,7 +951,7 @@ struct RemoteArtistSection: Equatable, Sendable {
 }
 
 /// Go `model.ArtistPage`.
-struct RemoteArtistPage: Equatable, Sendable {
+struct RemoteArtistPage: Decodable, Equatable, Sendable {
     let name: String?
     let thumbnail: String?
     let description: String?
@@ -1026,7 +1026,7 @@ struct RemoteArtistPage: Equatable, Sendable {
 }
 
 /// Go `model.SearchPage` (`search_page` / `search_page_more`).
-struct RemoteSearchPage: Equatable, Sendable {
+struct RemoteSearchPage: Decodable, Equatable, Sendable {
     let items: [RemoteTrack]
     let continuation: String?
 
@@ -1047,7 +1047,7 @@ struct RemoteSearchPage: Equatable, Sendable {
 }
 
 /// Go `model.CardsPage` (`search_cards_page` / `search_cards_more`).
-struct RemoteCardsPage: Equatable, Sendable {
+struct RemoteCardsPage: Decodable, Equatable, Sendable {
     let items: [RemoteBrowseItem]
     let continuation: String?
 
@@ -1068,7 +1068,7 @@ struct RemoteCardsPage: Equatable, Sendable {
 }
 
 /// Go `model.SearchAll` (`search_all` / `search_all_more`).
-struct RemoteSearchAll: Equatable, Sendable {
+struct RemoteSearchAll: Decodable, Equatable, Sendable {
     let top: [RemoteBrowseItem]
     let songs: [RemoteBrowseItem]
     let albums: [RemoteBrowseItem]
@@ -1164,7 +1164,7 @@ struct RemoteSearchResults: Equatable, Sendable {
 // MARK: - Lyrics
 
 /// Go `model.LyricsWord`.
-struct RemoteLyricsWord: Equatable, Sendable {
+struct RemoteLyricsWord: Decodable, Equatable, Sendable {
     let text: String
     let startMS: UInt64
     let endMS: UInt64
@@ -1190,7 +1190,7 @@ struct RemoteLyricsWord: Equatable, Sendable {
 }
 
 /// Go `model.LyricsLine`.
-struct RemoteLyricsLine: Equatable, Sendable {
+struct RemoteLyricsLine: Decodable, Equatable, Sendable {
     let timeMS: UInt64?
     let endTimeMS: UInt64?
     let text: String
@@ -1232,7 +1232,7 @@ struct RemoteLyricsLine: Equatable, Sendable {
 }
 
 /// Go `model.Lyrics`.
-struct RemoteLyrics: Equatable, Sendable {
+struct RemoteLyrics: Decodable, Equatable, Sendable {
     let source: String
     let synced: Bool
     let instrumental: Bool
@@ -1266,7 +1266,7 @@ struct RemoteLyrics: Equatable, Sendable {
 // MARK: - Snapshot and provider
 
 /// Go `protocol.ProviderResult` (`{"provider":"youtube"}`).
-struct RemoteProviderResult: Equatable, Sendable {
+struct RemoteProviderResult: Decodable, Equatable, Sendable {
     let provider: ProviderID
 
     private enum CodingKeys: String, CodingKey {
@@ -1286,7 +1286,7 @@ struct RemoteProviderResult: Equatable, Sendable {
 
 /// Subset of Go `protocol.Snapshot` the phone needs: playback, queue,
 /// provider and the renderer-visible settings map.
-struct RemoteSnapshot: Equatable, Sendable {
+struct RemoteSnapshot: Decodable, Equatable, Sendable {
     let playback: RemotePlaybackSnapshot
     let queue: RemoteQueueSnapshot
     let provider: ProviderID
