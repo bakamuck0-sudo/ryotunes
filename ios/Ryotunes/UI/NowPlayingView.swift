@@ -242,7 +242,7 @@ struct NowPlayingView: View {
         Task { @MainActor in
             defer { startingRadioTrackID = nil }
             do {
-                let tracks = try await TrackRadioAction.fetch(track: track, env: env)
+                let tracks = try await TrackRadioAction.fetch(track, env: env)
                 guard !Task.isCancelled else { return }
                 guard !tracks.isEmpty else {
                     overlayCenter.present(LithicDialogModel(
