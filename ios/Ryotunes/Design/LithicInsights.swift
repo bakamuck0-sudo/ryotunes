@@ -133,8 +133,8 @@ struct LithicBarChart: View {
                             pair.element,
                             role: .monoSm,
                             color: theme.colors.fg3,
-                            alignment: .center,
-                            lineLimit: 1
+                            lineLimit: 1,
+                            alignment: .center
                         )
                         .minimumScaleFactor(0.6)
                         .frame(maxWidth: .infinity)

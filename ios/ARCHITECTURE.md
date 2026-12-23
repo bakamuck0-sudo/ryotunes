@@ -1818,3 +1818,199 @@ string; corrupt JSON reads as `[]`.
 - design-home (@designer): UI/{HomeView,SearchView,NowPlayingView,PlaylistDetailView,ArtistDetailView,BrowseRoute,new RecapView}.swift, Design/**, ios/DESIGN.md
 - design-settings (@designer): UI/SettingsView.swift (+ new UI files under UI/ for the equalizer editor if needed), no Design/** edits (report needed Design changes to orchestrator)
 - orchestrator: Core/Store/AppDatabase.swift (migration v4), App/AppEnvironment.swift, ios/PERSISTENCE.md, ios/ARCHITECTURE.md, final validation.
+
+## Pass 9 contract — phone remote (LAN control)
+
+User decisions: control only (audio plays on the computer; the phone sends
+commands and mirrors the computer's state) and discovery by Bonjour/mDNS with a
+manual `host:port` + pairing-code fallback. The desktop is the Go app in this
+repo (`ryotunesd`); the phone is the iOS app. Pass 8 must be green before this
+pass starts.
+
+### Desktop (Go)
+
+**Settings keys** (`internal/model/settings.go`, `internal/store/settings.go`
+renderer whitelist, `internal/client/ui/pages/settings/defaults.go`; document in
+`docs/PERSISTENCE.md`):
+- `remote_control` bool, default `"false"` — renderer-visible; enables the LAN
+  listener when `"true"`.
+- `remote_port` int string, default `"8765"`, valid 1024–65535 — renderer-visible.
+- `remote_code` 8 characters from an unambiguous uppercase alphabet
+  (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`), displayed grouped `XXXX-XXXX` — daemon-only
+  (not in `rendererSettingKeys` / `SettingsSnapshot`); generated when remote is
+  first enabled or reset.
+- `remote_token` 64 lowercase hex characters — daemon-only; generated with the
+  code, persists across restarts, rotated only by reset.
+- Validation: `remote_control` true/false; `remote_port` 1024–65535 error
+  `"Remote port must be between 1024 and 65535."`.
+
+**Protocol** (`internal/protocol/{methods,types}.go`):
+- Add `ErrorUnauthorized ErrorCode = "unauthorized"`.
+- `remote_status` (`Null`) → `RemoteStatus{enabled bool, port int, code string,
+  name string, addresses []string, clients int, protocol int}`. `name` =
+  hostname; `addresses` = non-loopback IPv4 `ip:port` strings; `code` is empty
+  when disabled and always empty when the request came over a remote connection
+  (never leak code/token to the phone); `protocol` = 1.
+- `remote_set_enabled` (`{enabled bool}`) → `RemoteStatus`; starts/stops the
+  listener immediately; enabling without a code/token generates them.
+- `remote_reset_pairing` (`Null`) → `RemoteStatus`; rotates code and token and
+  disconnects every remote connection.
+- `remote_pair` (`{code string, deviceName string}`) → `RemotePairResult{token
+  string, protocol int, name string}`; unauthenticated on a remote connection;
+  normalize the code (strip spaces/dashes, uppercase) and compare in constant
+  time; mismatch → `ErrorUnauthorized` "That pairing code isn't right."; after
+  5 failed attempts per connection (or 5/min per IP) close the connection.
+- `remote_auth` (`{token string}`) → `RemoteHello{ok bool, protocol int, name
+  string}`; unauthenticated on a remote connection; constant-time token compare;
+  mismatch → `ErrorUnauthorized` "This phone isn't paired with this computer.".
+- All existing methods stay unchanged.
+
+**Remote server** (`internal/daemon/remote.go`, new; `App.Remote`; lifecycle in
+`lifecycle.go`, `dispatch.go`, `snapshot.go`):
+- `RemoteServer` owns a TCP listener on `0.0.0.0:<remote_port>` while
+  `remote_control == "true"`; `Start`/`Stop` idempotent, called at daemon start
+  and on `remote_set_enabled`; closed on daemon shutdown. Listener failure is
+  logged and does not crash the daemon.
+- Per connection: NDJSON with the existing `protocol.ReadLine`/`Encoder` framing
+  (max 8 MB). Before authentication only `remote_pair`, `remote_auth` and
+  `hello` are allowed; any other method → `unauthorized` and close. After
+  authentication dispatch through `App.Dispatch` with an explicit allowlist:
+  `subscribe`, `hello`, `get_playback`, `get_queue`, `get_provider`,
+  `get_home`, `get_home_more`, `get_library`, `get_playlist`,
+  `get_playlist_more`, `get_album`, `get_artist`, `get_lyrics`,
+  `get_equalizer`, `list_equalizer_presets`, `listening_stats`,
+  `listening_days`, `week_recap`, `search`, `search_page`, `search_page_more`,
+  `search_all`, `search_all_more`, `search_cards`, `search_cards_page`,
+  `search_cards_more`, `play`, `play_at`, `play_playlist`, `play_index`,
+  `playlist_index`, `next_track`, `prev_track`, `toggle_pause`, `seek`,
+  `set_volume`, `toggle_shuffle`, `set_repeat`, `set_stop_after_current`,
+  `add_to_queue`, `play_next`, `move_in_queue`, `remove_from_queue`,
+  `clear_queued`, `start_radio`, `play_radio_station`, `radio_stations`,
+  `rate`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`,
+  `delete_playlist`, `edit_playlist_details`, `set_album_saved`,
+  `set_artist_subscribed`, `set_provider`, `get_account`,
+  `get_account_identities`, `remote_status` (code redacted). Anything else →
+  `failed` "That action isn't available from the phone.".
+- `subscribe` on a remote connection attaches to the same bus as a local
+  connection, returns `App.Snapshot()` (renderer settings only; no code/token)
+  and emits all events; remote subscribers count toward `Server.Clients()` and
+  the 250 ms position cadence, and detach on close.
+- Tests `internal/daemon/remote_test.go`: code/token generation and validation,
+  pair/auth success and failures (constant-time path, attempt lockout), method
+  allowlist and pre-auth rejection, NDJSON framing, subscribe snapshot + event
+  emission, enable/disable start/stop, reset disconnects clients.
+
+**Bonjour** (`internal/daemon/mdns.go`, new, stdlib only — no new go.mod
+dependencies): minimal mDNS responder while remote is enabled: joins
+`224.0.0.251:5353` on IPv4 interfaces, advertises service instance
+`Ryotunes on <hostname>._ryotunes._tcp.local.` with SRV port, TXT
+`proto=1`, `name=<hostname>`, `v=1`, and A records for the host's non-loopback
+IPv4 addresses; answers PTR/SRV/TXT/A/ANY queries (unicast or multicast per QU
+bit), announces on start and sends goodbye (TTL 0) on stop. Bind failure is
+logged, not fatal (manual entry still works). Pure packet encode/decode and
+query handling unit-tested (`internal/daemon/mdns_test.go`).
+
+**Desktop UI** (`internal/client/ui/pages/settings/remote.go`, `page.go`,
+`defaults.go`; `internal/client/state` if snapshot fields are added): a "Phone
+remote" section with toggle "Phone remote" (`remote_control`), pairing code
+shown grouped mono `XXXX-XXXX`, addresses `ip:port`, connected phones count,
+"New code" button with confirmation calling `remote_reset_pairing`, caption
+"Control playback on this computer from Ryotunes on your iPhone. Only devices
+on your local network can connect." Section numbering updated; Go tests.
+
+### iPhone (iOS)
+
+**Info.plist**: add `NSLocalNetworkUsageDescription` ("Ryotunes uses your local
+network to find and control Ryotunes running on your computer.") and
+`NSBonjourServices` = `["_ryotunes._tcp"]`.
+
+**Core/Remote/** (new):
+- `RemoteWire.swift`: `JSONValue` (Codable null/bool/number/string/array/object
+  with typed accessors), NDJSON request/response/event codecs matching
+  `protocol.Request/Response/Event`, line framing (bounded 8 MB), error mapping
+  (`unauthorized` → `.unauthorized`, others carry code/message).
+- `RemoteModels.swift`: Go wire decoders kept faithful to Go JSON tags (read
+  `internal/model/{catalog,playback,library}.go`, `internal/protocol/types.go`):
+  `RemoteTrack` (snake_case `video_id`, `title`, `artists` string, `artist_id`,
+  `album`, `album_id`, `duration` "m:ss", `thumbnail`, `set_video_id`, `rating`;
+  keep original JSON for sending back in RPC params), `RemotePlaybackSnapshot`,
+  `RemotePlaybackTrack`, `RemoteQueueSnapshot`, `RemoteBrowseItem`, `RemoteShelf`,
+  `RemoteFeed`, `RemotePlaylistPage`, `RemoteArtistPage`, `RemoteSearchResult`
+  shapes as needed, and display mappers (`displayTitle`, `displayArtists`,
+  `artworkURL`, duration seconds; source inferred from id prefix: `sc:` →
+  soundcloud, `tidal:` → tidal, `spotify:` → spotify, `LOCAL` → local,
+  `RYOTUNES_RADIO:` → radio, else youtube). Remote RPCs send Go wire tracks
+  unchanged (`play {item}`, `add_to_queue {items}`, `play_next {items}`,
+  `play_playlist {items, start?, sourceId?, sourceName?, shuffle?}`).
+- `RemoteDiscovery.swift`: `NWBrowser` for `_ryotunes._tcp` (`NWBrowser.Descriptor
+  .bonjour(type: "_ryotunes._tcp", domain: nil)`), `@MainActor @Observable`
+  exposing discovered `[RemoteComputer]` (id, name, endpoint), `state`
+  (searching/ready/failed/denied) and start/stop.
+- `RemoteConnection.swift`: `NWConnection` TCP (Bonjour endpoint or
+  `.hostPort(host, port)`), NDJSON framing, request/response correlation by
+  incrementing id with timeouts, events `AsyncStream<RemoteEvent>`, handshake
+  (`remote_pair` or `remote_auth`), close/reconnect with backoff, maps
+  `unauthorized` distinctly. Injectable transport protocol for tests.
+- `RemoteController.swift` (`@MainActor @Observable`, owned by
+  `AppEnvironment` as `let remote: RemoteController`): wraps discovery +
+  connection + pairing persistence. State: `connectionState` (idle, discovering,
+  connecting, connected, unauthorized(String), failed(String)), `computers`,
+  `computerName`, `isConnected`, `nowPlaying` (title/artist/album/artwork/
+  duration), `isPlaying`, `position`, `duration`, `volume`, `shuffle`,
+  `repeatMode` (off/all/one), `stopAfterCurrent`, `provider`, `queue` (items +
+  currentIndex + sourceName), `searchResults`/`homeFeed`/pages fetched on demand.
+  Settings key `remote_pairing` (JSON `{name, host, port, token}`; documented in
+  PERSISTENCE) persists the paired computer and token; `connectSaved()`
+  reconnects on launch/Remote place appear; `unauthorized` clears the saved
+  token and returns to pairing. On successful connect, pause local playback
+  (`env.playback` pause) so audio doesn't play twice; local tabs stay local.
+  Actions (typed RPC wrappers): `pair(code:computer:)`,
+  `connectManual(host:port:code:)`, `connectSaved()`, `disconnect()`,
+  `forget()`, `refreshSnapshot()`, `play(track:)`,
+  `playQueue(tracks:startIndex:sourceName:)`, `togglePause()`, `next()`,
+  `previous()`, `seek(to:)`, `setVolume(_:)`, `toggleShuffle()`,
+  `setRepeat(_:)`, `toggleStopAfterCurrent()`, `playQueueEntry(at:)`,
+  `removeFromQueue(at:)`, `moveInQueue(from:to:)`, `clearUpcoming()`,
+  `addToQueue(_:)`, `playNext(_:)`, `search(_:kind:)`, `home()`,
+  `playlist(id:)`, `album(id:)`, `artist(id:)`, `lyrics(for:)`,
+  `startRadio(track:)`, `rate(track:rating:)`, `createPlaylist(title:)`,
+  `addToPlaylist(playlistID:track:)`,
+  `removeFromPlaylist(playlistID:track:setVideoID:)`,
+  `setAlbumSaved(albumID:saved:)`, `setProvider(_:)`. Apply snapshot and events
+  (`position`, `duration`, `playback-state`, `now-playing`, `queue-changed`,
+  `queue-index`, `volume`, `stop-after-current`, `provider-changed`,
+  `library-changed`) to the observable state.
+- Tests: wire codec (fragmented lines, large line limit, malformed), Go-shaped
+  fixture decoding for snapshot/track/queue/event, pairing persistence and
+  unauthorized clear, controller actions against a stub transport, discovery
+  state mapping (pure), allowlist/error mapping.
+
+**UI** (ios/Ryotunes/UI/**, Design/**, ios/DESIGN.md — @designer):
+- Add a sixth place `LithicPlace.remote` (title "Computer", ordinal "03", gloss
+  接続, symbols `desktopcomputer` / `desktopcomputer`; bottom bar fits six tiles
+  with minimum scale) and `RootView` content `.remote: RemoteView()`.
+- New `UI/RemoteView.swift` (+ new remote detail/search views as needed):
+  - Unpaired: discovered computers list (Bonjour, tap to pair), manual form
+    (host, port default 8765, pairing code), copy "Open Ryotunes on your
+    computer, turn on Phone remote in Settings, then enter the code shown
+    there.", searching/empty/permission-denied states, error slabs.
+  - Connecting / unauthorized / failed states with retry; Disconnect and
+    Forget actions.
+  - Connected: head "Computer" with computer name and "Playing on <name>";
+    Now Playing slab (artwork, title, artist, album, seek slider, transport
+    prev/play-pause/next, shuffle, repeat cycle, stop-after toggle, volume
+    slider); "Up next" queue (current highlight, tap to play entry, remove,
+    drag reorder → `moveInQueue`, "Clear" upcoming); remote Browse section with
+    desktop Home shelves and a Search field + kind chips (tracks/albums/
+    artists/playlists) showing results that play on the computer (`play` /
+    `playQueue`) or push remote playlist/album/artist detail pages (Play all +
+    tracks that play on the computer). Reuse Lithic components/copy/accessibility
+    and reduce-motion rules; English copy.
+
+### Pass 9 lanes (disjoint scopes)
+
+- go-remote (@fixer): internal/protocol/**, internal/daemon/{remote,mdns,dispatch,lifecycle,snapshot,methods_*}.go, internal/model/settings.go, internal/store/settings.go, internal/daemon/remote_test.go, internal/daemon/mdns_test.go, internal/protocol tests
+- go-ui (@fixer): internal/client/ui/pages/settings/** (new remote.go + page wiring/defaults), internal/client/state/** if needed, Go tests
+- ios-remote-core (@fixer): new ios/Ryotunes/Core/Remote/**, ios/Ryotunes/Info.plist, ios/RyotunesTests/Remote*Tests.swift
+- ios-remote-ui (@designer): ios/Ryotunes/UI/{RootView,RemoteView,new remote views}.swift, ios/Ryotunes/Design/**, ios/DESIGN.md
+- orchestrator: contracts, docs/PERSISTENCE.md + docs/ARCHITECTURE.md, ios/PERSISTENCE.md, AppEnvironment wiring, Go tests, Codemagic, IPA archive `ipas/pass9/`.
