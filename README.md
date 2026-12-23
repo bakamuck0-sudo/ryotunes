@@ -21,6 +21,35 @@ Ryotunes 2.0 is a rewrite in Go of the 1.x Rust and Quickshell app; settings, li
 
 Ryotunes does not play music videos.
 
+## iPhone app
+
+Ryotunes also comes as a native SwiftUI app for iPhone (iOS 17+): YouTube Music, SoundCloud, TIDAL, internet radio and local files, with the Lithic look, share cards, synced lyrics, a twenty-band equalizer, diagnostics and a remote for the desktop player — all on the phone, no daemon needed. The app is sideloaded as an unsigned IPA; build and install notes live in [ios/README.md](ios/README.md).
+
+Captured on an iPhone XR running the pass 10 build with tracks by the cabs and Sundae May Club:
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/01-home.png" width="220" alt="Home"></td>
+    <td><img src="docs/screenshots/03-search-the-cabs.png" width="220" alt="Search: the cabs"></td>
+    <td><img src="docs/screenshots/04-search-sundae-may-club.png" width="220" alt="Search: Sundae May Club"></td>
+    <td><img src="docs/screenshots/06-artist-sundae-may-club.png" width="220" alt="Artist: Sundae May Club"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/07-now-playing.png" width="220" alt="Now Playing"></td>
+    <td><img src="docs/screenshots/08-queue.png" width="220" alt="Queue"></td>
+    <td><img src="docs/screenshots/09-lyrics.png" width="220" alt="Lyrics"></td>
+    <td><img src="docs/screenshots/10-share-card-holo.png" width="220" alt="Share card"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/13-library.png" width="220" alt="Library"></td>
+    <td><img src="docs/screenshots/15-radio.png" width="220" alt="Radio"></td>
+    <td><img src="docs/screenshots/17-settings-equalizer.png" width="220" alt="Equalizer"></td>
+    <td><img src="docs/screenshots/21-diagnostics.png" width="220" alt="Diagnostics"></td>
+  </tr>
+</table>
+
+More screens — provider shelves, share-card looks and shapes, library playlists, accounts, data controls and logs — are in the [screenshot gallery](docs/screenshots/README.md).
+
 ## Lifecycle
 
 | Action | Result |
@@ -97,7 +126,8 @@ internal/
   integrations/      MPRIS, tray, Last.fm, Discord and Listen Together
   protocol/          shared socket methods, events and wire types
 release/             packages, user units, diagnostics and release gates
-docs/                architecture, persistence, design, install and support
+ios/                 native SwiftUI iPhone app (iOS 17+) and its tests
+docs/                architecture, persistence, design, install, support and screenshots
 ```
 
 ## Development
