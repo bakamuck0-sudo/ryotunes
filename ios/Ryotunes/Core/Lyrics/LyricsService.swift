@@ -18,6 +18,7 @@ actor LyricsService {
     static let missTTL: TimeInterval = 24 * 60 * 60
     static let tier1Budget: TimeInterval = 4
     static let tier2Budget: TimeInterval = 5
+    static let youtubeBudget: TimeInterval = 5
     /// Overall budget for a cold fetch (tier 1 + tier 2 plus request overhead).
     static let fetchBudget: TimeInterval = 12
     static let lrclibRoot = URL(string: "https://lrclib.net/api")!
@@ -34,6 +35,8 @@ actor LyricsService {
     private let session: URLSession
     private let now: @Sendable () -> Date
     private let musicRoot: URL
+    private let settings: SettingsStore?
+    private let youtubeLyrics: (@Sendable (Track) async -> Lyrics?)?
     private var lrclibRetryAt: Date?
     private var lrcRedRetryAt: Date?
 
@@ -41,12 +44,16 @@ actor LyricsService {
         db: AppDatabase,
         session: URLSession = .shared,
         now: @escaping @Sendable () -> Date = { Date() },
-        musicRoot: URL = LocalPaths.musicRoot
+        musicRoot: URL = LocalPaths.musicRoot,
+        settings: SettingsStore? = nil,
+        youtubeLyrics: (@Sendable (Track) async -> Lyrics?)? = nil
     ) {
         self.db = db
         self.session = session
         self.now = now
         self.musicRoot = musicRoot
+        self.settings = settings
+        self.youtubeLyrics = youtubeLyrics
     }
 
     // MARK: - Public API
@@ -57,14 +64,14 @@ actor LyricsService {
 
         // 1. Local companion files beside the audio.
         if track.source == .local, let local = localLyrics(for: track) {
-            return local
+            return output(local)
         }
 
         // 2. Cache: positive rows never expire, negative rows expire after 24 h.
         let key = Self.cacheKeyPrefix + track.id
         switch readCache(key: key) {
         case .hit(let lyrics):
-            return lyrics
+            return output(Self.clearingRomanization(lyrics))
         case .miss:
             return nil
         case .none:
@@ -81,19 +88,48 @@ actor LyricsService {
         )
         guard !query.title.isEmpty else { return nil }
 
-        let resolution = await resolveRemote(query: query)
+        let resolution = await resolveRemote(query: query, track: track)
         if Task.isCancelled { return nil }
 
         switch resolution {
         case .found(let lyrics):
-            writeCache(key: key, lyrics: lyrics)
-            return lyrics
+            // Cache the raw source document; romanization is output-only.
+            let raw = Self.clearingRomanization(lyrics)
+            writeCache(key: key, lyrics: raw)
+            return output(raw)
         case .notFound:
             writeCache(key: key, lyrics: nil)
             return nil
         case .uncertain:
             return nil
         }
+    }
+
+    /// Applies the output-only romanization setting to a resolved document.
+    private func output(_ lyrics: Lyrics?) -> Lyrics? {
+        guard let lyrics else { return nil }
+        guard settings?.bool("lyrics_romanize") == true else { return lyrics }
+        return LyricsRomanizer.apply(to: lyrics)
+    }
+
+    /// Removes any previously attached readings so cached documents stay raw.
+    private static func clearingRomanization(_ lyrics: Lyrics) -> Lyrics {
+        guard lyrics.lines.contains(where: { $0.romanized != nil }) else { return lyrics }
+        let lines = lyrics.lines.map { line in
+            LyricsLine(
+                timeMS: line.timeMS,
+                endTimeMS: line.endTimeMS,
+                text: line.text,
+                words: line.words,
+                romanized: nil
+            )
+        }
+        return Lyrics(
+            source: lyrics.source,
+            synced: lyrics.synced,
+            instrumental: lyrics.instrumental,
+            lines: lines
+        )
     }
 
     // MARK: - Local files
@@ -257,16 +293,48 @@ actor LyricsService {
         case failed
     }
 
-    private func resolveRemote(query: LyricsQuery) async -> RemoteResolution {
+    private enum YouTubeEvent: Sendable {
+        case lyrics(Lyrics?)
+        case timeout
+        case ignored
+    }
+
+    private func resolveRemote(query: LyricsQuery, track: Track) async -> RemoteResolution {
         let tier1 = await raceTier1(query: query)
         if let timed = tier1.timed { return .found(timed) }
-        if let plain = tier1.plain { return .found(plain) }
+
+        var youtubePlain: Lyrics?
+        if track.source == .youtube, let youtubeLyrics = self.youtubeLyrics {
+            let fetched = await youtubeWithinBudget(track: track, closure: youtubeLyrics)
+            if let raw = fetched, !raw.isEmpty {
+                let lyrics = query.variant ? LyricsMatcher.stripTiming(raw) : raw
+                if lyrics.synced || lyrics.instrumental {
+                    return .found(lyrics)
+                }
+                youtubePlain = lyrics
+            }
+        }
 
         guard !Task.isCancelled else { return .uncertain }
+        var lrclibPlain: Lyrics?
         let tier2 = await lrclibSearch(query: query)
         switch tier2 {
         case .lyrics(let lyrics):
-            return .found(lyrics)
+            if lyrics.synced || lyrics.instrumental {
+                return .found(lyrics)
+            }
+            lrclibPlain = lyrics
+        case .empty, .failed:
+            break
+        }
+
+        // Plain fallback order: tier-1 plain, YouTube plain, then LRCLIB search.
+        if let plain = tier1.plain ?? youtubePlain ?? lrclibPlain {
+            return .found(plain)
+        }
+        switch tier2 {
+        case .lyrics(_):
+            return .uncertain
         case .empty:
             if !tier1.anyFailed && !tier1.timedOut {
                 return .notFound
@@ -274,6 +342,49 @@ actor LyricsService {
             return .uncertain
         case .failed:
             return .uncertain
+        }
+    }
+
+    /// Runs the YouTube Music lyric source with a short budget. A slow closure
+    /// is cancelled; any error or timeout resolves to `nil`.
+    private func youtubeWithinBudget(
+        track: Track,
+        closure: @escaping @Sendable (Track) async -> Lyrics?
+    ) async -> Lyrics? {
+        await withTaskGroup(of: YouTubeEvent.self) { group in
+            group.addTask {
+                .lyrics(await closure(track))
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(Self.youtubeBudget * 1_000_000_000))
+                    return .timeout
+                } catch {
+                    return .ignored
+                }
+            }
+            var result: Lyrics?
+            var done = false
+            while let event = await group.next() {
+                switch event {
+                case .ignored:
+                    continue
+                case .lyrics(let lyrics):
+                    if !done {
+                        result = lyrics
+                        done = true
+                    }
+                    group.cancelAll()
+                case .timeout:
+                    if !done {
+                        result = nil
+                        done = true
+                    }
+                    group.cancelAll()
+                }
+                if done { break }
+            }
+            return result
         }
     }
 

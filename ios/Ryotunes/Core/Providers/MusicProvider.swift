@@ -174,6 +174,53 @@ extension MusicProvider {
     }
 }
 
+// MARK: - Capability protocols (pass 8)
+
+/// Failures of playlist edits (mirrors Go `internal/provider/provider.go`
+/// edit errors).
+enum PlaylistEditError: Error, Equatable, Sendable, LocalizedError {
+    /// "This track is already in the playlist."
+    case duplicate
+    /// "The playlist could not be changed."
+    case failed
+
+    var errorDescription: String? {
+        switch self {
+        case .duplicate:
+            return "This track is already in the playlist."
+        case .failed:
+            return "The playlist could not be changed."
+        }
+    }
+}
+
+/// Providers that can edit an account playlist.
+protocol PlaylistEditor: Sendable {
+    func createPlaylist(title: String) async throws -> String
+    func addToPlaylist(playlistID: String, trackID: String) async throws
+    func removeFromPlaylist(playlistID: String, trackID: String, setVideoID: String) async throws
+}
+
+/// Providers that can save or remove an album from the account library.
+protocol AlbumSaver: Sendable {
+    func setAlbumSaved(albumID: String, saved: Bool) async throws
+}
+
+/// Providers that can start a radio/mix from a track.
+protocol RadioStarter: Sendable {
+    func startRadio(trackID: String) async throws -> [Track]
+}
+
+/// Providers that can fetch lyrics for a track. `nil` means none found.
+protocol Lyricist: Sendable {
+    func lyrics(for track: Track) async throws -> Lyrics?
+}
+
+/// Providers that offer search query suggestions.
+protocol Suggesting: Sendable {
+    func suggest(_ query: String) async throws -> [String]
+}
+
 // MARK: - Registry
 
 /// Immutable registry of the configured catalogue providers.

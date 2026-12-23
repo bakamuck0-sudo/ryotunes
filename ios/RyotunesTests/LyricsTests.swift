@@ -160,6 +160,12 @@ private final class LyricsCounter: @unchecked Sendable {
         value += 1
         return value
     }
+
+    func current() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 }
 
 private func lyricsJSON(_ object: [String: Any]) -> Data {
@@ -221,13 +227,18 @@ final class LyricsTests: XCTestCase {
         return URLSession(configuration: configuration)
     }
 
-    private func makeService() -> LyricsService {
+    private func makeService(
+        settings: SettingsStore? = nil,
+        youtubeLyrics: (@Sendable (Track) async -> Lyrics?)? = nil
+    ) -> LyricsService {
         let clock = self.clock!
         return LyricsService(
             db: db,
             session: makeSession(),
             now: { clock.now() },
-            musicRoot: musicRoot
+            musicRoot: musicRoot,
+            settings: settings,
+            youtubeLyrics: youtubeLyrics
         )
     }
 
@@ -1318,5 +1329,221 @@ final class LyricsTests: XCTestCase {
             try Int.fetchOne(database, sql: "SELECT COUNT(*) FROM lyrics_cache")
         }
         XCTAssertEqual(count, 1)
+    }
+
+    // MARK: - Pass 8: romanization output and raw cache
+
+    func testRomanizationAppliedOnOutputButCacheStoresRawLyrics() async throws {
+        let log = self.log!
+        let settings = SettingsStore(db: db)
+        try settings.setBool(true, for: "lyrics_romanize")
+        LyricsStubURLProtocol.handler = { request in
+            log.record(request)
+            let url = request.url!
+            if url.host == "lrclib.net" && url.path == "/api/get" {
+                return LyricsStubURLProtocol.Stub(
+                    status: 200,
+                    body: lyricsJSON([
+                        "syncedLyrics": "[00:01.00]안녕하세요\n[00:02.00]Hello",
+                        "duration": 213,
+                    ])
+                )
+            }
+            return LyricsStubURLProtocol.Stub(status: 500)
+        }
+        let track = makeTrack(id: "sc:track:romanize")
+        let lyrics = await makeService(settings: settings).lyrics(for: track)
+
+        XCTAssertEqual(lyrics?.lines.map(\.text), ["안녕하세요", "Hello"])
+        XCTAssertEqual(lyrics?.lines[0].romanized, "annyeonghaseyo")
+        XCTAssertNil(lyrics?.lines[1].romanized)
+
+        let row = try XCTUnwrap(cachedRow(trackID: track.id))
+        let json = try XCTUnwrap(row.json)
+        XCTAssertFalse(json.contains("romanized"), "cache must store raw lyrics only")
+        let cached = try JSONDecoder().decode(Lyrics.self, from: Data(json.utf8))
+        XCTAssertNil(cached.lines[0].romanized)
+        XCTAssertEqual(cached.lines.map(\.text), ["안녕하세요", "Hello"])
+
+        // Turning romanization off reads the same cached raw document.
+        try settings.setBool(false, for: "lyrics_romanize")
+        log.reset()
+        let raw = await makeService(settings: settings).lyrics(for: track)
+        XCTAssertEqual(raw, cached)
+        XCTAssertNil(raw?.lines[0].romanized)
+        XCTAssertEqual(log.count(), 0)
+    }
+
+    func testCachedJSONWithoutRomanizedKeyDecodesNil() throws {
+        let json = #"{"source":"LRCLIB","synced":true,"instrumental":false,"lines":[{"timeMS":1000,"text":"Hello","words":[]}]}"#
+        let decoded = try JSONDecoder().decode(Lyrics.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.lines.map(\.text), ["Hello"])
+        XCTAssertNil(decoded.lines[0].romanized)
+    }
+
+    // MARK: - Pass 8: YouTube Music lyrics tier
+
+    func testYouTubeSyncedTierWinsBeforeFuzzySearchAndCaches() async throws {
+        let log = self.log!
+        let calls = LyricsCounter()
+        LyricsStubURLProtocol.handler = { request in
+            log.record(request)
+            let url = request.url!
+            switch (url.host ?? "", url.path) {
+            case ("lrclib.net", "/api/get"):
+                return LyricsStubURLProtocol.Stub(status: 404)
+            case ("lrc.red", "/search.json"):
+                return LyricsStubURLProtocol.Stub(status: 200, body: lyricsJSON(["hits": [[String: Any]]()]))
+            case ("lrclib.net", "/api/search"):
+                XCTFail("fuzzy search should not run when YouTube has synced lyrics")
+                return LyricsStubURLProtocol.Stub(status: 500)
+            default:
+                XCTFail("unexpected request \(url)")
+                return LyricsStubURLProtocol.Stub(status: 500)
+            }
+        }
+        let ytLyrics = Lyrics(
+            source: "YouTube Music",
+            synced: true,
+            lines: [LyricsLine(timeMS: 1_000, text: "YT synced")]
+        )
+        let track = makeTrack(id: "yt:synced", source: .youtube)
+        let service = makeService(youtubeLyrics: { _ in
+            _ = calls.increment()
+            return ytLyrics
+        })
+        let lyrics = await service.lyrics(for: track)
+
+        XCTAssertEqual(calls.current(), 1)
+        XCTAssertEqual(lyrics?.source, "YouTube Music")
+        XCTAssertEqual(lyrics?.synced, true)
+        XCTAssertEqual(lyrics?.lines.map(\.text), ["YT synced"])
+        let cached = try XCTUnwrap(cachedRow(trackID: track.id))
+        XCTAssertNotNil(cached.json)
+        XCTAssertFalse(log.urls().contains { $0.path == "/api/search" })
+    }
+
+    func testYouTubePlainKeptAsFallbackAfterFuzzySearch() async throws {
+        let log = self.log!
+        let calls = LyricsCounter()
+        LyricsStubURLProtocol.handler = { request in
+            log.record(request)
+            let url = request.url!
+            switch (url.host ?? "", url.path) {
+            case ("lrclib.net", "/api/get"):
+                return LyricsStubURLProtocol.Stub(status: 404)
+            case ("lrc.red", "/search.json"):
+                return LyricsStubURLProtocol.Stub(status: 200, body: lyricsJSON(["hits": [[String: Any]]()]))
+            case ("lrclib.net", "/api/search"):
+                return LyricsStubURLProtocol.Stub(status: 200, body: Data("[]".utf8))
+            default:
+                XCTFail("unexpected request \(url)")
+                return LyricsStubURLProtocol.Stub(status: 500)
+            }
+        }
+        let ytLyrics = Lyrics(
+            source: "YouTube Music",
+            synced: false,
+            lines: [LyricsLine(text: "YT plain")]
+        )
+        let track = makeTrack(id: "yt:plain", source: .youtube)
+        let service = makeService(youtubeLyrics: { _ in
+            _ = calls.increment()
+            return ytLyrics
+        })
+        let lyrics = await service.lyrics(for: track)
+
+        XCTAssertEqual(calls.current(), 1)
+        XCTAssertEqual(lyrics?.source, "YouTube Music")
+        XCTAssertEqual(lyrics?.synced, false)
+        XCTAssertEqual(lyrics?.lines.map(\.text), ["YT plain"])
+        XCTAssertTrue(log.urls().contains { $0.path == "/api/search" })
+    }
+
+    func testTier1PlainPreferredOverYouTubePlain() async throws {
+        let calls = LyricsCounter()
+        LyricsStubURLProtocol.handler = { request in
+            let url = request.url!
+            switch (url.host ?? "", url.path) {
+            case ("lrclib.net", "/api/get"):
+                return LyricsStubURLProtocol.Stub(
+                    status: 200,
+                    body: lyricsJSON(["plainLyrics": "LRCLIB plain"])
+                )
+            case ("lrc.red", "/search.json"):
+                return LyricsStubURLProtocol.Stub(status: 200, body: lyricsJSON(["hits": [[String: Any]]()]))
+            case ("lrclib.net", "/api/search"):
+                return LyricsStubURLProtocol.Stub(status: 200, body: Data("[]".utf8))
+            default:
+                XCTFail("unexpected request \(url)")
+                return LyricsStubURLProtocol.Stub(status: 500)
+            }
+        }
+        let ytLyrics = Lyrics(
+            source: "YouTube Music",
+            synced: false,
+            lines: [LyricsLine(text: "YT plain")]
+        )
+        let track = makeTrack(id: "yt:tier1plain", source: .youtube)
+        let service = makeService(youtubeLyrics: { _ in
+            _ = calls.increment()
+            return ytLyrics
+        })
+        let lyrics = await service.lyrics(for: track)
+
+        XCTAssertEqual(calls.current(), 1)
+        XCTAssertEqual(lyrics?.source, "LRCLIB")
+        XCTAssertEqual(lyrics?.lines.map(\.text), ["LRCLIB plain"])
+    }
+
+    func testYouTubeTierOnlyRunsForYouTubeWhenTier1HasNoTimedResult() async throws {
+        let calls = LyricsCounter()
+        LyricsStubURLProtocol.handler = { request in
+            let url = request.url!
+            switch (url.host ?? "", url.path) {
+            case ("lrclib.net", "/api/get"):
+                return LyricsStubURLProtocol.Stub(status: 404)
+            case ("lrc.red", "/search.json"):
+                return LyricsStubURLProtocol.Stub(status: 200, body: lyricsJSON(["hits": [[String: Any]]()]))
+            case ("lrclib.net", "/api/search"):
+                return LyricsStubURLProtocol.Stub(status: 200, body: Data("[]".utf8))
+            default:
+                return LyricsStubURLProtocol.Stub(status: 500)
+            }
+        }
+        let ytLyrics = Lyrics(
+            source: "YouTube Music",
+            synced: true,
+            lines: [LyricsLine(timeMS: 1_000, text: "YT synced")]
+        )
+        let youtubeLyrics: @Sendable (Track) async -> Lyrics? = { _ in
+            _ = calls.increment()
+            return ytLyrics
+        }
+
+        // A non-YouTube track never asks the YouTube closure.
+        let soundcloud = makeTrack(id: "sc:track:no-youtube")
+        let scService = makeService(youtubeLyrics: youtubeLyrics)
+        let scResult = await scService.lyrics(for: soundcloud)
+        XCTAssertNil(scResult)
+        XCTAssertEqual(calls.current(), 0)
+
+        // A tier-1 timed hit wins before the YouTube tier.
+        LyricsStubURLProtocol.handler = { request in
+            let url = request.url!
+            if url.host == "lrclib.net" && url.path == "/api/get" {
+                return LyricsStubURLProtocol.Stub(
+                    status: 200,
+                    body: lyricsJSON(["syncedLyrics": "[00:01.00]Tier one"])
+                )
+            }
+            return LyricsStubURLProtocol.Stub(status: 500)
+        }
+        let youtube = makeTrack(id: "yt:tier1timed", source: .youtube)
+        let ytService = makeService(youtubeLyrics: youtubeLyrics)
+        let lyrics = await ytService.lyrics(for: youtube)
+        XCTAssertEqual(lyrics?.source, "LRCLIB")
+        XCTAssertEqual(lyrics?.lines.map(\.text), ["Tier one"])
+        XCTAssertEqual(calls.current(), 0)
     }
 }

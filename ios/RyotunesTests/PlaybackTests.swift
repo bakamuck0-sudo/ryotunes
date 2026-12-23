@@ -624,6 +624,60 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(secondNext, engine.nextIndex(manual: false))
         XCTAssertEqual(secondNext.map { engine.entries[$0].track.title }, "d")
     }
+
+    // MARK: - Autoplay append
+
+    func testAppendAutoplayDedupesCapsAndTagsOrigin() {
+        var engine = QueueEngine(rng: SeededGenerator(seed: 61))
+        engine.setContext(tracks: makeTracks(["a", "b"]), startingAt: 0)
+
+        let added = engine.appendAutoplay(makeTracks(["b", "c", "c", "d"]))
+        XCTAssertEqual(added, 2)
+        XCTAssertEqual(titles(engine), ["a", "b", "c", "d"])
+        XCTAssertEqual(engine.entries.suffix(2).map(\.origin), [.autoplay, .autoplay])
+        XCTAssertEqual(engine.currentIndex, 0)
+
+        // A second call with only duplicates adds nothing.
+        XCTAssertEqual(engine.appendAutoplay(makeTracks(["a", "c", "d"])), 0)
+        XCTAssertEqual(engine.entries.count, 4)
+
+        // At most 20 tracks are added per call.
+        var many = QueueEngine(rng: SeededGenerator(seed: 62))
+        many.setContext(tracks: makeTracks(["seed"]), startingAt: 0)
+        let bulk = (0..<25).map { makeTrack("t\($0)") }
+        XCTAssertEqual(many.appendAutoplay(bulk), 20)
+        XCTAssertEqual(many.entries.count, 21)
+        XCTAssertEqual(many.entries.last?.track.title, "t19")
+        XCTAssertEqual(many.appendAutoplay(makeTracks(["t0"])), 0)
+
+        // Appending to an empty queue establishes index 0.
+        var empty = QueueEngine(rng: SeededGenerator(seed: 64))
+        XCTAssertEqual(empty.appendAutoplay(makeTracks(["x"])), 1)
+        XCTAssertEqual(empty.currentIndex, 0)
+        XCTAssertEqual(empty.current?.origin, .autoplay)
+    }
+
+    func testAppendAutoplayKeepsShuffledEntriesInOriginalOrder() {
+        var engine = QueueEngine(rng: SeededGenerator(seed: 63))
+        engine.setContext(tracks: makeTracks(["a", "b", "c"]), startingAt: 0)
+        engine.toggleShuffle()
+        let before = engine.shuffleOriginalIDs ?? []
+        XCTAssertEqual(before.count, 3)
+
+        let added = engine.appendAutoplay(makeTracks(["x", "y"]))
+        XCTAssertEqual(added, 2)
+        let after = engine.shuffleOriginalIDs ?? []
+        XCTAssertEqual(Array(after.prefix(before.count)), before)
+        XCTAssertEqual(after.count, before.count + 2)
+        let newEntryIDs = engine.entries.filter { $0.origin == .autoplay }.map(\.entryID)
+        XCTAssertEqual(newEntryIDs.count, 2)
+        XCTAssertEqual(Array(after.suffix(2)), newEntryIDs)
+
+        // Turning shuffle off restores the original order with the autoplay
+        // tracks at the end.
+        engine.toggleShuffle()
+        XCTAssertEqual(titles(engine), ["a", "b", "c", "x", "y"])
+    }
 }
 
 /// `PlaybackController` restore / persist contract tests. They use a temporary
@@ -1547,5 +1601,581 @@ final class PlaybackControllerTests: XCTestCase {
         XCTAssertEqual(controller.currentIndex, 0)
         XCTAssertEqual(controller.current?.id, track.id)
         XCTAssertGreaterThanOrEqual(controller.position, 0)
+    }
+
+    // MARK: - Autoplay setting
+
+    @MainActor
+    func testAutoplayEnabledDefaultsTrueAndPersists() throws {
+        let root = try makeTempDirectory("autoplay-setting")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        XCTAssertTrue(controller.autoplayEnabled, "autoplay defaults to on when the key is absent")
+        XCTAssertNil(env.settings.string("autoplay"))
+
+        controller.autoplayEnabled = false
+        XCTAssertFalse(controller.autoplayEnabled)
+        XCTAssertEqual(env.settings.string("autoplay"), "false")
+
+        controller.autoplayEnabled = true
+        XCTAssertTrue(controller.autoplayEnabled)
+        XCTAssertEqual(env.settings.string("autoplay"), "true")
+
+        try env.settings.set("false", for: "autoplay")
+        let reloaded = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        XCTAssertFalse(reloaded.autoplayEnabled)
+    }
+
+    // MARK: - Clear queue
+
+    @MainActor
+    func testClearQueueStopsClearsPersistsEmptyAndIsSafeWhenEmpty() async throws {
+        let root = try makeTempDirectory("clear-queue")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let tracks = [makeLocalTrack("a"), makeLocalTrack("b")]
+        for track in tracks {
+            try writeTestWAV(to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)))
+        }
+        try seedQueue(settings: env.settings, tracks: tracks, currentIndex: 1, position: "0")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+        let generationBefore = controller.generationForTesting
+        XCTAssertEqual(controller.queue.count, 2)
+        XCTAssertNotNil(controller.currentItemForTesting)
+
+        controller.clearQueue()
+
+        XCTAssertTrue(controller.queue.isEmpty)
+        XCTAssertNil(controller.current)
+        XCTAssertNil(controller.currentIndex)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.position, 0, accuracy: 0.001)
+        XCTAssertEqual(controller.duration, 0, accuracy: 0.001)
+        XCTAssertNil(controller.currentItemForTesting)
+        XCTAssertNil(controller.lookaheadItemForTesting)
+        XCTAssertNil(controller.lookaheadEntryIDForTesting)
+        XCTAssertEqual(controller.queuedItemCountForTesting, 0)
+        XCTAssertGreaterThan(controller.generationForTesting, generationBefore)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+
+        let state = try persistedQueueState(env.settings)
+        XCTAssertTrue(state.entries.isEmpty)
+        XCTAssertNil(state.currentIndex)
+        XCTAssertNil(env.settings.string("queue_index"))
+        XCTAssertNil(env.settings.string("queue_position"))
+
+        // Safe when already empty.
+        controller.clearQueue()
+        XCTAssertTrue(controller.queue.isEmpty)
+        XCTAssertNil(controller.currentIndex)
+        XCTAssertTrue(try persistedQueueState(env.settings).entries.isEmpty)
+    }
+
+    // MARK: - Listen accrual
+
+    @MainActor
+    func testListenAccrualEmitsEveryFiveSecondsAndResetsOnPauseAndSeek() async throws {
+        let root = try makeTempDirectory("listen-accrual")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let track = makeLocalTrack("a", duration: 1.0)
+        try writeTestWAV(
+            to: env.musicRoot.appendingPathComponent(try XCTUnwrap(track.localPath)),
+            duration: 1.0
+        )
+        try seedQueue(settings: env.settings, tracks: [track], currentIndex: 0, position: "0")
+
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot)
+        controller.restore()
+        await waitForDurationAndClamp(controller)
+
+        var fakeNow = Date(timeIntervalSince1970: 10_000)
+        controller.listenClockForTesting = { fakeNow }
+        var emitted: [(String, Int)] = []
+        controller.onListenAccrued = { id, ms in emitted.append((id, ms)) }
+
+        // First playing tick establishes the baseline.
+        controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        for _ in 0..<19 {
+            fakeNow = fakeNow.addingTimeInterval(0.25)
+            controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        }
+        XCTAssertTrue(emitted.isEmpty, "4.75 s of accrual must not emit yet")
+        fakeNow = fakeNow.addingTimeInterval(0.25)
+        controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        XCTAssertEqual(emitted.count, 1)
+        XCTAssertEqual(emitted.first?.0, track.id)
+        XCTAssertEqual(emitted.first?.1, 5000)
+
+        // Pause resets the accumulator and the tick baseline.
+        for _ in 0..<8 {
+            fakeNow = fakeNow.addingTimeInterval(0.25)
+            controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        }
+        fakeNow = fakeNow.addingTimeInterval(0.25)
+        controller.simulatePeriodicTickForTesting(seconds: 0, playing: false)
+        controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        for _ in 0..<19 {
+            fakeNow = fakeNow.addingTimeInterval(0.25)
+            controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        }
+        XCTAssertEqual(emitted.count, 1, "the paused tick reset the accumulator")
+
+        // Seek resets the accumulator too.
+        for _ in 0..<8 {
+            fakeNow = fakeNow.addingTimeInterval(0.25)
+            controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        }
+        controller.seek(to: 0.1)
+        controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        for _ in 0..<19 {
+            fakeNow = fakeNow.addingTimeInterval(0.25)
+            controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        }
+        XCTAssertEqual(emitted.count, 1, "seek reset the accumulator")
+        fakeNow = fakeNow.addingTimeInterval(0.25)
+        controller.simulatePeriodicTickForTesting(seconds: 0, playing: true)
+        XCTAssertEqual(emitted.count, 2)
+        XCTAssertEqual(emitted.last?.0, track.id)
+        XCTAssertEqual(emitted.last?.1, 5000)
+    }
+
+    // MARK: - Autoplay extension
+
+    func testShouldExtendAutoplayDecision() {
+        let remote = [
+            makeRemoteTrack(id: "sc:track:1", title: "One"),
+            makeRemoteTrack(id: "sc:track:2", title: "Two"),
+            makeRemoteTrack(id: "sc:track:3", title: "Three")
+        ]
+        let entries = remote.map { QueueEntry(track: $0, origin: .context) }
+        let seed = entries.last?.track
+
+        // Three remaining from index 0 is too far; two remaining is near tail.
+        XCTAssertFalse(PlaybackController.shouldExtendAutoplay(
+            entries: entries, currentIndex: 0, repeatMode: .off,
+            autoplayEnabled: true, seed: seed
+        ))
+        XCTAssertTrue(PlaybackController.shouldExtendAutoplay(
+            entries: entries, currentIndex: 1, repeatMode: .off,
+            autoplayEnabled: true, seed: seed
+        ))
+        // Natural end at the tail always qualifies.
+        XCTAssertTrue(PlaybackController.shouldExtendAutoplay(
+            entries: entries, currentIndex: 0, repeatMode: .off,
+            autoplayEnabled: true, seed: seed, atNaturalEnd: true
+        ))
+        // Disabled / repeating never extends.
+        XCTAssertFalse(PlaybackController.shouldExtendAutoplay(
+            entries: entries, currentIndex: 1, repeatMode: .off,
+            autoplayEnabled: false, seed: seed
+        ))
+        XCTAssertFalse(PlaybackController.shouldExtendAutoplay(
+            entries: entries, currentIndex: 1, repeatMode: .all,
+            autoplayEnabled: true, seed: seed
+        ))
+        XCTAssertFalse(PlaybackController.shouldExtendAutoplay(
+            entries: entries, currentIndex: 1, repeatMode: .one,
+            autoplayEnabled: true, seed: seed
+        ))
+        XCTAssertFalse(PlaybackController.shouldExtendAutoplay(
+            entries: [], currentIndex: nil, repeatMode: .off,
+            autoplayEnabled: true, seed: seed
+        ))
+        // Local and radio seeds never extend.
+        let localEntries = [QueueEntry(track: makeLocalTrack("a"), origin: .context)]
+        XCTAssertFalse(PlaybackController.shouldExtendAutoplay(
+            entries: localEntries, currentIndex: 0, repeatMode: .off,
+            autoplayEnabled: true, seed: localEntries.last?.track
+        ))
+        let radio = Track(
+            id: "RYOTUNES_RADIO:123",
+            title: "Station",
+            artists: ["Live Radio"],
+            album: "Internet Radio",
+            duration: 0,
+            source: .radio
+        )
+        let radioEntries = [QueueEntry(track: radio, origin: .context)]
+        XCTAssertFalse(PlaybackController.shouldExtendAutoplay(
+            entries: radioEntries, currentIndex: 0, repeatMode: .off,
+            autoplayEnabled: true, seed: radioEntries.last?.track
+        ))
+    }
+
+    @MainActor
+    func testAutoplayExtendsNearTailDedupesAndPersists() async throws {
+        let root = try makeTempDirectory("autoplay-extend")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+
+        let remoteTracks = [
+            makeRemoteTrack(id: "sc:track:1", title: "One"),
+            makeRemoteTrack(id: "sc:track:2", title: "Two")
+        ]
+        let streamURL = root.appendingPathComponent("remote-stream.wav")
+        try writeTestWAV(to: streamURL, duration: 0.25)
+        try seedQueue(settings: env.settings, tracks: remoteTracks, currentIndex: 0, position: "0")
+
+        let resolver = makeStreamResolver(
+            musicRoot: env.musicRoot,
+            streamURL: streamURL,
+            canPlayRemote: true
+        )
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot, resolver: resolver)
+        let recorder = AutoplayRecorder()
+        let related = [
+            makeRemoteTrack(id: "sc:track:2", title: "Two"),
+            makeRemoteTrack(id: "sc:track:3", title: "Three"),
+            makeRemoteTrack(id: "sc:track:4", title: "Four")
+        ]
+        controller.autoplayNext = { seed, played in
+            recorder.record(seed: seed, played: played)
+            return related
+        }
+
+        controller.restore()
+        await waitUntil(timeout: 10.0) { controller.queue.count == 4 }
+
+        XCTAssertEqual(
+            controller.queue.map(\.track.id),
+            ["sc:track:1", "sc:track:2", "sc:track:3", "sc:track:4"]
+        )
+        XCTAssertEqual(
+            controller.queue.map(\.origin),
+            [.context, .context, .autoplay, .autoplay]
+        )
+        XCTAssertEqual(recorder.seedIDs, ["sc:track:2"])
+        XCTAssertEqual(recorder.playedIDs.first, ["sc:track:1", "sc:track:2"])
+
+        let state = try persistedQueueState(env.settings)
+        XCTAssertEqual(state.entries.map(\.track.id), controller.queue.map(\.track.id))
+    }
+
+    @MainActor
+    func testAutoplayDoesNotExtendWhenDisabledOrSeedIsLocal() async throws {
+        // Disabled: remote near tail must not fetch.
+        let root = try makeTempDirectory("autoplay-disabled")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+        let remote = makeRemoteTrack(id: "sc:track:1", title: "One")
+        let streamURL = root.appendingPathComponent("remote-stream.wav")
+        try writeTestWAV(to: streamURL, duration: 0.25)
+        try seedQueue(settings: env.settings, tracks: [remote], currentIndex: 0, position: "0")
+        let resolver = makeStreamResolver(
+            musicRoot: env.musicRoot,
+            streamURL: streamURL,
+            canPlayRemote: true
+        )
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot, resolver: resolver)
+        controller.autoplayEnabled = false
+        let disabledRecorder = AutoplayRecorder()
+        let nine = makeRemoteTrack(id: "sc:track:9", title: "Nine")
+        controller.autoplayNext = { seed, played in
+            disabledRecorder.record(seed: seed, played: played)
+            return [nine]
+        }
+        controller.restore()
+        await waitUntil(timeout: 10.0) { controller.currentItemForTesting != nil }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(controller.queue.count, 1)
+        XCTAssertTrue(disabledRecorder.seedIDs.isEmpty)
+
+        // Local seed: enabled autoplay still must not extend local queues.
+        let root2 = try makeTempDirectory("autoplay-local")
+        defer { try? FileManager.default.removeItem(at: root2) }
+        let env2 = try makeSettings(in: root2)
+        let local = makeLocalTrack("a")
+        try writeTestWAV(to: env2.musicRoot.appendingPathComponent(try XCTUnwrap(local.localPath)))
+        try seedQueue(settings: env2.settings, tracks: [local], currentIndex: 0, position: "0")
+        let localController = PlaybackController(settings: env2.settings, musicRoot: env2.musicRoot)
+        let localRecorder = AutoplayRecorder()
+        let localNine = makeRemoteTrack(id: "sc:track:9", title: "Nine")
+        localController.autoplayNext = { seed, played in
+            localRecorder.record(seed: seed, played: played)
+            return [localNine]
+        }
+        localController.restore()
+        await waitForDurationAndClamp(localController)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(localController.queue.count, 1)
+        XCTAssertTrue(localRecorder.seedIDs.isEmpty)
+    }
+
+    @MainActor
+    func testAutoplayTailStartsFirstNewEntryAndEmptyResultPauses() async throws {
+        let root = try makeTempDirectory("autoplay-tail")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = try makeSettings(in: root)
+        let remote = makeRemoteTrack(id: "sc:track:1", title: "One")
+        let streamURL = root.appendingPathComponent("remote-stream.wav")
+        try writeTestWAV(to: streamURL, duration: 0.25)
+        try seedQueue(settings: env.settings, tracks: [remote], currentIndex: 0, position: "0")
+        try env.settings.set("false", for: "autoplay")
+
+        let resolver = makeStreamResolver(
+            musicRoot: env.musicRoot,
+            streamURL: streamURL,
+            canPlayRemote: true
+        )
+        let controller = PlaybackController(settings: env.settings, musicRoot: env.musicRoot, resolver: resolver)
+        controller.restore()
+        await waitUntil(timeout: 10.0) { controller.currentItemForTesting != nil }
+        XCTAssertEqual(controller.queue.count, 1)
+
+        let newTrack = makeRemoteTrack(id: "sc:track:5", title: "Five")
+        controller.autoplayNext = { _, _ in [newTrack] }
+        controller.autoplayEnabled = true
+        controller.simulateItemDidPlayToEndForTesting(playing: true)
+
+        await waitUntil(timeout: 10.0) {
+            controller.queue.count == 2 && controller.currentIndex == 1
+        }
+        XCTAssertEqual(controller.current?.id, newTrack.id)
+        XCTAssertEqual(controller.queue.map(\.origin), [.context, .autoplay])
+        XCTAssertTrue(controller.isPlaying)
+        XCTAssertEqual(try persistedQueueState(env.settings).currentIndex, 1)
+
+        // Empty result at the tail pauses as before.
+        let root2 = try makeTempDirectory("autoplay-tail-empty")
+        defer { try? FileManager.default.removeItem(at: root2) }
+        let env2 = try makeSettings(in: root2)
+        let remote2 = makeRemoteTrack(id: "sc:track:1", title: "One")
+        let streamURL2 = root2.appendingPathComponent("remote-stream.wav")
+        try writeTestWAV(to: streamURL2, duration: 0.25)
+        try seedQueue(settings: env2.settings, tracks: [remote2], currentIndex: 0, position: "0")
+        try env2.settings.set("false", for: "autoplay")
+        let resolver2 = makeStreamResolver(
+            musicRoot: env2.musicRoot,
+            streamURL: streamURL2,
+            canPlayRemote: true
+        )
+        let controller2 = PlaybackController(settings: env2.settings, musicRoot: env2.musicRoot, resolver: resolver2)
+        controller2.restore()
+        await waitUntil(timeout: 10.0) { controller2.currentItemForTesting != nil }
+        controller2.autoplayNext = { _, _ in [] }
+        controller2.autoplayEnabled = true
+        controller2.simulateItemDidPlayToEndForTesting(playing: true)
+        await waitUntil(timeout: 10.0) { !controller2.isPlaying }
+        XCTAssertEqual(controller2.queue.count, 1)
+        XCTAssertEqual(controller2.currentIndex, 0)
+        XCTAssertFalse(controller2.isPlaying)
+    }
+}
+
+/// Thread-safe recorder for `autoplayNext` calls.
+private final class AutoplayRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seeds: [Track] = []
+    private var played: [[String]] = []
+
+    func record(seed: Track, played: [String]) {
+        lock.lock()
+        seeds.append(seed)
+        self.played.append(played)
+        lock.unlock()
+    }
+
+    var seedIDs: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return seeds.map(\.id)
+    }
+
+    var playedIDs: [[String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return played
+    }
+}
+
+/// Queue -> playlist saver tests: YouTube Music path vs device playlist path.
+final class QueuePlaylistSaverTests: XCTestCase {
+
+    private final class StubPlaylistEditorProvider: MusicProvider, PlaylistEditor, @unchecked Sendable {
+        let id: ProviderID = .youtube
+        private let lock = NSLock()
+        private var _createdTitles: [String] = []
+        private var _added: [(playlistID: String, trackID: String)] = []
+        var createdID = "PL123"
+        var createError: Error?
+        var addError: Error?
+
+        var createdTitles: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return _createdTitles
+        }
+
+        var added: [(playlistID: String, trackID: String)] {
+            lock.lock()
+            defer { lock.unlock() }
+            return _added
+        }
+
+        func createPlaylist(title: String) async throws -> String {
+            if let createError { throw createError }
+            lock.lock()
+            _createdTitles.append(title)
+            lock.unlock()
+            return createdID
+        }
+
+        func addToPlaylist(playlistID: String, trackID: String) async throws {
+            if let addError { throw addError }
+            lock.lock()
+            _added.append((playlistID, trackID))
+            lock.unlock()
+        }
+
+        func removeFromPlaylist(playlistID: String, trackID: String, setVideoID: String) async throws {}
+
+        func home() async throws -> [Shelf] { [] }
+        func search(_ query: String, kind: SearchKind, offset: Int, limit: Int) async throws -> SearchPage {
+            SearchPage()
+        }
+        func searchMore(_ token: String) async throws -> SearchPage { SearchPage() }
+        func track(id: String) async throws -> Track { throw ProviderError.notFound }
+        func playlist(id: String) async throws -> PlaylistPage { throw ProviderError.notFound }
+        func artist(id: String) async throws -> ArtistPage { throw ProviderError.notFound }
+        func related(trackID: String) async throws -> [Track] { [] }
+        func resolveStream(_ track: Track) async throws -> StreamInfo { throw ProviderError.unavailable }
+        func library() async throws -> LibrarySnapshot { .empty }
+        func rate(trackID: String, rating: Rating) async throws {}
+    }
+
+    private func makeTrack(id: String, title: String, source: ProviderID = .youtube) -> Track {
+        Track(id: id, title: title, artists: ["Artist"], album: "Album", duration: 180, source: source)
+    }
+
+    private func makePlaylists() throws -> PlaylistStore {
+        PlaylistStore(db: try AppDatabase.inMemory())
+    }
+
+    func testNormalizedTitleTrimsDefaultsAndTruncates() {
+        XCTAssertEqual(QueuePlaylistSaver.normalizedTitle("  Road Trip  "), "Road Trip")
+        XCTAssertEqual(QueuePlaylistSaver.normalizedTitle("   "), "Queue")
+        XCTAssertEqual(QueuePlaylistSaver.normalizedTitle(""), "Queue")
+        let long = String(repeating: "a", count: 200)
+        XCTAssertEqual(QueuePlaylistSaver.normalizedTitle(long).count, 150)
+    }
+
+    @MainActor
+    func testSaveToYouTubeMusicWhenSignedInEditorAndAllYouTube() async throws {
+        let playlists = try makePlaylists()
+        let provider = StubPlaylistEditorProvider()
+        provider.createdID = "PL_RAW"
+        let tracks = [
+            makeTrack(id: "vid1", title: "One"),
+            makeTrack(id: "vid2", title: "Two")
+        ]
+
+        let result = try await QueuePlaylistSaver.save(
+            tracks: tracks,
+            title: "  My Queue  ",
+            provider: provider,
+            signedIn: true,
+            playlists: playlists
+        )
+
+        XCTAssertEqual(result.title, "My Queue")
+        XCTAssertEqual(result.playlistID, "VLPL_RAW")
+        XCTAssertEqual(result.destination, "YouTube Music")
+        XCTAssertFalse(result.isDevicePlaylist)
+        XCTAssertEqual(provider.createdTitles, ["My Queue"])
+        XCTAssertEqual(provider.added.map { $0.playlistID }, ["PL_RAW", "PL_RAW"])
+        XCTAssertEqual(provider.added.map { $0.trackID }, ["vid1", "vid2"])
+        XCTAssertTrue(playlists.playlists().isEmpty, "YouTube saves must not create a device playlist")
+    }
+
+    @MainActor
+    func testSaveFallsBackToDevicePlaylist() async throws {
+        let playlists = try makePlaylists()
+        let provider = StubPlaylistEditorProvider()
+        let tracks = [
+            makeTrack(id: "vid1", title: "One"),
+            makeTrack(id: "LOCAL:a.mp3", title: "Local", source: .local)
+        ]
+
+        // Mixed sources: not all YouTube -> device playlist even when signed in.
+        let mixed = try await QueuePlaylistSaver.save(
+            tracks: tracks,
+            title: "   ",
+            provider: provider,
+            signedIn: true,
+            playlists: playlists
+        )
+        XCTAssertEqual(mixed.title, "Queue")
+        XCTAssertEqual(mixed.destination, "On this iPhone")
+        XCTAssertTrue(mixed.isDevicePlaylist)
+        XCTAssertTrue(mixed.playlistID.hasPrefix(PlaylistStore.idPrefix))
+        XCTAssertTrue(provider.createdTitles.isEmpty)
+        XCTAssertEqual(playlists.tracks(in: mixed.playlistID).map(\.id), ["vid1", "LOCAL:a.mp3"])
+
+        // Signed out: YouTube tracks still go to a device playlist.
+        let youtubeTracks = [makeTrack(id: "vid3", title: "Three")]
+        let signedOut = try await QueuePlaylistSaver.save(
+            tracks: youtubeTracks,
+            title: "Offline",
+            provider: provider,
+            signedIn: false,
+            playlists: playlists
+        )
+        XCTAssertTrue(signedOut.isDevicePlaylist)
+        XCTAssertEqual(signedOut.title, "Offline")
+        XCTAssertEqual(signedOut.destination, "On this iPhone")
+        XCTAssertTrue(provider.createdTitles.isEmpty)
+        XCTAssertEqual(playlists.tracks(in: signedOut.playlistID).map(\.id), ["vid3"])
+
+        // Provider without PlaylistEditor conformance: device path.
+        let plain = try await QueuePlaylistSaver.save(
+            tracks: youtubeTracks,
+            title: "Plain",
+            provider: nil,
+            signedIn: true,
+            playlists: playlists
+        )
+        XCTAssertTrue(plain.isDevicePlaylist)
+    }
+
+    @MainActor
+    func testSaveEmptyQueueThrowsAndYouTubeErrorsPropagate() async throws {
+        let playlists = try makePlaylists()
+        let provider = StubPlaylistEditorProvider()
+        do {
+            _ = try await QueuePlaylistSaver.save(
+                tracks: [],
+                title: "Empty",
+                provider: provider,
+                signedIn: true,
+                playlists: playlists
+            )
+            XCTFail("expected emptyQueue error")
+        } catch let error as QueuePlaylistError {
+            XCTAssertEqual(error, .emptyQueue)
+            XCTAssertEqual(error.errorDescription, "There is nothing in the queue to save.")
+        }
+
+        provider.addError = ProviderError.offline
+        do {
+            _ = try await QueuePlaylistSaver.save(
+                tracks: [makeTrack(id: "vid1", title: "One")],
+                title: "Broken",
+                provider: provider,
+                signedIn: true,
+                playlists: playlists
+            )
+            XCTFail("expected provider error to propagate")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error, .offline)
+        }
+        XCTAssertTrue(playlists.playlists().isEmpty)
     }
 }

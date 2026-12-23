@@ -183,11 +183,16 @@ struct LithicPromptDialogView: View {
 
 /// The add-to-playlist cover, presented full screen from Now Playing and from
 /// the Library's local rows: the song being added, every device playlist with
-/// its track count, and a "New playlist…" row that asks for a name and
-/// creates the playlist with the song already in it. Tapping a playlist calls
-/// `env.playlists.add(_:to:)` and reports the title through `onAdded`; the
-/// caller raises the "Added to “Title”" placard once the cover dismisses.
-/// Failures raise a Lithic dialog inside the cover.
+/// its track count, and, when the reader is signed in to YouTube Music and the
+/// song is a YouTube Music track, the account's YouTube Music playlists loaded
+/// from `provider.library()`. Tapping a device playlist calls
+/// `env.playlists.add(_:to:)`; tapping a YouTube Music playlist calls
+/// `PlaylistEditor.addToPlaylist`. Both report the playlist title through
+/// `onAdded`; the caller raises the "Added to “Title”" placard once the cover
+/// dismisses. "New playlist…" creates a YouTube Music playlist when signed in
+/// with a YouTube track, otherwise a device playlist, and adds the song.
+/// Failures (including the duplicate-track message) raise a Lithic dialog
+/// inside the cover.
 struct LithicAddToPlaylistPicker: View {
     let track: Track
     let onAdded: (String) -> Void
@@ -197,10 +202,36 @@ struct LithicAddToPlaylistPicker: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
 
-    @State private var playlists: [DevicePlaylist] = []
+    @State private var devicePlaylists: [DevicePlaylist] = []
+    @State private var youtubePlaylists: [BrowseItem] = []
+    @State private var youtubePhase: YouTubePhase = .idle
     @State private var hasLoaded = false
     @State private var prompt: LithicPromptModel?
     @State private var errorDialog: LithicDialogModel?
+    @State private var busyKey: String?
+    @State private var youtubeTask: Task<Void, Never>?
+
+    private enum YouTubePhase: Equatable {
+        case idle
+        case loading
+        case loaded
+        case failed
+    }
+
+    private var youtubeEditor: (any PlaylistEditor)? {
+        env.providers.provider(for: .youtube) as? any PlaylistEditor
+    }
+
+    /// YouTube Music playlists are offered when the account is signed in, the
+    /// provider can edit playlists and the song itself comes from YouTube
+    /// Music (a SoundCloud or local track cannot be added there).
+    private var showsYouTubePlaylists: Bool {
+        track.source == .youtube && env.youtubeAuth.isSignedIn && youtubeEditor != nil
+    }
+
+    private var createsOnYouTube: Bool {
+        showsYouTubePlaylists
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -214,12 +245,16 @@ struct LithicAddToPlaylistPicker: View {
                     trackSlab
                     LithicSectionHead(
                         title: "Your playlists",
-                        mark: hasLoaded && !playlists.isEmpty ? TimeFormat.count(playlists.count) : nil
+                        mark: hasLoaded && !devicePlaylists.isEmpty ? TimeFormat.count(devicePlaylists.count) : nil
                     )
                     .padding(.top, LithicMetrics.headerBottom)
                     if hasLoaded {
-                        playlistsBody
+                        devicePlaylistsBody
                             .padding(.top, LithicMetrics.sectionTitleGap)
+                    }
+                    if showsYouTubePlaylists {
+                        youtubeSection
+                            .padding(.top, LithicMetrics.headerBottom)
                     }
                     newPlaylistRow
                         .padding(.top, LithicMetrics.sectionTitleGap)
@@ -252,6 +287,9 @@ struct LithicAddToPlaylistPicker: View {
         .onAppear {
             reload()
         }
+        .onDisappear {
+            youtubeTask?.cancel()
+        }
     }
 
     // MARK: Head
@@ -282,8 +320,8 @@ struct LithicAddToPlaylistPicker: View {
     // MARK: Playlists
 
     @ViewBuilder
-    private var playlistsBody: some View {
-        if playlists.isEmpty {
+    private var devicePlaylistsBody: some View {
+        if devicePlaylists.isEmpty {
             LithicSlab(inset: LithicMetrics.contentInsetCompact) {
                 LithicText(
                     "No playlists yet. Create one and this song is added to it.",
@@ -295,18 +333,98 @@ struct LithicAddToPlaylistPicker: View {
         } else {
             LithicSlab(inset: 0) {
                 VStack(spacing: 0) {
-                    ForEach(Array(playlists.enumerated()), id: \.element.id) { pair in
+                    ForEach(Array(devicePlaylists.enumerated()), id: \.element.id) { pair in
                         AddToPlaylistRow(
-                            playlist: pair.element,
+                            title: pair.element.title,
+                            subtitle: PlaylistCopy.trackCount(pair.element.trackCount),
+                            icon: "music.note.list",
                             index: pair.offset,
-                            isLast: pair.offset == playlists.count - 1
+                            isLast: pair.offset == devicePlaylists.count - 1,
+                            isBusy: busyKey == "device:\(pair.element.id)"
                         ) {
-                            add(to: pair.element)
+                            addToDevice(pair.element)
                         }
                     }
                 }
             }
         }
+    }
+
+    private var youtubeSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                LithicProviderMark(provider: .youtube)
+                Rectangle()
+                    .fill(theme.colors.lineWash)
+                    .frame(height: LithicMetrics.hairline)
+                    .accessibilityHidden(true)
+            }
+            switch youtubePhase {
+            case .idle, .loading:
+                LithicSlab(inset: LithicMetrics.contentInsetCompact) {
+                    HStack(spacing: 10) {
+                        WorkingSeal(size: 14, color: theme.colors.lapis)
+                        LithicText(
+                            "Loading YouTube Music playlists",
+                            role: .detail,
+                            color: theme.colors.fg2,
+                            lineLimit: 2
+                        )
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.top, LithicMetrics.sectionTitleGap)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(Text("Loading YouTube Music playlists"))
+            case .failed:
+                LithicSlab(inset: LithicMetrics.contentInsetCompact) {
+                    LithicText(
+                        "Could not load your YouTube Music playlists. The playlists on this iPhone still work.",
+                        role: .detail,
+                        color: theme.colors.fg2
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, LithicMetrics.sectionTitleGap)
+            case .loaded:
+                if youtubePlaylists.isEmpty {
+                    LithicSlab(inset: LithicMetrics.contentInsetCompact) {
+                        LithicText(
+                            "No playlists on YouTube Music yet. Create one and this song is added to it.",
+                            role: .detail,
+                            color: theme.colors.fg2
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                } else {
+                    LithicSlab(inset: 0) {
+                        VStack(spacing: 0) {
+                            ForEach(Array(youtubePlaylists.enumerated()), id: \.element.id) { pair in
+                                AddToPlaylistRow(
+                                    title: pair.element.title,
+                                    subtitle: youtubeSubtitle(pair.element),
+                                    icon: "play.rectangle",
+                                    index: pair.offset,
+                                    isLast: pair.offset == youtubePlaylists.count - 1,
+                                    isBusy: busyKey == "youtube:\(pair.element.id)"
+                                ) {
+                                    addToYouTube(pair.element)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                }
+            }
+        }
+    }
+
+    private func youtubeSubtitle(_ item: BrowseItem) -> String {
+        if let subtitle = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !subtitle.isEmpty {
+            return subtitle
+        }
+        return "YouTube Music playlist"
     }
 
     private var newPlaylistRow: some View {
@@ -334,16 +452,45 @@ struct LithicAddToPlaylistPicker: View {
         }
     }
 
-    // MARK: Actions
+    // MARK: Load
 
     @MainActor
     private func reload() {
-        playlists = env.playlists.playlists()
+        devicePlaylists = env.playlists.playlists()
         hasLoaded = true
+        reloadYouTube()
     }
 
     @MainActor
-    private func add(to playlist: DevicePlaylist) {
+    private func reloadYouTube() {
+        youtubeTask?.cancel()
+        youtubeTask = nil
+        guard showsYouTubePlaylists, let provider = env.providers.provider(for: .youtube) else {
+            youtubePlaylists = []
+            youtubePhase = .idle
+            return
+        }
+        youtubePhase = .loading
+        youtubeTask = Task { @MainActor in
+            do {
+                let snapshot = try await provider.library()
+                guard !Task.isCancelled else { return }
+                youtubePlaylists = snapshot.playlists
+                youtubePhase = .loaded
+            } catch {
+                guard !Task.isCancelled else { return }
+                if error is CancellationError { return }
+                youtubePlaylists = []
+                youtubePhase = .failed
+            }
+        }
+    }
+
+    // MARK: Actions
+
+    @MainActor
+    private func addToDevice(_ playlist: DevicePlaylist) {
+        guard busyKey == nil else { return }
         do {
             try env.playlists.add(track, to: playlist.id)
             onAdded(playlist.title)
@@ -358,10 +505,52 @@ struct LithicAddToPlaylistPicker: View {
     }
 
     @MainActor
+    private func addToYouTube(_ item: BrowseItem) {
+        guard busyKey == nil else { return }
+        guard let editor = youtubeEditor else {
+            errorDialog = LithicDialogModel(
+                title: "Could not add “\(track.title)”",
+                message: "YouTube Music is not available on this iPhone.",
+                actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+            )
+            return
+        }
+        let key = "youtube:\(item.id)"
+        busyKey = key
+        let playlistID = item.id
+        let playlistTitle = item.title
+        let trackID = track.id
+        let trackTitle = track.title
+        Task { @MainActor in
+            do {
+                try await editor.addToPlaylist(playlistID: playlistID, trackID: trackID)
+                guard !Task.isCancelled else { return }
+                busyKey = nil
+                onAdded(playlistTitle)
+                dismiss()
+            } catch {
+                if busyKey == key { busyKey = nil }
+                if error is CancellationError { return }
+                errorDialog = LithicDialogModel(
+                    title: "Could not add “\(trackTitle)”",
+                    message: ProviderActionCopy.message(for: error, provider: .youtube),
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                )
+            }
+        }
+    }
+
+    @MainActor
     private func presentNewPlaylistPrompt() {
+        let message: String
+        if createsOnYouTube {
+            message = "Name the playlist. “\(track.title)” is added to your YouTube Music library."
+        } else {
+            message = "Name the playlist. “\(track.title)” is added to it."
+        }
         prompt = LithicPromptModel(
             title: "New playlist",
-            message: "Name the playlist. “\(track.title)” is added to it.",
+            message: message,
             placeholder: "Playlist title",
             confirmTitle: "Create and add",
             confirmKind: .gold,
@@ -372,6 +561,15 @@ struct LithicAddToPlaylistPicker: View {
 
     @MainActor
     private func createAndAdd(_ title: String) {
+        if createsOnYouTube {
+            createAndAddOnYouTube(title)
+        } else {
+            createAndAddOnDevice(title)
+        }
+    }
+
+    @MainActor
+    private func createAndAddOnDevice(_ title: String) {
         let created: DevicePlaylist
         do {
             created = try env.playlists.create(title: title)
@@ -394,6 +592,48 @@ struct LithicAddToPlaylistPicker: View {
                 message: "The playlist “\(created.title)” was created, but the song could not be added. \(error.localizedDescription)",
                 actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
             )
+        }
+    }
+
+    @MainActor
+    private func createAndAddOnYouTube(_ title: String) {
+        guard let editor = youtubeEditor else {
+            errorDialog = LithicDialogModel(
+                title: "Could not create the playlist",
+                message: "YouTube Music is not available on this iPhone.",
+                actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+            )
+            return
+        }
+        let trackID = track.id
+        let trackTitle = track.title
+        Task { @MainActor in
+            let playlistID: String
+            do {
+                playlistID = try await editor.createPlaylist(title: title)
+            } catch {
+                if error is CancellationError { return }
+                errorDialog = LithicDialogModel(
+                    title: "Could not create the playlist",
+                    message: ProviderActionCopy.message(for: error, provider: .youtube),
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                )
+                return
+            }
+            do {
+                try await editor.addToPlaylist(playlistID: playlistID, trackID: trackID)
+                guard !Task.isCancelled else { return }
+                onAdded(title)
+                dismiss()
+            } catch {
+                if error is CancellationError { return }
+                reloadYouTube()
+                errorDialog = LithicDialogModel(
+                    title: "Could not add “\(trackTitle)”",
+                    message: "The playlist “\(title)” was created, but the song could not be added. \(ProviderActionCopy.message(for: error, provider: .youtube))",
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                )
+            }
         }
     }
 }
@@ -443,13 +683,17 @@ private struct AddToPlaylistTopBar: View {
 }
 
 /// One playlist in the picker: ordinal in mono, the playlist glyph, the title
-/// over its track count, and a quiet plus at the far edge saying what a tap
-/// does. Rows are 60 pt minimum with the whole width tappable, separated by
-/// vein hairlines, like `LithicTrackRow`.
+/// over its track count or provider line, and a quiet plus at the far edge
+/// saying what a tap does (a lapis working seal while an add is in flight).
+/// Rows are 60 pt minimum with the whole width tappable, separated by vein
+/// hairlines, like `LithicTrackRow`.
 private struct AddToPlaylistRow: View {
-    let playlist: DevicePlaylist
+    let title: String
+    let subtitle: String
+    let icon: String
     let index: Int
     let isLast: Bool
+    let isBusy: Bool
     let onAdd: () -> Void
 
     @Environment(\.lithicTheme) private var theme
@@ -460,20 +704,24 @@ private struct AddToPlaylistRow: View {
                 HStack(spacing: 0) {
                     LithicText(String(format: "%02d", index + 1), role: .mono, color: theme.colors.fg3, tracking: 0.4)
                         .frame(width: 26, alignment: .leading)
-                    Image(systemName: "music.note.list")
+                    Image(systemName: icon)
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(theme.colors.fg2)
                         .frame(width: 28, alignment: .leading)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        LithicText(playlist.title, role: .row, color: theme.colors.fg, lineLimit: 1)
-                        LithicText(PlaylistCopy.trackCount(playlist.trackCount), role: .detail, color: theme.colors.fg2, lineLimit: 1)
+                        LithicText(title, role: .row, color: theme.colors.fg, lineLimit: 1)
+                        LithicText(subtitle, role: .detail, color: theme.colors.fg2, lineLimit: 1)
                     }
                     Spacer(minLength: 8)
-                    Image(systemName: "plus")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(theme.colors.fg3)
-                        .accessibilityHidden(true)
+                    if isBusy {
+                        WorkingSeal(size: 16, color: theme.colors.lapis)
+                    } else {
+                        Image(systemName: "plus")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(theme.colors.fg3)
+                            .accessibilityHidden(true)
+                    }
                 }
                 .padding(.horizontal, LithicMetrics.contentInsetCompact)
                 .frame(minHeight: 60)
@@ -481,8 +729,10 @@ private struct AddToPlaylistRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(LithicRowButtonStyle(cut: LithicCut.small))
+            .disabled(isBusy)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text("\(playlist.title), \(PlaylistCopy.trackCount(playlist.trackCount))"))
+            .accessibilityLabel(Text("\(title), \(subtitle)"))
+            .accessibilityValue(Text(isBusy ? "Adding" : ""))
             .accessibilityHint(Text("Adds this song to the playlist"))
             .accessibilityAddTraits(.isButton)
 

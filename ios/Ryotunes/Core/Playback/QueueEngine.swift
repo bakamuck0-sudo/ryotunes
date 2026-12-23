@@ -30,6 +30,9 @@ struct QueueEngine: Sendable {
     private(set) var repeatMode: RepeatMode
     private(set) var stopAfterCurrent: Bool
 
+    /// Maximum number of tracks one `appendAutoplay(_:)` call may add.
+    static let maxAutoplayAppend = 20
+
     private let random: QueueRandomBox
 
     // MARK: - Init
@@ -214,6 +217,33 @@ struct QueueEngine: Sendable {
                 shuffleOriginalIDs = entries.map(\.entryID)
             }
         }
+    }
+
+    /// Appends up to 20 tracks that are not already in the queue (deduped by
+    /// `Track.id`, including duplicates inside `tracks`). New rows use origin
+    /// `.autoplay`. When shuffle is active the new entry ids are also appended
+    /// to `shuffleOriginalIDs` so unshuffling keeps them. Returns the number of
+    /// rows actually added.
+    @discardableResult
+    mutating func appendAutoplay(_ tracks: [Track]) -> Int {
+        guard !tracks.isEmpty else { return 0 }
+        var seen = Set(entries.map { $0.track.id })
+        var added: [QueueEntry] = []
+        for track in tracks {
+            guard added.count < Self.maxAutoplayAppend else { break }
+            guard seen.insert(track.id).inserted else { continue }
+            added.append(QueueEntry(track: track, origin: .autoplay))
+        }
+        guard !added.isEmpty else { return 0 }
+        entries.append(contentsOf: added)
+        if currentIndex == nil {
+            currentIndex = 0
+        }
+        if var ids = shuffleOriginalIDs {
+            ids.append(contentsOf: added.map(\.entryID))
+            shuffleOriginalIDs = ids
+        }
+        return added.count
     }
 
     // MARK: - Removal and reordering

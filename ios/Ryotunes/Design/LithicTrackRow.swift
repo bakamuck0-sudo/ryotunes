@@ -10,7 +10,8 @@ import Foundation
 /// download, following the track's state; hidden for local and radio tracks),
 /// plus Add to playlist… when
 /// the caller passes `onAddToPlaylist` (the Library's local rows), Remove from
-/// playlist when it passes `onRemoveFromPlaylist` (a device playlist page),
+/// playlist when it passes `onRemoveFromPlaylist` (a device playlist page or a
+/// signed-in YouTube playlist), Start radio for YouTube Music tracks (pass 8),
 /// and Delete when it passes `onDelete`.
 ///
 /// Shared by the Library slab, Search results, playlists and artists so both
@@ -74,6 +75,13 @@ struct LithicTrackRow: View {
                     env.playback.addToQueue(track)
                 } label: {
                     Label("Add to queue", systemImage: "text.line.last.and.arrowtriangle.forward")
+                }
+                if TrackRadioAction.canStart(track, provider: env.providers.provider(forTrack: track)) {
+                    Button {
+                        TrackRadioAction.startFromMenu(track: track, env: env, overlays: overlays)
+                    } label: {
+                        Label("Start radio", systemImage: "dot.radiowaves.left.and.right")
+                    }
                 }
                 if DownloadManager.isDownloadable(track) {
                     Divider()

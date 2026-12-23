@@ -324,6 +324,9 @@ enum YouTubeParser {
         }
         if let found = findDuration(renderer) { durationText = found }
 
+        let rawSetVideoID = findString(renderer, keys: ["playlistSetVideoId", "setVideoId"])
+        // The recommendation sentinel is never a real playlist row identity.
+        let trackSetVideoID = rawSetVideoID == playlistSetSentinel ? nil : rawSetVideoID
         let track = Track(
             id: videoID,
             title: title,
@@ -333,12 +336,13 @@ enum YouTubeParser {
             albumID: albumID,
             duration: durationText.flatMap { YouTubeDuration.seconds($0) } ?? 0,
             thumbnailURL: itemThumbnail(renderer),
-            source: .youtube
+            source: .youtube,
+            setVideoID: trackSetVideoID
         )
         return YTTrackRow(
             track: track,
             isVideo: detectIsVideo(renderer),
-            setVideoID: findString(renderer, keys: ["playlistSetVideoId", "setVideoId"])
+            setVideoID: rawSetVideoID
         )
     }
 
@@ -841,6 +845,65 @@ enum YouTubeParser {
             albums: albums,
             playlists: playlists
         )
+    }
+
+    // MARK: - Lyrics / suggestions (pass 8)
+
+    /// Timed lyric lines from a browse response (mirrors Go
+    /// `parseTimedLyrics`). Each map carrying a non-empty `text` / `lyricLine`
+    /// and a `timeMs` number or decimal string yields one timed line; 0 ms is
+    /// valid.
+    static func timedLyrics(from root: Any?) -> [LyricsLine] {
+        var lines: [LyricsLine] = []
+        YTWalk.ordered(root) { map in
+            let text = YTJSON.nonEmptyString(map["text"])
+                ?? YTJSON.nonEmptyString(map["lyricLine"])
+                ?? ""
+            guard !text.isEmpty else { return }
+            guard let rawTime = map["timeMs"] else { return }
+            let ms: Int
+            if let number = rawTime as? NSNumber {
+                ms = number.intValue
+            } else if let string = rawTime as? String, let value = UInt(string) {
+                ms = Int(value)
+            } else {
+                return
+            }
+            lines.append(LyricsLine(timeMS: ms, text: text))
+        }
+        return lines
+    }
+
+    /// Plain lyric lines from a WEB_REMIX lyrics browse response (mirrors Go
+    /// `parsePlainLyrics`): the first `musicDescriptionShelfRenderer` with a
+    /// non-empty `description`, split on `\n` keeping empty parts.
+    static func plainLyrics(from root: Any?) -> [LyricsLine] {
+        var text = ""
+        YTWalk.ordered(root) { map in
+            guard text.isEmpty else { return }
+            guard let renderer = map["musicDescriptionShelfRenderer"] as? [String: Any] else { return }
+            let candidate = deepText(renderer["description"])
+            if !candidate.isEmpty { text = candidate }
+        }
+        guard !text.isEmpty else { return [] }
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        return normalized.components(separatedBy: "\n").map { LyricsLine(text: $0) }
+    }
+
+    /// Search suggestions (mirrors Go `parseSuggestions`): non-empty `query` /
+    /// `suggestion` strings walked in order, deduped keeping first occurrence.
+    static func suggestions(from root: Any?) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        YTWalk.ordered(root) { map in
+            for key in ["query", "suggestion"] {
+                guard let value = YTJSON.nonEmptyString(map[key]) else { continue }
+                if seen.insert(value).inserted {
+                    result.append(value)
+                }
+            }
+        }
+        return result
     }
 
     // MARK: - Player metadata / playability

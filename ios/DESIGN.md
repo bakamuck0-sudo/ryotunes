@@ -84,6 +84,31 @@ subsections "Search kind filters (pass 7)", "Equalizer (pass 7)" and
 "Downloads (pass 7)" in section 4 and the pass 7 risks in section 6 record the
 details.
 
+Pass 8 adds provider actions, queue editing, Home insights and Recap, karaoke
+lyrics, search recents/suggestions/links, and Settings' equalizer editor (the
+Settings lane's own file). Home gains "Jump back in" (the last two weeks'
+distinct plays as song cards), "Picked for you" (`PickedForYou.rank` over the
+loaded shelves, recent plays and top artists) and "Your listening" (a week
+datasheet, two 14-day readings drawn as `LithicBarChart`s and a "Whole week"
+plaque that pushes the new `RecapView` through `BrowseRoute.recap`). Search
+shows "Recent searches" while the field is empty, up to six YouTube Music
+suggestions while typing, and handles pasted YouTube playlist/track links and
+Spotify links (inline "Spotify isn't available on this iPhone."). Now Playing
+gains queue "Reorder" (a cover with a `List` in edit mode using
+`moveInQueue`), "Save queue" (prompt then `QueuePlaylistSaver`) and "Clear
+queue" (confirm then `clearQueue()`), "Start radio" for YouTube tracks, and
+word-by-word karaoke highlighting on the active synced lyric line
+(`LyricsKaraoke`) with romanized captions under lyric lines. Playlist/album
+pages gain YouTube "Remove from playlist" and the "Save album" / "Saved"
+toggle; every track row's context menu gains "Start radio" for YouTube tracks;
+the add-to-playlist picker lists YouTube Music playlists when signed in and
+creates the new playlist on YouTube Music for YouTube tracks. New shared
+pieces are `Design/LithicInsights.swift` (`InsightCopy`, `LithicBarChart`,
+`LithicChartAxis`), `UI/PlaylistActions.swift` (`ProviderActionCopy`,
+`TrackRadioAction`), the optional provider on `LithicDetailBar`, and the
+extended `LithicAddToPlaylistPicker`. The new pass 8 subsections in section 4
+and the pass 8 risks in section 6 record the screens, copy and risks.
+
 ## 1. What was ported and from where
 
 ### Tokens (`Design/LithicTokens.swift`)
@@ -290,7 +315,9 @@ Library, Settings, Search and Radio.
 - **Detail parts** (`LithicDetail.swift`, pass 3):
   - `LithicDetailBar`: the only chrome on a pushed page: a 44 pt quiet back
     chevron ("Back"), the running line "Ryotunes / Playlist" (or Album,
-    Artist) in mono capitals `fg2`, and the provider mark at the far edge.
+    Artist, Recap) in mono capitals `fg2`, and the provider mark at the far
+    edge. Pass 8 makes `provider` optional (default nil): the Recap page has
+    no single provider and omits the mark, while every existing page keeps it.
   - `LithicDetailHead`: the cut-8 cover (132 pt, 160 pt at accessibility
     sizes) beside the kicker ("Playlist", "Album", "Artist"), the title in
     `hero`, an optional subtitle, then the page-head spec strip (monoSm labels
@@ -334,12 +361,49 @@ Library, Settings, Search and Radio.
     add"), creates the playlist, adds the song and reports it. Failures raise
     `LithicDialogView` inside the cover; a playlist that was created but
     could not take the song says so. The caller shows the "Added to “Title”"
-    placard once the cover dismisses.
+    placard once the cover dismisses. Pass 8 extends it: when the reader is
+    signed in to YouTube Music, the provider can edit playlists and the song
+    is a YouTube Music track, a second block under the `LithicProviderMark`
+    YouTube Music kicker lists the account's playlists from `provider.library()`
+    (loading slab with a lapis seal "Loading YouTube Music playlists"; failure
+    note "Could not load your YouTube Music playlists. The playlists on this
+    iPhone still work."; empty note "No playlists on YouTube Music yet. Create
+    one and this song is added to it."; rows with a `play.rectangle` glyph and
+    the item subtitle or "YouTube Music playlist"). Tapping one calls
+    `PlaylistEditor.addToPlaylist`; the busy row wears a lapis seal, and
+    failures (including `PlaylistEditError.duplicate`'s "This track is already
+    in the playlist.") raise "Could not add “Title”". "New playlist…" creates
+    the playlist on YouTube Music (`createPlaylist` then `addToPlaylist`) when
+    signed in with a YouTube track, with the prompt message "Name the playlist.
+    “Title” is added to your YouTube Music library.", and otherwise keeps the
+    device path; the YouTube add-after-create failure says the playlist was
+    created but the song could not be added and reloads the YouTube list.
+    Device playlists are still listed and added to for every track.
 - **Download copy** (`LithicDownloads.swift`, pass 7): `DownloadCopy.size(_:)`
   formats byte counts in short units ("812 KB", "24.1 MB", "1.2 GB", decimal
   steps) and `DownloadCopy.summary(count:bytes:)` gives the Settings Library
   downloads line ("No downloads yet", "1 track · 4.2 MB", "3 tracks · 24.1 MB").
   The Library's Downloads rows reuse `size` for their file-size line.
+- **Insights parts** (`LithicInsights.swift`, pass 8):
+  - `InsightCopy`: `listeningTime(seconds:)` for Home's "Time listening" fact
+    and readings ("0 min", "31 min", "1 h", "1 h 5 min"),
+    `recapTime(ms:)` for Recap row durations ("45 s", "5 min", "1 h 05 min"),
+    `playCount(_:)` ("1 play", "3 plays"), `pad2`, and day-string helpers for
+    the history store's "yyyy-MM-dd" days: `shortDate` ("Jan 2"), `dayName`
+    ("Tuesday, Nov 10"), `dayRange(first:last:)` ("Jan 2 - Jan 8") and
+    `weekdayInitials(first:count:)` ("M", "T", ...). Parsing uses the current
+    calendar/timezone with `en_US_POSIX`, so the day labels match the local
+    days `HistoryStore` counted.
+  - `LithicBarChart`: a row of cut bars standing on a vein baseline, scaled to
+    the largest value, with zero values left as short vein stubs and optional
+    per-bar monoSm ticks (used by the Recap's seven weekday letters and 24 hour
+    labels). Colours come from the caller (`sel` for plays, `lapis` for
+    listening time). One VoiceOver element with the caller's label and value;
+    bars are hidden from VoiceOver.
+  - `LithicChartAxis`: leading, optional middle and optional trailing monoSm
+    labels spread across the chart width, for Home's 14-day readings where a
+    tick per bar would be too cramped on a phone (first date, middle date,
+    "Today"). Hidden from VoiceOver (the chart carries the summary).
 - **Paper background** (`LithicPaper.swift`, pass 3 follow-up):
   `LithicPaperBackground` + `View.lithicPaperBackground()`. iOS 17's
   `NavigationStack` container paints an opaque system background over
@@ -410,18 +474,19 @@ Library, Settings, Search and Radio.
   with a fade + 14 pt slide-in on OutCubic (fade only under reduced motion).
   Pages are not kept alive across switches.
 - **Detail navigation (pass 3, extended to Library in pass 4, playlists in
-  pass 6).** Home and
+  pass 6, Recap in pass 8).** Home and
   Library each wrap their page in a `NavigationStack(path: $path)` whose
   `path` holds `BrowseRoute` values (`UI/BrowseRoute.swift`:
   `.playlist(provider:id:title:thumbnailURL:isAlbum:)`,
-  `.artist(provider:id:title:thumbnailURL:)`, and since pass 6
-  `.localPlaylist(id:title:)` and `.smartPlaylist(id:title:)`). A card tap
+  `.artist(provider:id:title:thumbnailURL:)`, since pass 6
+  `.localPlaylist(id:title:)` and `.smartPlaylist(id:title:)`, and since
+  pass 8 `.recap`). A card tap
   appends a route;
   `ArtistDetailView` pushes albums and playlists further through the same
   path. Both stacks push the same pages through `BrowseDestinationView`
   (`UI/BrowseRoute.swift`), which switches on the route, builds
-  `PlaylistDetailView`, `ArtistDetailView`, `LocalPlaylistDetailView` or
-  `SmartPlaylistView` and hides the system navigation
+  `PlaylistDetailView`, `ArtistDetailView`, `LocalPlaylistDetailView`,
+  `SmartPlaylistView` or `RecapView` and hides the system navigation
   bar on each, so Home and Library cannot drift apart. Only the Library
   appends the two playlist routes; Home's shelves never produce them. The
   stack lives inside
@@ -515,6 +580,89 @@ Library, Settings, Search and Radio.
     Reveal order (head 0, Now playing 1, empty state 2, facts 3); cards,
     load/error slabs and section heads carry the labels and hints described
     under "Browse parts" and "Detail parts".
+  - **Pass 8 shelves and insights.** Home refreshes its history reads
+    synchronously (`refreshInsights`) in `.task`, on pull to refresh and on
+    `.onChange(of: path)` (returning from a pushed page or Recap):
+    `recentUnique(since: now - 14 days, limit: 12)` (local snapshots filtered
+    against the library), `listeningDays(days: 14)` and `listeningStats()`.
+    - **Jump back in** (numbered after Now playing when the recent list is
+      non-empty, hidden otherwise): a `LithicBrowseShelf` of `.song` cards
+      built from the recent tracks (title, artist line, thumbnail, provider).
+      Tapping a card goes through Home's song handler; local cards play the
+      library copy directly (or raise "Could not play “Title”" when the file
+      is gone), provider cards resolve `provider.track(id:)` and play.
+    - **Picked for you** (numbered after Jump back in, or after Now playing
+      when Jump back in is hidden; hidden when the ranking is empty):
+      `PickedForYou.rank(items: pool, recentTracks: recentTracks,
+      topArtists: listeningStats?.topArtists ?? [])` over the loaded visible
+      shelves' items in display order. Recomputed on `.onChange(of:
+      providerStates)` and after each history refresh, so it never ranks
+      against stale shelves. Cards use the same `handle(_:)` as provider
+      shelves (songs resolve and play, albums/playlists/artists push).
+    - **Your listening** (always shown, numbered after the provider shelves
+      and before "On this iPhone"): `LithicSectionHead` "Your listening" with
+      its ordinal, then a `LithicSlab` holding the datasheet, the readings and
+      a quiet "Whole week" plaque. The datasheet is `LithicFacts` with only
+      the facts that are known (`Plays this week`, `Time listening`, `Top
+      artist`, `Top song` as "Title, artists"); with no listening facts it is
+      omitted. When the 14-day series has at least two days and any play, two
+      readings are stacked full width: "Plays" (count in `section`, `sel`
+      bars, proof "Last 14 days, most on <weekday, date>") and "Listening
+      time" (total in `section`, `lapis` bars, proof "About <time> a day"),
+      each with `LithicChartAxis` (first date, middle date, "Today") and one
+      VoiceOver summary. With no plays in 14 days the slab shows the quiet
+      line "Play something and your days draw here." instead. "Whole week"
+      (line small plaque, `calendar`) pushes `.recap`. The section is
+      included in `sectionTotal` from the first frame; its content waits for
+      `hasLoadedInsights`.
+    - Section numbering: Now playing is 1, Jump back in 2 when shown, Picked
+      for you next when shown, provider shelves follow, then Your listening,
+      then On this iPhone (`sectionTotal` is the last number). All marks
+      recount as the personal shelves appear or vanish and as shelves load.
+- **Recap** (`RecapView.swift`, new in pass 8, pushed from Home's "Whole
+  week" plaque through `.recap`): a reading page over the paper with
+  `LithicDetailBar(section: "Recap")` (no provider mark), then a
+  `LithicPageHead` "Recap" / "Your week in music, counted on this machine."
+  with the facts `Minutes`, `Plays`, `Songs`, `Artists` from
+  `env.history.weekRecap()` (shown once loaded). Below five minutes of
+  listening (`have == false`) the page shows `EmptyState` "Not enough of a
+  week yet" / "Five minutes of listening makes a story. The ledger counts
+  what you actually heard, here on this machine; nothing is uploaded." with
+  the `sparkles` glyph. Otherwise the sections follow:
+  - **The week's shape**: section head marked with the day range ("Jan 2 -
+    Jan 8" from `firstDate`/`lastDate`), a gold small "Play my week" plaque
+    when there are songs (`env.playback.play(tracks: week.songs.map(\.track),
+    startingAt: 0)`, hint "Plays the songs you listened to this week"), and a
+    slab with the week's minutes in `section` beside "minutes heard", the
+    delta sentence in the desktop's words ("One play so far.", "The ledger
+    began with this week.", "A new week: nothing counted before it.", "As
+    much as last week.", "+N% than last week", "-N% than last week"), and
+    seven `lapis` day bars with weekday initial ticks.
+  - **Songs that stayed**: section head marked with the song count, a
+    `LithicSlab(inset: 0)` of `RecapSongRow`s (ordinal or moving bars, 40 pt
+    cover, title with a `sel` "New" badge on the lower corner when `new`,
+    artists, listened time in mono over "N plays" in monoSm). Tapping plays
+    the week's songs from that row; the current song wears the selection wash.
+    Empty list: "No songs counted this week yet."
+  - **Your hands were on**: section head marked with the artist count, rows
+    of artist name over "<time> · N songs" (mono, right aligned). Empty list:
+    "No artists counted this week yet."
+  - **First heard this week**: section head marked with `newSongs`, rows of
+    the songs flagged new (32 pt cover, title in `label` over artists).
+    Tapping plays the new songs from that row. Empty: "No new songs this
+    week."
+  - **When you listened**: section head marked "mostly HH:00" when
+    `peakHour >= 0` (set in capitals by `.textCase`), a slab with 24 `lapis`
+    hour bars (ticks "00", "06", "12", "18") or, when `hours` is empty (under
+    twenty minutes listened), the quiet line "Listen a little longer to see
+    when you listened.".
+  - **Footnote**: "Everything here was counted on this machine, from what the
+    player actually heard. Nothing was uploaded." in `detail` `fg3`, then the
+    `recap` colophon.
+  - The page reads the ledger synchronously in `.task` (and on pull to
+    refresh), shows no body until `hasLoaded` so the empty state never flashes,
+    and keeps the Reveal order (head 0, sections 1-4). Its rows are private to
+    `RecapView.swift`; no shared row component was added.
 - **Library** (`LibraryView.swift`, provider sections and own stack in
   pass 4, YouTube Music added in the pass 5 follow-up, history and playlists
   in pass 6, downloads in pass 7): the page lives in its
@@ -675,19 +823,23 @@ Library, Settings, Search and Radio.
   title in `hero` with the like plaque beside it when the track's provider is
   signed in (see "Now Playing like toggle (pass 5)" below), artists, album,
   a row of small `line` plaques under the words ("Lyrics" with
-  `quote.bubble`, "Add to playlist" with `text.badge.plus`, and since pass 7
-  the download control for the current track; see "Now Playing lyrics
-  (pass 6)", "Add to playlist (pass 6)" and "Downloads (pass 7)" below),
-  `SeekBar` (elapsed + remaining), transport
+  `quote.bubble`, "Add to playlist" with `text.badge.plus`, since pass 8
+  "Start radio" for YouTube Music tracks, and since pass 7 the download
+  control for the current track; see "Now Playing lyrics (pass 6)",
+  "Add to playlist (pass 6)", "Downloads (pass 7)" and "Now Playing queue and
+  radio (pass 8)" below), `SeekBar` (elapsed + remaining), transport
   (shuffle, previous, gold play/pause 64, next, repeat cycling off → all →
   one), hairline, stop-after-current chip, volume slider bound with
-  `@Bindable`, then "Up next" with every queue row numbered, the current row
-  highlighted and animated bars, tap calls `playQueueEntry(at:)`, long press
-  on a later row removes it via `removeFromQueue(at:)`. Close chevron in the
-  top bar; empty state ("Nothing playing" / "Choose a track to see it here.")
-  when `env.playback.current == nil`. Its placards and dialogs are drawn inside
-  the cover (see the pass 5 subsection). The top bar is a private
-  `NowPlayingTopBar` reused by the lyrics cover with its own running line.
+  `@Bindable`, then "Up next" with its "Reorder", "Save queue" and "Clear
+  queue" plaques and every queue row numbered, the current row highlighted
+  and animated bars, tap calls `playQueueEntry(at:)`, long press on a later
+  row removes it via `removeFromQueue(at:)`. Close chevron in the top bar;
+  empty state ("Nothing playing" / "Choose a track to see it here.") when
+  `env.playback.current == nil`. Its placards and dialogs are drawn inside
+  the cover (see the pass 5 subsection); since pass 8 it also draws the save
+  queue prompt and presents the queue reorder cover. The top bar is a private
+  `NowPlayingTopBar` reused by the lyrics cover and the queue reorder cover
+  with their own running lines.
 - **PlaylistDetailView** (`PlaylistDetailView.swift`, new in pass 3): a
   playlist or album page pushed inside Home's stack. Inputs: `providerID`,
   `playlistID`, `fallbackTitle`, `fallbackThumbnail` and `isAlbum` (default
@@ -719,6 +871,23 @@ Library, Settings, Search and Radio.
     through `env.providers.provider(for: providerID)`; `provider.playlist(id:)`
     receives the BrowseItem id unchanged (SoundCloud system playlist ids are
     handled by the provider; YouTube `VL` normalization happens there too).
+  - **YouTube Music actions (pass 8).** On a signed-in YouTube playlist
+    (`!isAlbum`), each row whose `track.setVideoID` is present gets the
+    context-menu "Remove from playlist" action; it calls
+    `PlaylistEditor.removeFromPlaylist(playlistID:trackID:setVideoID:)` with
+    the route's playlist id, raises "Removed “Title” from the playlist" and
+    reloads the page silently (the loading slab is not flashed), or raises
+    "Could not remove “Title”" with `ProviderActionCopy.message`. On a
+    signed-in YouTube album (`isAlbum`), the action row beside "Play all"
+    gains a small "Save album" (`heart`, `.line`) plaque that becomes "Saved"
+    (`heart.fill`, `.on`) after saving; the initial saved state is read
+    best-effort from `provider.library().albums` (normalizing a leading "VL"
+    on both ids). Tapping toggles `AlbumSaver.setAlbumSaved(albumID:
+    playlistID, saved:)` with a working seal while in flight, raising "Saved
+    to library" or "Removed from your library" on success and "Could not save
+    the album" / "Could not remove the album" on failure. The action row uses
+    `ViewThatFits` so Play all and Save album fold to a column at large
+    Dynamic Type sizes.
 - **ArtistDetailView** (`ArtistDetailView.swift`, new in pass 3): an artist
   page pushed inside Home's stack. Inputs: `providerID`, `artistID`,
   `fallbackName`, `fallbackThumbnail`, `onOpen: (BrowseItem) -> Void`.
@@ -966,8 +1135,9 @@ Library, Settings, Search and Radio.
   results as a queue or a slab of `LithicBrowseCard`s in an adaptive grid that
   push album, artist and playlist pages inside Search's own `NavigationStack`;
   both kinds page in more at the end. States, copy and behaviour are under
-  "Search over SoundCloud (pass 2)", "Search source switch (pass 3)" and
-  "Search kind filters (pass 7)" below.
+  "Search over SoundCloud (pass 2)", "Search source switch (pass 3)",
+  "Search kind filters (pass 7)" and "Search recents, suggestions and links
+  (pass 8)" below.
 - **Radio** (`RadioView.swift`, real in pass 5): page head ("Radio", "Live
   stations from the Radio Browser directory.", facts `Stations NN` and
   `Source Radio Browser`), an enabled `LithicSearchField` ("Search stations"),
@@ -1253,6 +1423,180 @@ the active provider).
   narrow screens and at large Dynamic Type sizes. The seal holds still under
   reduced motion; every control keeps its 44 pt target. Lyrics and Add to
   playlist behave as before.
+
+### Search recents, suggestions and links (pass 8)
+
+- **Recent searches.** While the field is empty and the source is available,
+  `SearchRecents.load(from: env.settings)` (up to 8) replaces the invitation
+  with a "Recent searches" section: a custom ruled head (section title, vein
+  hairline, a quiet small "Clear" plaque with `xmark` labelled "Clear recent
+  searches") over a `LithicSlab(inset: 0)` of `RecentSearchRow`s. Each row
+  has a `clock` glyph and the query in `row` (tapping runs the search again
+  and moves it to the front) and a separate 44 pt `xmark` remove button
+  ("Remove <query> from recent searches") that rewrites the stored array
+  through `SearchRecents.key`. "Clear" calls `SearchRecents.clear(in:)`.
+  With no recents the pass 2 invitation `EmptyState` stays. The list reloads
+  on appear, when the query empties and after every change.
+- **YouTube Music suggestions.** While typing with the source on YouTube
+  Music, a 200 ms debounce asks `(provider as? any Suggesting)?.suggest(query)`
+  (cancelled on every edit, a generation guard drops late answers and a
+  query/provider check keeps suggestions truthful). The results are trimmed,
+  deduped case-insensitively and capped at 6. They show only while a search
+  is in flight (`isSearching`), as a "Suggestions" section with a count mark
+  over `SuggestionRow`s (`magnifyingglass`, the words in `row`, an
+  `arrow.up.left` at the far edge; 56 pt rows). Tapping one runs it as a
+  search at once and records it in the recents. Suggestions are cleared when
+  results land, on submit, on an empty query, on a link-looking query and on
+  a source change to anything but YouTube Music. SoundCloud and other
+  sources never ask for suggestions.
+- **Pasted links.** On the keyboard's Search key (or "Try again"), the
+  trimmed text is offered to `LinkParser.parseYouTube` and then
+  `LinkParser.parseSpotify`:
+  - `.playlist(id:rawID:watch:)` pushes
+    `BrowseRoute.playlist(provider: .youtube, id: link.id, title: "Playlist",
+    thumbnailURL: nil, isAlbum: false)` inside Search's stack (clearing the
+    field and returning to idle behind it), except a watch link whose raw id
+    starts with "RD" and not "RDCLAK", which falls through to a normal search
+    as the desktop does.
+  - `.track(videoID:)` shows a `LithicLoadSlab` "Opening link" / "Looking up
+    this video on YouTube Music.", resolves `provider.track(id:)`, plays the
+    track as a queue and clears the field; a failure shows the error slab
+    "Could not open the link" with the provider message and "Try again".
+  - `parseSpotify` `.item` shows the inline notice slab "Spotify isn't
+    available on this iPhone." (`info.circle` in lapis). A clearly link-shaped
+    input that neither parser accepts (a URL with `://`, a `spotify:` URI, or a
+    YouTube/Spotify host) shows the parser's failure message in the same
+    notice slab, preferring the Spotify message when the text is Spotify-shaped.
+  - Plain text (both parsers answer `not-link`, and the text is not shaped
+    like a URL) searches normally and is recorded with
+    `SearchRecents.record(_:in:)` (which returns the updated list); this
+    includes ordinary queries with a colon. While a link-looking string is
+    merely typed or pasted, the debounced search is skipped and the notice
+    reads "Tap Search to open this link." so a pasted URL never runs as words.
+    Links are never recorded.
+  - All existing provider/kind chips, paging, states, generation guards,
+    `.lithicPaperBackground()` and Search's `NavigationStack` are unchanged.
+
+### Now Playing queue and radio (pass 8)
+
+- **Queue actions.** When the queue is non-empty, `NowPlayingQueueSection`
+  draws a row under "Up next" with three small plaques: "Reorder" (`line`,
+  `arrow.up.arrow.down`, VoiceOver "Reorder queue"), "Save queue" (`line`,
+  `text.badge.plus`, VoiceOver "Save queue as playlist") and "Clear queue"
+  (`dangerLine`, `trash`). `ViewThatFits` keeps them on one line when they
+  fit, then two rows, then a column. "Clear queue" raises a Lithic confirm
+  ("Clear queue?" / "Every song in the queue is removed and playback stops."
+  / Cancel + danger "Clear queue"); confirming calls
+  `env.playback.clearQueue()`, gives a selection haptic and raises the
+  placard "Queue cleared" (the cover falls to its "Nothing playing" empty
+  state once the current track clears).
+- **Save queue as playlist.** "Save queue" raises `LithicPromptDialogView`
+  over the cover ("Save queue as playlist" / "Name the playlist. Every song in
+  the queue is saved in order." / placeholder "Playlist title" / "Save",
+  initial text "Queue"). Confirming calls
+  `QueuePlaylistSaver.save(tracks: queue.map(\.track), title: title,
+  provider: env.providers.provider(for: .youtube), signedIn:
+  env.youtubeAuth.isSignedIn, playlists: env.playlists)`. The placard reads
+  "Saved “Title” on this iPhone" for a device playlist and "Saved “Title” to
+  <destination>" for a YouTube Music playlist; a failure raises "Could not
+  save the queue" with `ProviderActionCopy.message` (including
+  `QueuePlaylistError.emptyQueue`'s "There is nothing in the queue to save."
+  and `PlaylistEditError`'s copy). The prompt is drawn in Now Playing's own
+  overlay ZStack (it sits outside RootView's overlay centre) with the same
+  dialog animation and `.id(prompt.id)`.
+- **Queue reorder cover.** "Reorder" presents `QueueReorderView` as a
+  full-screen cover over Now Playing: paper and registration sheet,
+  `NowPlayingTopBar` with running line "Queue", gloss 音楽 and close label
+  "Close queue order", the kicker "Edit order" over "Up next" with an `on`
+  small "Done" plaque, the hint "Drag a song by its handle to move it. The
+  queue updates straight away.", and a transparent `List` in edit mode
+  (`.listStyle(.plain)`, `.scrollContentBackground(.hidden)`,
+  `.environment(\.editMode, $editMode)`) of `ReorderQueueRow`s (ordinal or
+  moving bars, title over artists, duration, vein hairline). `.onMove`
+  converts the insertion offset to the final index (`destination > from ?
+  destination - 1 : destination`) and calls
+  `env.playback.moveInQueue(from:to:)`; the local array moves at once and
+  syncs from `env.playback.queue` if playback changes the queue meanwhile.
+  With no rows it shows `EmptyState` "Nothing queued" / "Play something and
+  the next tracks show here.".
+- **Start radio.** For a YouTube Music track whose provider conforms to
+  `RadioStarter` (`TrackRadioAction.canStart`), Now Playing's action row
+  gains a `line` small "Start radio" plaque (`dot.radiowaves.left.and.right`,
+  hint "Starts a radio station from this song"). The same check adds "Start
+  radio" to every `LithicTrackRow` context menu after Add to queue. Tapping
+  calls `RadioStarter.startRadio(trackID:)`; the Now Playing plaque shows a
+  working seal while the request runs (other radio taps wait). A non-empty
+  answer starts a new context queue (`env.playback.play(tracks:startingAt:)`)
+  and raises "Radio started"; an empty answer raises "Could not start radio" /
+  "YouTube Music did not return any tracks for “Title”."; a failure raises
+  "Could not start radio" with `ProviderActionCopy.message`. The action row's
+  `ViewThatFits` now folds Lyrics / Add to playlist / Start radio / Download
+  into two rows and then a column.
+
+### Karaoke lyrics (pass 8)
+
+- **Word by word.** `NowPlayingLyricsView` prepares `LyricsKaraoke.prepare(
+  lines:)` once when the lyrics land and keeps the `KaraokeLine`s by line
+  index. `SyncedLyricsView` reads `lyrics_word_by_word` (absent means on) and
+  passes the active line's `KaraokeLine` to `LyricLineButton`. The active line
+  renders `KaraokeLineView` when the setting is on and the line has words:
+  it reads `env.playback.position` itself (only the active line re-renders on
+  each tick), wraps centred in `KaraokeFlowLayout` (a custom `Layout` that
+  measures each word, breaks at the proposed width with `spaceBefore` word
+  spacing, centres each line and places right-to-left when `KaraokeLine.rtl`
+  is true) and draws each word as `KaraokeWordView`: unsung words in `fg2`,
+  the sung portion in `sel` clipped from the left edge by
+  `LyricsKaraoke.progress(word:positionMS:)`. With motion reduced a started
+  word is highlighted in full instead of partially wiped. Inactive lines keep
+  the existing `proof` text; with the setting off the active line is whole in
+  `fg`. The existing blade, seek-on-tap, scroll-to-active, VoiceOver labels
+  and current-line value are unchanged; the karaoke flow is hidden from
+  VoiceOver because the button already reads the whole line.
+- **Romanized captions.** When `LyricsLine.romanized` is non-nil and non-empty
+  (the lyrics service only fills it when `lyrics_romanize` is on), a `caption`
+  in `fg3` sits under the main line in both synced and plain lyrics. In synced
+  lyrics it is part of the line button and included in the spoken label after
+  a comma; in plain lyrics it sits under each `proof` line.
+
+### YouTube Music playlist and album actions (pass 8)
+
+- **Remove from playlist.** In `PlaylistDetailView`, a signed-in YouTube
+  playlist (`providerID == .youtube`, `env.youtubeAuth.isSignedIn`,
+  `!isAlbum`) whose provider conforms to `PlaylistEditor` passes
+  `onRemoveFromPlaylist` to rows that carry a non-empty `track.setVideoID`.
+  The action calls `removeFromPlaylist(playlistID:trackID:setVideoID:)` with
+  the route's playlist id, guards against a second tap on the same row,
+  raises "Removed “Title” from the playlist" and reloads the page silently
+  (`provider.playlist(id:)` replaces the loaded phase without the loading
+  slab); a failure raises "Could not remove “Title”" with
+  `ProviderActionCopy.message(for:provider: .youtube)` (so
+  `PlaylistEditError`'s localized copy shows). Rows without a `setVideoID`
+  show no removal item.
+- **Save album.** On a signed-in YouTube album page the action row beside
+  "Play all" shows "Save album" (small `line` plaque, `heart`) or "Saved"
+  (small `on` plaque, `heart.fill`) with a working seal while the call runs.
+  The initial saved state comes best-effort from `provider.library().albums`,
+  matching ids after stripping a leading "VL". Tapping calls
+  `AlbumSaver.setAlbumSaved(albumID: playlistID, saved:)`, flips the state and
+  raises "Saved to library" or "Removed from your library"; a failure keeps
+  the previous state and raises "Could not save the album" / "Could not
+  remove the album" with `ProviderActionCopy.message`. Signed-out and
+  non-YouTube albums show no save plaque.
+- **Track menus.** `LithicTrackRow` adds "Start radio" after Add to queue for
+  YouTube Music tracks whose provider conforms to `RadioStarter`; all existing
+  Play / Play next / Add to queue / download / Add to playlist / Remove from
+  playlist / Delete items are unchanged. The start-radio menu action runs
+  `TrackRadioAction.startFromMenu`, which plays the answer as a new context
+  queue with the "Radio started" placard or explains the failure in a Lithic
+  dialog. The Library's local rows, Search results, playlist pages, artist
+  pages and smart playlists all inherit it where the track is from YouTube
+  Music.
+- **Add to playlist on YouTube Music.** `LithicAddToPlaylistPicker` is
+  extended as described under "Playlist parts": device playlists always,
+  YouTube Music account playlists when signed in with a YouTube track, and
+  "New playlist…" creating on YouTube Music in that case and on the iPhone
+  otherwise. The duplicate-track error is surfaced as "This track is already
+  in the playlist." through `ProviderActionCopy`.
 
 ### Radio (pass 5)
 
@@ -1550,22 +1894,25 @@ ios/Ryotunes/Design/
   LithicTrackRow.swift      slab track row shared by Library, Search, playlists and artists (+ add/remove from playlist actions, pass 6; download menu action, pass 7)
   LithicBrowse.swift        BrowseCopy, LithicOrdinal, provider mark, browse card (+ fillsWidth, pass 7) + style, browse shelf (pass 3; libraryProviders pass 4, YouTube Music added in the pass 5 follow-up)
   LithicDetail.swift        detail bar, detail head, loading slab, error slab (pass 3)
-  LithicPlaylists.swift     PlaylistCopy, LithicPromptModel + LithicPromptDialogView, LithicAddToPlaylistPicker (pass 6)
+  LithicPlaylists.swift     PlaylistCopy, LithicPromptModel + LithicPromptDialogView, LithicAddToPlaylistPicker (pass 6; YouTube Music playlists + new-playlist rules pass 8)
   LithicDownloads.swift     DownloadCopy size and summary formatting (pass 7)
+  LithicInsights.swift      InsightCopy, LithicBarChart, LithicChartAxis (pass 8)
   LithicPaper.swift         LithicPaperBackground + lithicPaperBackground() for pages inside a NavigationStack (pass 3)
 ios/Ryotunes/UI/
   RootView.swift            LithicPlace, RootView, MastheadBar, LithicBottomBar
-  HomeView.swift            HomeView (provider shelves, NavigationStack), HomeNowPlayingCard
-  BrowseRoute.swift         BrowseRoute (playlist/album, artist; localPlaylist + smartPlaylist pass 6) + BrowseDestinationView shared by Home's and Library's stacks (pass 4, extended pass 6)
-  PlaylistDetailView.swift  PlaylistDetailView (playlist and album pages)
+  HomeView.swift            HomeView (provider shelves, Jump back in, Picked for you, Your listening, NavigationStack), HomeNowPlayingCard
+  BrowseRoute.swift         BrowseRoute (playlist/album, artist; localPlaylist + smartPlaylist pass 6; recap pass 8) + BrowseDestinationView shared by Home's, Search's and Library's stacks (pass 4, extended pass 6 and pass 8)
+  PlaylistDetailView.swift  PlaylistDetailView (playlist and album pages; YouTube remove-from-playlist and Save album pass 8)
   ArtistDetailView.swift    ArtistDetailView (top songs, album and playlist shelves)
+  RecapView.swift           RecapView, RecapSongRow, RecapArtistRow, RecapHeardRow (pass 8)
+  PlaylistActions.swift     ProviderActionCopy, TrackRadioAction (pass 8)
   LocalPlaylistDetailView.swift  LocalPlaylistDetailView, ReorderTrackRow (device playlist page: play, reorder, rename, delete; pass 6)
   SmartPlaylistView.swift   SmartPlaylistInfo, SmartPlaylistCatalog, SmartPlaylistView (On Repeat / Recently Played / Rediscover; pass 6)
   LibraryView.swift         LibraryView (local music, Downloads, Recently played, Playlists, SoundCloud/TIDAL/YouTube Music sections, NavigationStack), PlaylistCardShelf, LibraryPlaylistCard, DownloadedTrackRow, import/delete flows
-  NowPlayingView.swift      NowPlayingView and its private sections (like plaque pass 5; lyrics cover, synced/plain lyrics, action row pass 6; download control pass 7)
+  NowPlayingView.swift      NowPlayingView and its private sections (like plaque pass 5; lyrics cover, synced/plain lyrics, action row pass 6; download control pass 7; queue actions/reorder cover, start radio, karaoke + romanized lyrics pass 8)
   MiniPlayerBar.swift       MiniPlayerBar
   SettingsView.swift        SettingsView, SettingsPlaybackSection, SettingsEqualizerSection, EqualizerBandRow, EqualizerFormat, SettingsLibrarySection, SettingsSoundCloudSection, SettingsTidalSection, SettingsYouTubeSection, TidalDeviceCodePanel
-  SearchView.swift          SearchView (source and kind chips, track rows and browse-card grid, NavigationStack), SearchSpecStrip
+  SearchView.swift          SearchView (source and kind chips, track rows and browse-card grid, recent searches, suggestions, link handling, NavigationStack), SearchSpecStrip, RecentSearchRow, SuggestionRow
   RadioView.swift           RadioView (top stations, station search, StationRow; pass 5)
 ios/DESIGN.md               this file
 ```
@@ -2251,3 +2598,145 @@ third-party packages. Points to watch on the first macOS build:
   code changed: `LithicSlider` (optional `step`/`valueText` with defaults),
   `LithicBrowseCard` (`fillsWidth` default false), `LithicTrackRow` (download
   menu action and overlay environment), plus the new `LithicDownloads.swift`.
+
+### Pass 8 risks (written without a compiler)
+
+- **Parallel-lane APIs.** The pass 8 UI was written against the contract in
+  `ios/ARCHITECTURE.md`: `LinkParser.parseYouTube` / `parseSpotify` and
+  `YouTubeLink` / `SpotifyLink` (`Core/Providers/Links.swift`),
+  `SearchRecents.load` / `record` / `clear` and `SearchRecents.key`,
+  `PickedForYou.rank(items:recentTracks:topArtists:now:)`,
+  `HistoryStore.listeningDays(days:now:)` / `listeningStats(now:)` /
+  `weekRecap(now:)` and the `Core/Models/Insights.swift` structs,
+  `PlaybackController.clearQueue()` / `moveInQueue(from:to:)`,
+  `QueuePlaylistSaver.save(tracks:title:provider:signedIn:playlists:)` and
+  `QueuePlaylistError`, `PlaylistEditor` / `AlbumSaver` / `RadioStarter` /
+  `Suggesting`, `PlaylistEditError`, `Track.setVideoID`,
+  `LyricsKaraoke.prepare` / `progress`, `KaraokeLine` / `KaraokeWord` and
+  `LyricsLine.romanized`. Any rename in those lanes must be mirrored in
+  `SearchView`, `HomeView`, `RecapView`, `NowPlayingView`,
+  `PlaylistDetailView`, `LithicPlaylists`, `LithicTrackRow` and
+  `UI/PlaylistActions.swift`.
+- **Recent searches and suggestions lifecycle.** `SearchView` records recents
+  only on an explicit submit or a tapped recent/suggestion (typing does not
+  spam the list). The per-row remove rewrites the JSON array through
+  `SearchRecents.key` with `SettingsStore.set`; `SearchRecents.clear` clears
+  all. Suggestions debounce at 200 ms, are cancelled on every edit and on
+  source change, are gated by a generation counter and `trimmedQuery ==
+  trimmed`, and show only while `isSearching` (so the old results under the
+  searching line do not jump when suggestions arrive). Check in the simulator
+  that (1) typing on YouTube shows up to six suggestions and tapping one
+  searches and records it; (2) switching to SoundCloud clears them and makes
+  no suggest call; (3) results landing clears them; (4) a suggestion arriving
+  after the query changed is dropped.
+- **Link handling.** A pasted link is not searched as words while debounced:
+  `looksLikeLink` treats any non-`not-link` parser answer as a link and shows
+  "Tap Search to open this link." until the Search key runs `handleSubmit`.
+  `parseYouTube` is checked first, then `parseSpotify`; a Spotify URL's
+  YouTube failure is `host` (not `not-link`), so the Spotify check happens
+  before showing the YouTube failure, and a Spotify-specific non-host failure
+  message is preferred. The `watch && rawID.hasPrefix("RD") &&
+  !rawID.hasPrefix("RDCLAK")` fallback searches normally and is recorded.
+  `.playlist` clears the field and returns Search to idle behind the pushed
+  playlist page; `.track` shows the "Opening link" slab, plays on success and
+  shows "Could not open the link" on failure. Check the "Try again" plaque
+  after a failed track lookup re-parses the link (the field still holds it).
+- **Home insights freshness and ranking.** History reads are synchronous on
+  the main actor in `refreshInsights` (`.task`, pull to refresh,
+  `.onChange(of: path)`), and `pickedItems` is state recomputed in
+  `refreshInsights` and `.onChange(of: providerStates)` (not a computed
+  property, so `PickedForYou.rank` does not run on every playback tick).
+  `Jump back in` hides when there are no recent tracks; local recent
+  snapshots are filtered against `env.library.tracks`, and tapping a local
+  card plays the library copy directly because local files have no provider.
+  Section marks include the optional personal shelves and "Your listening"
+  in `sectionTotal`; check they recount when plays first appear, when the
+  provider shelves land and when Jump back in/Picked for you vanish. Home's
+  `.onChange(of: providerStates)` requires the state dictionary to be
+  Equatable (it is: `ProviderHomeState` and `ProviderID` are). If the history
+  lane changes `PickedForYou.rank`'s labels or defaults, mirror the call.
+- **Recap page.** `RecapView` reads `env.history.weekRecap()` synchronously in
+  `.task` and on pull to refresh; `hasLoaded` keeps the empty state from
+  flashing before the read. With `have == false` only the empty state shows;
+  with `have == true` all five sections stay visible and empty lists get
+  honest lines ("No songs counted this week yet.", "No artists counted this
+  week yet.", "No new songs this week.", "Listen a little longer to see when
+  you listened."). `hours` is empty under twenty minutes even when `have` is
+  true, so the last line matters. The "mostly HH:00" mark is typed lowercase
+  and set in capitals by `LithicSectionHead`'s `.textCase`; the "New" badge
+  uses `container` and a faint `sel` stroke. Day labels parse "yyyy-MM-dd"
+  with the current calendar/timezone; check around midnight and in non-US
+  locales that the weekday letters and "Today" align with the ledger's local
+  days.
+- **Queue reorder cover and prompt.** The reorder cover nests a third
+  `.fullScreenCover` on Now Playing (alongside lyrics and add-to-playlist).
+  Its `List` lives in edit mode from the start, with
+  `.scrollContentBackground(.hidden)` over the paper, and `.onMove` converts
+  the insertion offset to the final index before calling `moveInQueue`.
+  Check in the simulator that (1) the grips appear at the trailing edge and
+  do not cover the duration (the same risk as the Library's reorder list);
+  (2) dragging updates the queue immediately and `rows` does not fight the
+  `.onChange(of: env.playback.queue)` sync; (3) moving the current row keeps
+  it current; (4) "Done" closes the cover and the queue underneath matches.
+  The save prompt is drawn in Now Playing's local overlay ZStack with
+  `LithicPromptDialogView`; check the keyboard does not cover the panel at the
+  smallest screen size (same risk as the Library's prompt). "Clear queue"
+  uses the local overlay centre; after confirming, the current track clears
+  and Now Playing falls to its empty state while the placard is still drawn.
+- **Karaoke flow layout.** `KaraokeFlowLayout` is a custom `Layout` written
+  without a compiler: it measures each word with `.unspecified`, wraps using
+  `wordSpacing` for `spaceBefore` words, centres each line, places RTL lines
+  from the right and proposes each word its measured size. The active line's
+  karaoke view reads `env.playback.position` itself so only that child
+  re-renders on each tick; `LyricsKaraoke.progress` returns 0 before a word's
+  start and 1 after its end. Under reduced motion a word with progress > 0 is
+  fully highlighted (no partial wipe). Check in the simulator that (1) Latin
+  lines wrap centred with spaces and no leading space at a wrapped line;
+  (2) CJK lines run tight and wrap per word without gaps; (3) an RTL line
+  reads right-to-left and stays centred; (4) the clipped `sel` overlay lines
+  up with the base text at every Dynamic Type size (both texts use
+  `.lithicType(.section)`); (5) switching "Word by word" off in Settings and
+  reopening lyrics shows the whole active line in `fg`. `LyricsKaraoke.prepare`
+  is called on every lyrics load; if its `KaraokeLine` fields or
+  `LyricsKaraoke.progress` labels differ, `KaraokeLineView` is the only place
+  to update.
+- **Playlist and album writes.** Remove-from-playlist is offered only when
+  `track.setVideoID` is non-empty; tracks parsed without it show no item.
+  `PlaylistEditor.removeFromPlaylist` receives the route's `playlistID`
+  (the provider strips a leading "VL"); a success reloads silently and a
+  failure keeps the row and raises the dialog. The save-album initial state
+  compares ids after stripping a leading "VL"; `provider.library()` can be
+  slow, so it runs in its own task after the page loads and a failure leaves
+  the plaque unsaved. Check that a signed-out YouTube page shows neither the
+  remove item nor the save plaque, and that a SoundCloud/TIDAL/local page is
+  unchanged. `ProviderActionCopy.message` checks `ProviderError` first, then
+  `LocalizedError.errorDescription`, so `PlaylistEditError`,
+  `QueuePlaylistError` and `PlaylistStoreError` surface their exact copy.
+- **Add-to-playlist on YouTube.** The YouTube playlist block shows only for a
+  YouTube track while signed in with a `PlaylistEditor`; a SoundCloud, TIDAL,
+  local or radio track still sees device playlists only, and a signed-out
+  YouTube track keeps the device picker. YouTube rows are `BrowseItem`s from
+  `library().playlists`; tapping one calls `addToPlaylist` with the item id
+  and the track's raw video id. "New playlist…" creates on YouTube Music for
+  a YouTube track and on the iPhone otherwise; a create success followed by
+  an add failure reports that the playlist was created but the song could not
+  be added and reloads the YouTube list. Check the loading/failed/empty
+  states of the YouTube block and that the Library's picker (`onDismiss`
+  reloads local sections) still updates playlist counts for device adds.
+- **SF Symbols added in pass 8.** `calendar`, `play.rectangle`, `info.circle`,
+  `clock`, `arrow.up.left` and `dot.radiowaves.left.and.right` (already used
+  by Radio) are expected in iOS 17; `heart`, `heart.fill`, `arrow.up.arrow.down`,
+  `trash`, `xmark`, `text.badge.plus`, `play.fill` and `checkmark` are already
+  used elsewhere. A missing name renders an empty glyph rather than failing
+  the build.
+- **Untouched behaviour.** Settings (owned by its own pass 8 lane) is not
+  edited here; Search's existing provider/kind chips, paging, states and
+  NavigationStack; Now Playing's artwork, seek, transport, chip, volume, like
+  plaque, lyrics cover layout and add-to-playlist flow; Library's import,
+  delete, provider sections and playlists; ArtistDetailView's layout; and
+  Home's provider shelves, error/empty states and detail pages are unchanged
+  apart from the pass 8 additions above. Shared code changed:
+  `LithicDetailBar` (optional provider), `LithicTrackRow` (Start radio menu
+  item), `LithicAddToPlaylistPicker` (YouTube block and new-playlist rules),
+  `BrowseRoute`/`BrowseDestinationView` (`.recap`), plus the new
+  `LithicInsights.swift`, `UI/PlaylistActions.swift` and `UI/RecapView.swift`.

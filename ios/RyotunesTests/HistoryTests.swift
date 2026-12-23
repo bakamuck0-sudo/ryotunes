@@ -526,4 +526,208 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(PlaybackController.playedThreshold(duration: .nan), 30, accuracy: 1e-12)
         XCTAssertEqual(PlaybackController.playedThreshold(duration: .infinity), 30, accuracy: 1e-12)
     }
+
+    // MARK: - Pass 8: listened_ms, insights, recap
+
+    private func insertPlay(_ track: Track, at when: Date, listenedMs: Int64, db: AppDatabase) throws {
+        let data = try JSONEncoder().encode(track)
+        let songJSON = String(decoding: data, as: UTF8.self)
+        try db.dbQueue.write { database in
+            try database.execute(
+                sql: "INSERT INTO plays (track_id, played_at, song_json, listened_ms) VALUES (?, ?, ?, ?)",
+                arguments: [track.id, Int64(when.timeIntervalSince1970), songJSON, listenedMs]
+            )
+        }
+    }
+
+    private func localDate(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0, _ minute: Int = 0) -> Date {
+        let calendar = Calendar.current
+        let components = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)
+        return calendar.date(from: components)!
+    }
+
+    private func addingDays(_ days: Int, to date: Date) -> Date {
+        Calendar.current.date(byAdding: .day, value: days, to: date)!
+    }
+
+    private func listenedValues(db: AppDatabase) throws -> [Int64] {
+        try db.dbQueue.read { database in
+            let rows = try Row.fetchAll(
+                database,
+                sql: "SELECT listened_ms FROM plays ORDER BY id ASC"
+            )
+            return rows.map { row in
+                let value: Int64 = row["listened_ms"]
+                return value
+            }
+        }
+    }
+
+    func testAddListenMsAccruesOnNewestPlayOnly() throws {
+        let db = try AppDatabase.inMemory()
+        let store = HistoryStore(db: db)
+        let played = track("t:a", title: "A")
+        try insertPlay(played, at: date(1_000), listenedMs: 0, db: db)
+        try insertPlay(played, at: date(2_000), listenedMs: 0, db: db)
+
+        store.addListenMs(trackID: "t:a", ms: 30_000)
+        store.addListenMs(trackID: "t:a", ms: 60_000)
+
+        XCTAssertEqual(try listenedValues(db: db), [0, 90_000])
+        let total: Int64? = try db.dbQueue.read { database in
+            try Int64.fetchOne(database, sql: "SELECT SUM(listened_ms) FROM plays")
+        }
+        XCTAssertEqual(total, 90_000)
+    }
+
+    func testAddListenMsIgnoresNonPositiveAndIneligibleIDs() throws {
+        let db = try AppDatabase.inMemory()
+        let store = HistoryStore(db: db)
+        try insertPlay(track("t:a"), at: date(1_000), listenedMs: 5_000, db: db)
+        try insertPlay(track("RYOTUNES_RADIO:r1"), at: date(1_000), listenedMs: 0, db: db)
+
+        store.addListenMs(trackID: "t:a", ms: 0)
+        store.addListenMs(trackID: "t:a", ms: -100)
+        store.addListenMs(trackID: "", ms: 1_000)
+        store.addListenMs(trackID: "RYOTUNES_RADIO:r1", ms: 1_000)
+        store.addListenMs(trackID: "t:missing", ms: 1_000)
+
+        XCTAssertEqual(try listenedValues(db: db), [5_000, 0])
+    }
+
+    func testListeningDaysBucketsLocalCalendarDays() throws {
+        let db = try AppDatabase.inMemory()
+        let store = HistoryStore(db: db)
+        let now = localDate(2026, 11, 16, 1, 30)
+        let three = Track(id: "t:three", title: "Three", artists: ["A"], duration: 180, source: .youtube)
+        let four = Track(id: "t:four", title: "Four", artists: ["B"], duration: 240, source: .youtube)
+        let noDuration = Track(id: "t:none", title: "None", artists: ["C"], duration: 0, source: .youtube)
+
+        try insertPlay(three, at: now.addingTimeInterval(-3_600), db: db) // today 00:30
+        try insertPlay(four, at: now.addingTimeInterval(-7_200), db: db) // yesterday 23:30
+        try insertPlay(three, at: now.addingTimeInterval(-7_260), db: db) // yesterday
+        try insertPlay(four, at: localDate(2026, 11, 14, 12, 0), db: db)
+        try insertPlay(three, at: localDate(2026, 11, 13, 23, 59), db: db)
+        try insertPlay(noDuration, at: now.addingTimeInterval(-60), db: db)
+
+        let result = store.listeningDays(days: 3, now: now)
+        XCTAssertEqual(result.days, [
+            DailyListening(date: "2026-11-14", plays: 1, knownDurationSeconds: 240),
+            DailyListening(date: "2026-11-15", plays: 2, knownDurationSeconds: 420),
+            DailyListening(date: "2026-11-16", plays: 2, knownDurationSeconds: 180)
+        ])
+
+        let todayOnly = store.listeningDays(days: 0, now: now)
+        XCTAssertEqual(todayOnly.days.count, 1)
+        XCTAssertEqual(todayOnly.days.first?.plays, 2)
+        XCTAssertEqual(store.listeningDays(days: 400, now: now).days.count, 30)
+    }
+
+    func testListeningStatsSummarizesTrailingWeek() throws {
+        let db = try AppDatabase.inMemory()
+        let store = HistoryStore(db: db)
+        let now = localDate(2026, 12, 4, 13, 0)
+        let a = Track(id: "t:a", title: "Alpha", artists: ["One", "Two"], duration: 200, source: .youtube)
+        let b = Track(id: "t:b", title: "Beta", artists: ["One", "Two"], duration: 100, source: .youtube)
+
+        try insertPlay(a, at: now.addingTimeInterval(-86_400), db: db)
+        try insertPlay(b, at: now.addingTimeInterval(-3_600), db: db)
+        try insertPlay(a, at: now.addingTimeInterval(-8 * 86_400), db: db) // outside window
+
+        let stats = store.listeningStats(now: now)
+        XCTAssertEqual(stats.plays, 2)
+        XCTAssertEqual(stats.knownDurationSeconds, 300)
+        XCTAssertEqual(stats.topArtists, [ArtistPlayCount(name: "One, Two", plays: 2)])
+        XCTAssertEqual(stats.topTracks, [
+            TrackPlayCount(title: "Alpha", artists: "One, Two", plays: 1),
+            TrackPlayCount(title: "Beta", artists: "One, Two", plays: 1)
+        ])
+    }
+
+    func testWeekRecapCountsLocalTime() throws {
+        let db = try AppDatabase.inMemory()
+        let store = HistoryStore(db: db)
+        let fixed = localDate(2026, 12, 4, 13, 0)
+        let a = Track(id: "yt-a", title: "Dawn Chorus", artists: ["Kite Assembly"], duration: 180, source: .youtube)
+        let b = Track(id: "yt-b", title: "Night Train", artists: ["Mira North"], duration: 180, source: .youtube)
+        let c = Track(id: "yt-c", title: "Late Set", artists: ["Mira North"], duration: 180, source: .youtube)
+
+        // History before the week: a twenty days back, b eight days back with
+        // three minutes counted; c has never been heard.
+        try insertPlay(a, at: addingDays(-20, to: fixed), db: db)
+        try insertPlay(b, at: addingDays(-8, to: fixed), listenedMs: 180_000, db: db)
+
+        // The week: a twice (400 s + 200 s), c once (40 s), b once (600 s).
+        try insertPlay(a, at: addingDays(-2, to: fixed), listenedMs: 400_000, db: db)
+        try insertPlay(c, at: addingDays(-2, to: fixed), listenedMs: 40_000, db: db)
+        try insertPlay(a, at: fixed, listenedMs: 200_000, db: db)
+        try insertPlay(b, at: fixed, listenedMs: 600_000, db: db)
+
+        // A skipped song: played, not one second heard, no length known.
+        let d = Track(id: "yt-d", title: "Skipped", artists: ["Nobody"], duration: 0, source: .youtube)
+        try insertPlay(d, at: fixed, db: db)
+
+        let recap = store.weekRecap(now: fixed)
+        XCTAssertTrue(recap.have)
+        XCTAssertEqual(recap.totalMs, 1_240_000)
+        XCTAssertEqual(recap.plays, 5)
+        XCTAssertEqual(recap.songCount, 3)
+        XCTAssertEqual(recap.previousMs, 180_000)
+        XCTAssertEqual(recap.songs.map(\.track.id), ["yt-a", "yt-b", "yt-c"])
+        XCTAssertEqual(recap.songs[0].ms, 600_000)
+        XCTAssertEqual(recap.songs[0].plays, 2)
+        XCTAssertFalse(recap.songs[0].new)
+        XCTAssertFalse(recap.songs[1].new)
+        XCTAssertTrue(recap.songs[2].new)
+        XCTAssertEqual(recap.newSongs, 1)
+        XCTAssertEqual(recap.artists.map(\.name), ["Mira North", "Kite Assembly"])
+        XCTAssertEqual(recap.artists[0].ms, 640_000)
+        XCTAssertEqual(recap.artists[0].plays, 2)
+        XCTAssertEqual(recap.artists[0].songs, 2)
+        XCTAssertEqual(recap.artistCount, 2)
+        XCTAssertEqual(recap.busiestDay, 6)
+        XCTAssertEqual(recap.peakHour, 13)
+        XCTAssertEqual(recap.hours.count, 24)
+        XCTAssertEqual(recap.hours[13], 1_240_000)
+        XCTAssertEqual(recap.days.count, 7)
+        XCTAssertEqual(recap.days[4], 440_000)
+        XCTAssertEqual(recap.days[6], 800_000)
+        XCTAssertEqual(recap.firstDate, "2026-11-28")
+        XCTAssertEqual(recap.lastDate, "2026-12-04")
+    }
+
+    func testWeekRecapNeedsAStory() throws {
+        let db = try AppDatabase.inMemory()
+        let store = HistoryStore(db: db)
+        let fixed = localDate(2026, 12, 4, 13, 0)
+        let x = Track(id: "yt-x", title: "Almost", artists: ["Nobody"], duration: 180, source: .youtube)
+        try insertPlay(x, at: fixed, listenedMs: 10_000, db: db)
+
+        let recap = store.weekRecap(now: fixed)
+        XCTAssertFalse(recap.have)
+        XCTAssertEqual(recap.totalMs, 10_000)
+        XCTAssertEqual(recap.plays, 1)
+        XCTAssertEqual(recap.peakHour, -1)
+        XCTAssertEqual(recap.hours, [])
+        XCTAssertEqual(recap.previousMs, -1)
+        XCTAssertEqual(recap.newSongs, 0)
+        XCTAssertEqual(recap.songCount, 1)
+        XCTAssertEqual(recap.busiestDay, 6)
+    }
+
+    func testWeekRecapFallsBackToKnownDurationAndPrefersListenedMs() throws {
+        let db = try AppDatabase.inMemory()
+        let store = HistoryStore(db: db)
+        let fixed = localDate(2026, 12, 4, 13, 0)
+        let old = Track(id: "yt-old", title: "Old", artists: ["A"], duration: 200, source: .youtube)
+        let counted = Track(id: "yt-counted", title: "Counted", artists: ["B"], duration: 200, source: .youtube)
+        try insertPlay(old, at: fixed, listenedMs: 0, db: db)
+        try insertPlay(counted, at: fixed, listenedMs: 10_000, db: db)
+
+        let recap = store.weekRecap(now: fixed)
+        XCTAssertEqual(recap.totalMs, 210_000)
+        XCTAssertEqual(recap.songs.map(\.track.id), ["yt-old", "yt-counted"])
+        XCTAssertEqual(recap.songs[0].ms, 200_000)
+        XCTAssertEqual(recap.songs[1].ms, 10_000)
+    }
 }

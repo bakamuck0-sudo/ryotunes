@@ -19,12 +19,21 @@ struct LyricsLine: Codable, Equatable, Sendable {
     let endTimeMS: Int?
     let text: String
     let words: [LyricsWord]
+    /// Output-only romanized reading of `text`; never persisted in the cache.
+    let romanized: String?
 
-    init(timeMS: Int? = nil, endTimeMS: Int? = nil, text: String, words: [LyricsWord] = []) {
+    init(
+        timeMS: Int? = nil,
+        endTimeMS: Int? = nil,
+        text: String,
+        words: [LyricsWord] = [],
+        romanized: String? = nil
+    ) {
         self.timeMS = timeMS
         self.endTimeMS = endTimeMS
         self.text = text
         self.words = words
+        self.romanized = romanized
     }
 }
 

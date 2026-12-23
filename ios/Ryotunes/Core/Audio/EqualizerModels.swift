@@ -77,17 +77,46 @@ struct EQBand: Codable, Sendable, Equatable {
 
 // MARK: - Preset
 
-/// A named equalizer curve: one of the factory presets (or, on the daemon, a
-/// listener-saved curve).
-struct EqualizerPreset: Sendable, Equatable {
+/// A named equalizer curve: one of the factory presets or a listener-saved
+/// curve. Mirrors Go's `model.EQPreset` JSON shape; `builtin` is encoded only
+/// when true, matching `json:"builtin,omitempty"`.
+struct EqualizerPreset: Sendable, Equatable, Codable {
     let name: String
     let preamp: Double
     let bands: [EQBand]
+    let builtin: Bool
 
-    init(name: String, preamp: Double, bands: [EQBand]) {
+    var isBuiltin: Bool { builtin }
+
+    init(name: String, preamp: Double, bands: [EQBand], builtin: Bool = false) {
         self.name = name
         self.preamp = preamp
         self.bands = bands
+        self.builtin = builtin
+    }
+
+    // MARK: Codable
+
+    private enum CodingKeys: String, CodingKey {
+        case name, builtin, preamp, bands
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.builtin = try container.decodeIfPresent(Bool.self, forKey: .builtin) ?? false
+        self.preamp = try container.decodeIfPresent(Double.self, forKey: .preamp) ?? 0
+        self.bands = try container.decodeIfPresent([EQBand].self, forKey: .bands) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(name, forKey: .name)
+        if builtin {
+            try container.encode(true, forKey: .builtin)
+        }
+        try container.encode(preamp, forKey: .preamp)
+        try container.encode(bands, forKey: .bands)
     }
 }
 
@@ -317,7 +346,8 @@ extension EqualizerSettings {
             EqualizerPreset(
                 name: item.name,
                 preamp: EqualizerDSP.curveHeadroom(bands: item.bands),
-                bands: item.bands
+                bands: item.bands,
+                builtin: true
             )
         }
     }
@@ -342,11 +372,32 @@ extension EqualizerSettings {
 /// raw value back until the next user edit.
 enum EqualizerStorage {
     static let key = "equalizer_json"
+    static let presetsKey = "equalizer_presets_json"
     static let version = 1
 
     private struct Envelope: Codable {
         let version: Int
         let active: EqualizerSettings
+    }
+
+    private struct PresetsEnvelope: Codable {
+        let version: Int
+        let presets: [EqualizerPreset]
+
+        init(version: Int, presets: [EqualizerPreset]) {
+            self.version = version
+            self.presets = presets
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case version, presets
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.version = try container.decode(Int.self, forKey: .version)
+            self.presets = try container.decodeIfPresent([EqualizerPreset].self, forKey: .presets) ?? []
+        }
     }
 
     static func decode(_ raw: String?) -> EqualizerSettings? {
@@ -362,5 +413,86 @@ enum EqualizerStorage {
         let envelope = Envelope(version: version, active: settings.normalized())
         guard let data = try? JSONEncoder().encode(envelope) else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    /// Decodes `equalizer_presets_json`. Missing, corrupt or unsupported-version
+    /// data returns `nil`; valid envelopes normalize user presets the same way
+    /// Go's `normalizeUserPresets` does (trim, reject empty/built-in names,
+    /// clamp preamp/bands, drop duplicates keeping the last in first position).
+    static func decodePresets(_ raw: String?) -> [EqualizerPreset]? {
+        guard let raw, let data = raw.data(using: .utf8) else { return nil }
+        guard let envelope = try? JSONDecoder().decode(PresetsEnvelope.self, from: data),
+              envelope.version == version else {
+            return nil
+        }
+        return normalizeUserPresets(envelope.presets)
+    }
+
+    static func encodePresets(_ presets: [EqualizerPreset]) -> String? {
+        let envelope = PresetsEnvelope(
+            version: version,
+            presets: normalizeUserPresets(presets)
+        )
+        guard let data = try? JSONEncoder().encode(envelope) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func normalizeUserPresets(_ presets: [EqualizerPreset]) -> [EqualizerPreset] {
+        var out: [EqualizerPreset] = []
+        for raw in presets {
+            let name = raw.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty,
+                  !EqualizerSettings.builtInPresets.contains(where: {
+                      $0.name.caseInsensitiveCompare(name) == .orderedSame
+                  }) else {
+                continue
+            }
+            let normalized = EqualizerSettings(
+                enabled: false,
+                preamp: raw.preamp,
+                preset: "",
+                bands: raw.bands
+            ).normalized()
+            let preset = EqualizerPreset(
+                name: name,
+                preamp: normalized.preamp,
+                bands: normalized.bands,
+                builtin: false
+            )
+            if let index = out.firstIndex(where: {
+                $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }) {
+                out[index] = preset
+            } else {
+                out.append(preset)
+            }
+        }
+        return out
+    }
+}
+
+// MARK: - Preset errors
+
+/// Preset/profile errors matching the daemon's user-facing copy.
+enum EqualizerStorageError: Error, LocalizedError, Equatable, Sendable {
+    case presetNameEmpty
+    case builtinPreset(String)
+    case presetNotFound(String)
+    case presetsUnsupported
+    case profileInvalid(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .presetNameEmpty:
+            return "Equalizer preset name cannot be empty."
+        case .builtinPreset(let name):
+            return "Equalizer preset “\(name)” is built in and cannot be changed."
+        case .presetNotFound(let name):
+            return "Equalizer preset “\(name)” was not found."
+        case .presetsUnsupported:
+            return "Stored equalizer preset data is unsupported and was left untouched."
+        case .profileInvalid(let message):
+            return message
+        }
     }
 }

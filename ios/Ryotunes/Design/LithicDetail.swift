@@ -5,14 +5,23 @@ import Foundation
 
 /// The small head over a pushed detail page: a 44 pt back chevron, the sheet's
 /// running line ("Ryotunes / Playlist"), and the provider's brand mark at the
-/// far edge. The system navigation bar is hidden on these pages; this bar is
+/// far edge (omitted when the page belongs to no single provider, as on the
+/// Recap). The system navigation bar is hidden on these pages; this bar is
 /// their only chrome, so the masthead and bottom navigation stay untouched.
 struct LithicDetailBar: View {
     let section: String
-    let provider: ProviderID
+    let provider: ProviderID?
     let onBack: () -> Void
 
     @Environment(\.lithicTheme) private var theme
+
+    /// `provider` is optional so a page that belongs to no single source (the
+    /// Recap) can wear the same bar without a provider mark.
+    init(section: String, provider: ProviderID? = nil, onBack: @escaping () -> Void) {
+        self.section = section
+        self.provider = provider
+        self.onBack = onBack
+    }
 
     var body: some View {
         HStack(spacing: 4) {
@@ -35,7 +44,9 @@ struct LithicDetailBar: View {
 
             Spacer(minLength: 4)
 
-            LithicProviderMark(provider: provider)
+            if let provider {
+                LithicProviderMark(provider: provider)
+            }
         }
         .frame(minHeight: 44)
     }

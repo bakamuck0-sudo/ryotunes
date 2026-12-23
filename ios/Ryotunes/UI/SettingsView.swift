@@ -1,13 +1,19 @@
 import SwiftUI
 import UIKit
 
-/// Settings: only what is real. Volume bound to the playback controller, the
-/// five-band equalizer, the SoundCloud, TIDAL and YouTube Music accounts, the
-/// library's actual counts and downloads, and the app's own facts with a
-/// colophon in the Lithic voice. No switches that do nothing.
+/// Settings: only what is real. Volume, autoplay and lyrics bound to the
+/// playback and settings stores, the parametric equalizer with saved presets
+/// and profile import/export, the SoundCloud, TIDAL and YouTube Music
+/// accounts, the library's actual counts and downloads, and the app's own
+/// facts with a colophon in the Lithic voice. No switches that do nothing.
 struct SettingsView: View {
     @Environment(AppEnvironment.self) private var env
+    @Environment(LithicOverlayCenter.self) private var overlays
     @Environment(\.lithicTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var savePresetPrompt: EqualizerSavePrompt?
+    @State private var showImportProfile = false
 
     private var version: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.0"
@@ -19,7 +25,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 0) {
                 LithicPageHead(
                     title: "Settings",
-                    lead: "How Ryotunes plays, your equalizer, your SoundCloud, TIDAL and YouTube Music accounts, what it keeps on this iPhone, and which Ryotunes this is.",
+                    lead: "How Ryotunes plays, lyrics, the equalizer, your SoundCloud, TIDAL and YouTube Music accounts, what it keeps on this iPhone, and which Ryotunes this is.",
                     facts: [
                         SpecFact(label: "Version", value: version),
                         SpecFact(label: "Songs", value: TimeFormat.count(tracks.count))
@@ -29,7 +35,7 @@ struct SettingsView: View {
 
                 // MARK: Playback
 
-                LithicSectionHead(title: "Playback", mark: "01 / 07")
+                LithicSectionHead(title: "Playback", mark: "01 / 08")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(1)
                 LithicSlab {
@@ -38,27 +44,39 @@ struct SettingsView: View {
                 .padding(.top, LithicMetrics.sectionTitleGap)
                 .lithicReveal(1)
 
-                // MARK: Equalizer
+                // MARK: Lyrics
 
-                LithicSectionHead(title: "Equalizer", mark: "02 / 07")
+                LithicSectionHead(title: "Lyrics", mark: "02 / 08")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(2)
-                SettingsEqualizerSection()
+                SettingsLyricsSection()
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(2)
+
+                // MARK: Equalizer
+
+                LithicSectionHead(title: "Equalizer", mark: "03 / 08")
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(3)
+                SettingsEqualizerSection(
+                    onSavePreset: { presentSavePreset() },
+                    onImportProfile: { showImportProfile = true }
+                )
+                .padding(.top, LithicMetrics.sectionTitleGap)
+                .lithicReveal(3)
 
                 // MARK: SoundCloud
 
-                LithicSectionHead(title: "SoundCloud", mark: "03 / 07")
+                LithicSectionHead(title: "SoundCloud", mark: "04 / 08")
                     .padding(.top, LithicMetrics.headerBottom)
-                    .lithicReveal(3)
+                    .lithicReveal(4)
                 SettingsSoundCloudSection()
                     .padding(.top, LithicMetrics.sectionTitleGap)
-                    .lithicReveal(3)
+                    .lithicReveal(4)
 
                 // MARK: TIDAL
 
-                LithicSectionHead(title: "TIDAL", mark: "04 / 07")
+                LithicSectionHead(title: "TIDAL", mark: "05 / 08")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 SettingsTidalSection()
@@ -67,7 +85,7 @@ struct SettingsView: View {
 
                 // MARK: YouTube Music
 
-                LithicSectionHead(title: "YouTube Music", mark: "05 / 07")
+                LithicSectionHead(title: "YouTube Music", mark: "06 / 08")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 SettingsYouTubeSection()
@@ -76,7 +94,7 @@ struct SettingsView: View {
 
                 // MARK: Library
 
-                LithicSectionHead(title: "Library", mark: "06 / 07")
+                LithicSectionHead(title: "Library", mark: "07 / 08")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 SettingsLibrarySection(tracks: tracks)
@@ -85,7 +103,7 @@ struct SettingsView: View {
 
                 // MARK: About
 
-                LithicSectionHead(title: "About", mark: "07 / 07")
+                LithicSectionHead(title: "About", mark: "08 / 08")
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(4)
                 LithicSlab {
@@ -117,11 +135,48 @@ struct SettingsView: View {
             .padding(.top, 8)
             .padding(.bottom, LithicMetrics.pageInset)
         }
+        .overlay {
+            ZStack {
+                if let prompt = savePresetPrompt {
+                    EqualizerSavePromptView(prompt: prompt, onDismiss: { savePresetPrompt = nil })
+                        .id(prompt.id)
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : LithicMotion.dialogInAnimation, value: savePresetPrompt?.id)
+        }
+        .fullScreenCover(isPresented: $showImportProfile) {
+            EqualizerImportSheet(onImported: { parsed in
+                overlays.showPlacard(EqualizerCopy.importMessage(parsed))
+                LithicHaptics.select()
+            })
+            .environment(env)
+            .environment(\.lithicTheme, theme)
+        }
+    }
+
+    // MARK: Actions
+
+    @MainActor
+    private func presentSavePreset() {
+        let equalizer = env.equalizer
+        let overlayCenter = overlays
+        savePresetPrompt = EqualizerSavePrompt(
+            onSave: { name in
+                try equalizer.savePreset(named: name)
+            },
+            onSaved: {
+                overlayCenter.showPlacard("Preset saved")
+                LithicHaptics.select()
+            }
+        )
     }
 }
 
-/// Volume, bound straight to `PlaybackController.volume` (0...1, persisted by
-/// the controller). The percentage in `label` uses tabular figures.
+/// Volume and autoplay, bound straight to `PlaybackController`: volume is
+/// 0...1 (persisted by the controller) and the percentage in `label` uses
+/// tabular figures; autoplay persists the `autoplay` setting and keeps the
+/// queue going with similar songs at its end.
 private struct SettingsPlaybackSection: View {
     @Bindable var playback: PlaybackController
 
@@ -138,216 +193,80 @@ private struct SettingsPlaybackSection: View {
                 LithicText(percentText, role: .label, color: theme.colors.fg2)
             }
             LithicSlider(value: $playback.volume, label: "Volume")
+            LithicHairline(color: theme.colors.vein)
+            LithicSettingRow(
+                title: "Autoplay",
+                detail: "Keep playing similar songs when the queue ends"
+            ) {
+                Toggle("Autoplay", isOn: $playback.autoplayEnabled)
+                    .labelsHidden()
+                    .toggleStyle(LithicToggleStyle())
+                    .accessibilityLabel(Text("Autoplay"))
+                    .accessibilityHint(Text("Keep playing similar songs when the queue ends"))
+            }
         }
     }
 }
 
-/// The five-band equalizer: an enable toggle, the ten built-in presets as a
-/// horizontal chip run, one slider per band (60 Hz to 12 kHz, -12...12 dB in
-/// half-step moves) with its live gain readout, the preamp readout computed by
-/// the active preset, and Reset back to flat. Every edit goes straight to
-/// `EqualizerController`, so the sound changes while the thumb moves and the
-/// choice is persisted. The caption says honestly where the equalizer applies:
-/// local files and progressive streams, while HLS streams play flat on iOS 17.
-private struct SettingsEqualizerSection: View {
+/// The lyrics switches: romanized readings under each line when the lyrics
+/// service can supply them (off by default) and word-by-word highlighting in
+/// Now Playing (on by default; words are estimated when the lyrics only time
+/// each line). Both persist immediately in the settings table.
+private struct SettingsLyricsSection: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
-
-    private var settings: EqualizerSettings {
-        env.equalizer.settings
-    }
-
-    private var bands: [EQBand] {
-        Array(settings.bands.prefix(5))
-    }
-
-    private var enabledBinding: Binding<Bool> {
-        Binding(
-            get: { env.equalizer.settings.enabled },
-            set: { newValue in env.equalizer.setEnabled(newValue) }
-        )
-    }
-
-    private var currentPresetName: String {
-        let name = settings.preset.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? "Custom" : name
-    }
 
     var body: some View {
         LithicSlab {
             VStack(alignment: .leading, spacing: LithicMetrics.sectionTitleGap) {
-                LithicSettingRow(
-                    title: "Equalizer",
-                    detail: "Five bands with ten presets."
-                ) {
-                    Toggle("Equalizer", isOn: enabledBinding)
-                        .labelsHidden()
-                        .toggleStyle(LithicToggleStyle())
-                        .accessibilityLabel(Text("Equalizer"))
+                SettingsToggleRow(
+                    title: "Romanized lyrics",
+                    detail: "Show romanized readings when the lyrics service provides them.",
+                    isOn: env.settings.bool("lyrics_romanize") ?? false
+                ) { newValue in
+                    try? env.settings.setBool(newValue, for: "lyrics_romanize")
                 }
                 LithicHairline(color: theme.colors.vein)
-                presetRow
-                bandSliders
-                preampRow
-                LithicHairline(color: theme.colors.vein)
-                LithicText(
-                    "Equalizer applies to local files and progressive streams. HLS streams play flat on iOS 17.",
-                    role: .caption,
-                    color: theme.colors.fg3
-                )
-                .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    // MARK: Presets
-
-    private var presetRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                LithicText("Preset", role: .monoSm, color: theme.colors.fg3, tracking: 1.2, uppercase: true, lineLimit: 1)
-                Spacer(minLength: 8)
-                LithicText(currentPresetName, role: .monoSm, color: theme.colors.fg2, tracking: 1.0, lineLimit: 1)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: LithicMetrics.chipGap) {
-                    ForEach(EqualizerSettings.builtInPresets, id: \.name) { preset in
-                        LithicChip(title: preset.name, isOn: settings.preset == preset.name) {
-                            env.equalizer.applyPreset(preset.name)
-                            LithicHaptics.select()
-                        }
-                    }
+                SettingsToggleRow(
+                    title: "Word by word",
+                    detail: "Highlight each word as it's sung, estimated when the lyrics only time each line",
+                    isOn: env.settings.bool("lyrics_word_by_word") ?? true
+                ) { newValue in
+                    try? env.settings.setBool(newValue, for: "lyrics_word_by_word")
                 }
             }
-            .accessibilityElement(children: .contain)
         }
-    }
-
-    // MARK: Bands
-
-    private var bandSliders: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(bands.enumerated()), id: \.offset) { pair in
-                EqualizerBandRow(index: pair.offset, band: pair.element)
-                    .padding(.top, pair.offset == 0 ? 0 : 4)
-            }
-        }
-    }
-
-    // MARK: Preamp and reset
-
-    private var preampRow: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 8) {
-                preampReadout
-                Spacer(minLength: 8)
-                resetButton
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                preampReadout
-                resetButton
-            }
-        }
-    }
-
-    private var preampReadout: some View {
-        LithicText(EqualizerFormat.preamp(settings.preamp), role: .label, color: theme.colors.fg2, lineLimit: 1)
-    }
-
-    private var resetButton: some View {
-        LithicPlaqueButton(
-            title: "Reset",
-            systemImage: "arrow.counterclockwise",
-            tier: .line,
-            size: .small
-        ) {
-            env.equalizer.reset()
-            LithicHaptics.select()
-        }
-        .accessibilityHint(Text("Returns the equalizer to flat and turns it off"))
     }
 }
 
-/// One equalizer band: its frequency label and live gain readout over a
-/// `LithicSlider` from -12 to +12 dB. Moves snap to half decibels and go
-/// straight to `EqualizerController.setBandGain(at:to:)`; VoiceOver reads the
-/// gain ("+3 dB") instead of a percentage.
-private struct EqualizerBandRow: View {
-    let index: Int
-    let band: EQBand
+/// One persisted settings switch: title and detail in a Lithic setting row,
+/// the Lithic toggle at the trailing edge, and the stored value written on
+/// every change.
+private struct SettingsToggleRow: View {
+    let title: String
+    let detail: String
+    let onChange: (Bool) -> Void
 
-    @Environment(AppEnvironment.self) private var env
-    @Environment(\.lithicTheme) private var theme
+    @State private var isOn: Bool
 
-    private var frequencyText: String {
-        EqualizerFormat.frequency(band.frequency)
-    }
-
-    private var gainBinding: Binding<Double> {
-        Binding(
-            get: {
-                let all = env.equalizer.settings.bands
-                return index < all.count ? all[index].gain : band.gain
-            },
-            set: { newValue in
-                let stepped = (newValue * 2).rounded() / 2
-                env.equalizer.setBandGain(at: index, to: min(max(stepped, -12), 12))
-            }
-        )
+    init(title: String, detail: String, isOn: Bool, onChange: @escaping (Bool) -> Void) {
+        self.title = title
+        self.detail = detail
+        self.onChange = onChange
+        self._isOn = State(initialValue: isOn)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                LithicText(frequencyText, role: .label, color: theme.colors.fg2, lineLimit: 1)
-                Spacer(minLength: 8)
-                LithicText(EqualizerFormat.gain(band.gain), role: .mono, color: theme.colors.fg3, tracking: 0.4, lineLimit: 1)
-            }
-            LithicSlider(
-                value: gainBinding,
-                range: -12...12,
-                label: "\(frequencyText) gain",
-                step: 0.5,
-                valueText: { gain in EqualizerFormat.gain(gain) }
-            )
+        LithicSettingRow(title: title, detail: detail) {
+            Toggle(title, isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(LithicToggleStyle())
+                .accessibilityLabel(Text(title))
+                .accessibilityHint(Text(detail))
         }
-    }
-}
-
-/// Number formatting for the equalizer controls: frequencies as "60 Hz",
-/// "250 Hz", "1 kHz", "4 kHz" or "12 kHz"; gains as "+3 dB", "-3.5 dB" or
-/// "0 dB" (with a typographic minus); the preamp as "Preamp −6.0 dB".
-private enum EqualizerFormat {
-    static func frequency(_ hz: Double) -> String {
-        guard hz.isFinite, hz > 0 else { return "0 Hz" }
-        if hz >= 1000 {
-            let khz = hz / 1000
-            if abs(khz - khz.rounded()) < 0.05 {
-                return "\(Int(khz.rounded())) kHz"
-            }
-            return String(format: "%.1f kHz", khz)
+        .onChange(of: isOn) { _, newValue in
+            onChange(newValue)
         }
-        return "\(Int(hz.rounded())) Hz"
-    }
-
-    static func gain(_ gain: Double) -> String {
-        guard gain.isFinite else { return "0 dB" }
-        let value = (gain * 10).rounded() / 10
-        if abs(value) < 0.05 { return "0 dB" }
-        let sign = value > 0 ? "+" : "−"
-        let magnitude = abs(value)
-        if abs(magnitude - magnitude.rounded()) < 0.05 {
-            return "\(sign)\(Int(magnitude.rounded())) dB"
-        }
-        return String(format: "%@%.1f dB", sign, magnitude)
-    }
-
-    static func preamp(_ value: Double) -> String {
-        guard value.isFinite else { return "Preamp 0.0 dB" }
-        let rounded = (value * 10).rounded() / 10
-        if abs(rounded) < 0.05 { return "Preamp 0.0 dB" }
-        let sign = rounded > 0 ? "+" : "−"
-        return String(format: "Preamp %@%.1f dB", sign, abs(rounded))
     }
 }
 

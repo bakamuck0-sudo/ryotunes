@@ -30,12 +30,17 @@ final class PlaybackController {
         static let queueJSON = "queue_json"
         static let queueIndex = "queue_index"
         static let queuePosition = "queue_position"
+        static let autoplay = "autoplay"
     }
 
     private static let previousRestartThreshold: Double = 5.0
     private static let positionPersistInterval: TimeInterval = 5.0
     private static let volumePersistDelayNanoseconds: UInt64 = 250_000_000
     private static let tickInterval = CMTime(seconds: 0.25, preferredTimescale: 600)
+    /// Milliseconds of listened wall-time accrued before `onListenAccrued` fires.
+    private static let listenEmitIntervalMs: Double = 5_000
+    /// Upper bound for one tick's wall-time delta, guarding against suspended ticks.
+    private static let listenMaxTickDelta: TimeInterval = 10.0
 
     // MARK: - Dependencies and observable state
 
@@ -50,6 +55,7 @@ final class PlaybackController {
     private var engine = QueueEngine()
 
     private var volumeStorage: Double = 1.0
+    private var autoplayStorage: Bool = true
 
     private(set) var isPlaying: Bool = false
     private(set) var position: Double = 0
@@ -60,6 +66,16 @@ final class PlaybackController {
     /// reaches `playedThreshold(duration:)` seconds. `AppEnvironment` wires
     /// this to `HistoryStore.record`.
     @ObservationIgnored var onTrackPlayed: ((Track) -> Void)?
+
+    /// Autoplay continuation source: given the seed track (the last queue
+    /// entry) and every track id currently in the queue, returns candidate
+    /// tracks. `AppEnvironment` wires this to the seed provider's `related`.
+    @ObservationIgnored var autoplayNext: (@Sendable (Track, [String]) async -> [Track])?
+
+    /// Called on the main actor every 5 s of actually-heard wall time with the
+    /// current track id and the accrued milliseconds. `AppEnvironment` wires
+    /// this to `HistoryStore.addListenMs`.
+    @ObservationIgnored var onListenAccrued: ((String, Int) -> Void)?
 
     // MARK: - Transport state (not observed by SwiftUI)
 
@@ -106,6 +122,20 @@ final class PlaybackController {
     /// Whether the current entry load has already reported its play through
     /// `onTrackPlayed`. Reset whenever an entry is loaded.
     @ObservationIgnored private var playedReported = false
+    /// Autoplay fetch bookkeeping: only one fetch runs at a time and a stale
+    /// result is discarded when the token or playback generation moved on.
+    @ObservationIgnored private var autoplayFetchToken: UInt64 = 0
+    @ObservationIgnored private var isFetchingAutoplay = false
+    /// Wall-time listen accrual (pass 8): milliseconds accumulated since the
+    /// last emission, the clock of the previous tick, and the track id the
+    /// accrual belongs to. Reset on track change, pause, seek, clear/restore.
+    @ObservationIgnored private var listenAccruedMs: Double = 0
+    @ObservationIgnored private var lastListenTickDate: Date?
+    @ObservationIgnored private var listenTrackID: String?
+    /// Test seams: injectable clock and an override for the player-rate check
+    /// so headless tests can drive accrual without real audio.
+    @ObservationIgnored var listenClockForTesting: (() -> Date)?
+    @ObservationIgnored private var listenPlayingOverrideForTesting: Bool?
 
     // MARK: - Public derived state
 
@@ -131,6 +161,17 @@ final class PlaybackController {
         set {
             guard newValue != engine.stopAfterCurrent else { return }
             toggleStopAfterCurrent()
+        }
+    }
+
+    /// Whether the queue extends itself with related tracks near its tail.
+    /// Persisted as `"true"` / `"false"` under the setting key `autoplay`;
+    /// absent reads as `true`.
+    var autoplayEnabled: Bool {
+        get { autoplayStorage }
+        set {
+            autoplayStorage = newValue
+            try? settings.set(newValue ? "true" : "false", for: Keys.autoplay)
         }
     }
 
@@ -173,6 +214,7 @@ final class PlaybackController {
         self.equalizer = equalizer
         let loadedVolume = Self.loadVolume(from: settings)
         self.volumeStorage = loadedVolume
+        self.autoplayStorage = settings.bool(Keys.autoplay) ?? true
         self.lastPersistedVolumePercent = Int((loadedVolume * 100).rounded())
         self.player.volume = Float(loadedVolume)
         installTimeObserver()
@@ -203,6 +245,8 @@ final class PlaybackController {
     func restore() {
         guard engine.entries.isEmpty else { return }
         flushVolume()
+        resetListenAccrual()
+        cancelAutoplayFetch()
 
         guard let json = settings.string(Keys.queueJSON),
               let data = json.data(using: .utf8),
@@ -276,7 +320,7 @@ final class PlaybackController {
         guard !engine.entries.isEmpty else { return }
         if let nextIndex = engine.nextIndex(manual: true) {
             lastError = nil
-            startTrack(at: nextIndex, autoplay: isPlaying)
+            startTrack(at: nextIndex, autoplay: isPlaying, extendAutoplay: false)
         } else if isPlaying {
             pausePlayback()
         }
@@ -292,7 +336,7 @@ final class PlaybackController {
         }
         if let prevIndex = engine.previousIndex() {
             lastError = nil
-            startTrack(at: prevIndex, autoplay: isPlaying)
+            startTrack(at: prevIndex, autoplay: isPlaying, extendAutoplay: false)
         } else {
             seek(to: 0)
         }
@@ -314,6 +358,7 @@ final class PlaybackController {
         pendingSeek = clamped
         position = clamped
         isSeeking = true
+        resetListenAccrual()
         persistPosition(force: !isPlaying)
         updateNowPlaying()
     }
@@ -421,6 +466,8 @@ final class PlaybackController {
     }
 
     func toggleShuffle() {
+        // A shuffle transition must not race an in-flight autoplay extension.
+        cancelAutoplayFetch()
         engine.toggleShuffle()
         scheduleLookahead()
         persistQueueState()
@@ -430,6 +477,18 @@ final class PlaybackController {
         engine.setRepeatMode(mode)
         scheduleLookahead()
         persistQueueState()
+    }
+
+    /// Empties the queue, stops playback and clears every transient player
+    /// state (item, observers, lookahead, generation, retry/play counters),
+    /// persists an empty `QueueState`, and clears Now Playing info. Safe to
+    /// call when the queue is already empty.
+    func clearQueue() {
+        engine = QueueEngine()
+        resetPlayerState()
+        persistQueueState()
+        try? settings.set(nil, for: Keys.queuePosition)
+        updateNowPlaying()
     }
 
     func toggleStopAfterCurrent() {
@@ -443,6 +502,7 @@ final class PlaybackController {
     private func pausePlayback() {
         player.pause()
         isPlaying = false
+        resetListenAccrual()
         flushVolume()
         persistPosition(force: true)
         updateNowPlaying()
@@ -479,10 +539,10 @@ final class PlaybackController {
         }
     }
 
-    private func startTrack(at index: Int, autoplay: Bool) {
+    private func startTrack(at index: Int, autoplay: Bool, extendAutoplay: Bool = true) {
         guard engine.entries.indices.contains(index) else { return }
         engine.playEntry(at: index)
-        loadCurrentEntry(autoplay: autoplay)
+        loadCurrentEntry(autoplay: autoplay, extendAutoplay: extendAutoplay)
     }
 
     /// Loads the engine's current entry into the AVQueuePlayer. Local files
@@ -491,9 +551,11 @@ final class PlaybackController {
     /// asynchronously and install their item only if the generation and entry
     /// identity are still current. Any previous lookahead is invalidated and
     /// the loaded entry primes its own following lookahead.
-    private func loadCurrentEntry(autoplay: Bool, startPosition: Double? = nil) {
+    private func loadCurrentEntry(autoplay: Bool, startPosition: Double? = nil, extendAutoplay: Bool = true) {
         guard let index = engine.currentIndex, engine.entries.indices.contains(index) else { return }
         let entry = engine.entries[index]
+        resetListenAccrual()
+        cancelAutoplayFetch()
 
         // Manual next/prev/jump onto a preloaded local entry: detach the queued
         // lookahead item and reuse it as the new current item. Remote lookahead
@@ -549,14 +611,16 @@ final class PlaybackController {
                 shouldPlay: autoplay,
                 startPosition: clampedStart,
                 generation: gen,
-                durationURL: localURL
+                durationURL: localURL,
+                extendAutoplay: extendAutoplay
             )
         } else {
             beginRemoteResolve(
                 entry: entry,
                 generation: gen,
                 autoplay: autoplay,
-                startPosition: clampedStart
+                startPosition: clampedStart,
+                extendAutoplay: extendAutoplay
             )
         }
     }
@@ -570,7 +634,8 @@ final class PlaybackController {
         shouldPlay: Bool,
         startPosition: Double?,
         generation gen: UInt64,
-        durationURL: URL? = nil
+        durationURL: URL? = nil,
+        extendAutoplay: Bool = true
     ) {
         currentItem = item
         isResolvingRemote = false
@@ -594,6 +659,9 @@ final class PlaybackController {
         loadDuration(for: item, generation: gen, fallbackDuration: entry.track.duration, durationURL: durationURL)
         scheduleLookahead()
         persistQueueState()
+        if extendAutoplay {
+            maybeExtendAutoplay()
+        }
     }
 
     /// Starts resolving a remote entry's stream off the main actor. Any
@@ -604,7 +672,8 @@ final class PlaybackController {
         entry: QueueEntry,
         generation gen: UInt64,
         autoplay: Bool,
-        startPosition: Double?
+        startPosition: Double?,
+        extendAutoplay: Bool = true
     ) {
         invalidateLookahead()
         currentItem = nil
@@ -630,7 +699,8 @@ final class PlaybackController {
                     // `pendingSeek` may have been updated by a seek during the
                     // resolve; prefer it so the user's target is applied.
                     startPosition: self.pendingSeek ?? startPosition,
-                    generation: gen
+                    generation: gen,
+                    extendAutoplay: extendAutoplay
                 )
             } catch {
                 guard let self,
@@ -659,7 +729,8 @@ final class PlaybackController {
         entry: QueueEntry,
         shouldPlay: Bool,
         startPosition: Double?,
-        generation gen: UInt64
+        generation gen: UInt64,
+        extendAutoplay: Bool = true
     ) {
         let item = makePlayerItem(url: stream.url, headers: stream.headers)
         equalizer?.attach(to: item)
@@ -669,7 +740,8 @@ final class PlaybackController {
             shouldPlay: shouldPlay,
             startPosition: startPosition,
             generation: gen,
-            durationURL: stream.url.isFileURL ? stream.url : nil
+            durationURL: stream.url.isFileURL ? stream.url : nil,
+            extendAutoplay: extendAutoplay
         )
     }
 
@@ -688,6 +760,7 @@ final class PlaybackController {
     /// stream resolve): stay on the row, paused, surface the error. The entry
     /// stays in the queue so a later play attempt retries it.
     private func handleLoadFailure(message: String) {
+        resetListenAccrual()
         invalidateLookahead()
         currentItem = nil
         isResolvingRemote = false
@@ -778,6 +851,7 @@ final class PlaybackController {
         pendingSeek = nil
         position = clamped
         isSeeking = true
+        resetListenAccrual()
         seekSequence &+= 1
         let sequence = seekSequence
         let currentGeneration = generation
@@ -1064,6 +1138,7 @@ final class PlaybackController {
               let current = currentItem,
               ObjectIdentifier(current) == itemID else { return }
         guard engine.currentIndex.map({ engine.entries.indices.contains($0) }) ?? false else { return }
+        resetListenAccrual()
 
         // Gapless adoption: when a lookahead item was queued for the natural
         // completion next entry, AVQueuePlayer has already advanced to it. Adopt
@@ -1119,13 +1194,40 @@ final class PlaybackController {
             lastError = nil
             startTrack(at: nextIndex, autoplay: true)
         } else {
-            // End of queue with repeat off: pause at the end.
-            player.pause()
-            isPlaying = false
-            flushVolume()
-            persistPosition(force: true)
-            updateNowPlaying()
+            // End of queue with repeat off: try an autoplay continuation at the
+            // tail; pause as before when none is available.
+            handleTailAutoplayOrPause()
         }
+    }
+
+    /// At the natural end of the queue tail: when autoplay may extend, fetch
+    /// related tracks and start the first new entry playing; otherwise (or when
+    /// the fetch yields nothing) pause at the end.
+    private func handleTailAutoplayOrPause() {
+        guard autoplayNext != nil,
+              !isFetchingAutoplay,
+              let seed = engine.entries.last?.track,
+              Self.shouldExtendAutoplay(
+                  entries: engine.entries,
+                  currentIndex: engine.currentIndex,
+                  repeatMode: engine.repeatMode,
+                  autoplayEnabled: autoplayEnabled,
+                  seed: seed,
+                  atNaturalEnd: true
+              ) else {
+            pauseAtNaturalEnd()
+            return
+        }
+        startAutoplayFetch(seed: seed, atTail: true)
+    }
+
+    /// Pauses at the end of the queue (repeat off, no continuation).
+    private func pauseAtNaturalEnd() {
+        player.pause()
+        isPlaying = false
+        flushVolume()
+        persistPosition(force: true)
+        updateNowPlaying()
     }
 
     /// Follows the lookahead item the queue player already advanced to on
@@ -1159,6 +1261,7 @@ final class PlaybackController {
 
         currentItem = item
         engine.playEntry(at: index)
+        resetListenAccrual()
         isResolvingRemote = false
         pendingSeek = nil
         resumeAfterPendingSeek = false
@@ -1194,6 +1297,7 @@ final class PlaybackController {
         )
         persistQueueState()
         scheduleLookahead()
+        maybeExtendAutoplay()
     }
 
     /// Handles a failure notification/KVO from a queued lookahead item. If the
@@ -1344,6 +1448,7 @@ final class PlaybackController {
         seekSequence &+= 1
         removeItemObservers()
         invalidateLookahead()
+        resetListenAccrual()
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentItem = nil
@@ -1353,6 +1458,89 @@ final class PlaybackController {
         isSeeking = false
         isPlaying = false
         playedReported = false
+    }
+
+    // MARK: - Autoplay continuation
+
+    /// Pure decision for whether autoplay may extend the queue right now.
+    /// Extension requires autoplay enabled, repeat off, a non-empty queue, a
+    /// seed (last entry) that is not local or radio, and either a natural end
+    /// at the queue tail or at most two entries remaining from `currentIndex`.
+    nonisolated static func shouldExtendAutoplay(
+        entries: [QueueEntry],
+        currentIndex: Int?,
+        repeatMode: RepeatMode,
+        autoplayEnabled: Bool,
+        seed: Track?,
+        atNaturalEnd: Bool = false
+    ) -> Bool {
+        guard autoplayEnabled, repeatMode == .off, !entries.isEmpty else { return false }
+        guard let seed = seed ?? entries.last?.track else { return false }
+        guard seed.source != .local, seed.source != .radio else { return false }
+        if atNaturalEnd { return true }
+        let remaining = entries.count - (currentIndex ?? 0)
+        return remaining <= 2
+    }
+
+    /// Starts an autoplay fetch when the queue is near its tail and no fetch is
+    /// already running. Silent when the extension is not applicable.
+    private func maybeExtendAutoplay() {
+        guard autoplayNext != nil,
+              !isFetchingAutoplay,
+              let seed = engine.entries.last?.track,
+              Self.shouldExtendAutoplay(
+                  entries: engine.entries,
+                  currentIndex: engine.currentIndex,
+                  repeatMode: engine.repeatMode,
+                  autoplayEnabled: autoplayEnabled,
+                  seed: seed
+              ) else { return }
+        startAutoplayFetch(seed: seed, atTail: false)
+    }
+
+    /// Runs `autoplayNext` off the main actor and appends the returned tracks
+    /// under a generation guard. At the tail, the first new entry starts
+    /// playing; an empty result pauses as before. Fetch failures are silent.
+    private func startAutoplayFetch(seed: Track, atTail: Bool) {
+        guard let autoplayNext else {
+            if atTail { pauseAtNaturalEnd() }
+            return
+        }
+        let queueIDs = engine.entries.map { $0.track.id }
+        let gen = generation
+        isFetchingAutoplay = true
+        autoplayFetchToken &+= 1
+        let token = autoplayFetchToken
+        Task { @MainActor [weak self] in
+            let candidates = await autoplayNext(seed, queueIDs)
+            guard let self, self.autoplayFetchToken == token else { return }
+            self.isFetchingAutoplay = false
+            guard self.generation == gen,
+                  self.autoplayEnabled,
+                  self.engine.repeatMode == .off,
+                  !self.engine.entries.isEmpty else { return }
+            let startIndex = self.engine.entries.count
+            let added = self.engine.appendAutoplay(candidates)
+            guard added > 0 else {
+                if atTail { self.pauseAtNaturalEnd() }
+                return
+            }
+            self.persistQueueState()
+            if atTail {
+                // A user pause during the wait cancels the auto-start; the
+                // appended entries stay in the queue.
+                guard self.isPlaying else { return }
+                self.startTrack(at: startIndex, autoplay: true)
+            } else {
+                self.scheduleLookahead()
+            }
+        }
+    }
+
+    /// Invalidates any in-flight autoplay fetch so its result is discarded.
+    private func cancelAutoplayFetch() {
+        autoplayFetchToken &+= 1
+        isFetchingAutoplay = false
     }
 
     // MARK: - Periodic time observer
@@ -1398,6 +1586,50 @@ final class PlaybackController {
         if isPlaying {
             persistPosition(force: false)
         }
+        accrueListenTimeIfNeeded()
+    }
+
+    /// Accumulates listened wall-time between periodic ticks while audio is
+    /// actually playing, emitting accrued milliseconds every 5 s for the
+    /// current track id. Pauses and track changes reset the accumulator.
+    private func accrueListenTimeIfNeeded() {
+        let now = listenClockForTesting?() ?? Date()
+        let activelyPlaying: Bool
+        if let override = listenPlayingOverrideForTesting {
+            activelyPlaying = override
+        } else {
+            activelyPlaying = isPlaying
+                && (player.rate > 0 || player.timeControlStatus == .playing)
+        }
+        guard activelyPlaying, let trackID = engine.current?.track.id else {
+            resetListenAccrual()
+            return
+        }
+        guard listenTrackID == trackID else {
+            resetListenAccrual()
+            listenTrackID = trackID
+            lastListenTickDate = now
+            return
+        }
+        guard let last = lastListenTickDate else {
+            lastListenTickDate = now
+            return
+        }
+        lastListenTickDate = now
+        let delta = now.timeIntervalSince(last)
+        guard delta.isFinite, delta > 0 else { return }
+        listenAccruedMs += min(delta, Self.listenMaxTickDelta) * 1000.0
+        if listenAccruedMs >= Self.listenEmitIntervalMs {
+            let ms = Int(listenAccruedMs.rounded())
+            listenAccruedMs = 0
+            onListenAccrued?(trackID, ms)
+        }
+    }
+
+    private func resetListenAccrual() {
+        listenAccruedMs = 0
+        lastListenTickDate = nil
+        listenTrackID = nil
     }
 
     /// Whether playback at `seconds` counts as meaningful progress for
@@ -1485,6 +1717,7 @@ final class PlaybackController {
             if isPlaying {
                 player.pause()
                 isPlaying = false
+                resetListenAccrual()
                 flushVolume()
                 persistPosition(force: true)
                 updateNowPlaying()
@@ -1529,6 +1762,8 @@ final class PlaybackController {
         // the category before the next play.
         audioSessionConfigured = false
         flushVolume()
+        resetListenAccrual()
+        cancelAutoplayFetch()
 
         invalidateLookahead()
         generation &+= 1
@@ -1720,6 +1955,8 @@ final class PlaybackController {
 
     private func resetPlayerState() {
         flushVolume()
+        cancelAutoplayFetch()
+        resetListenAccrual()
         generation &+= 1
         seekSequence &+= 1
         removeItemObservers()
@@ -1750,9 +1987,11 @@ final class PlaybackController {
     var generationForTesting: UInt64 { generation }
 
     /// Drives the natural end-of-item handler for the current item without
-    /// waiting on real audio playback.
-    func simulateItemDidPlayToEndForTesting() {
+    /// waiting on real audio playback. `playing` optionally overrides the
+    /// playing flag (used by tail-autoplay tests without real audio).
+    func simulateItemDidPlayToEndForTesting(playing: Bool? = nil) {
         guard let current = currentItem else { return }
+        if let playing { isPlaying = playing }
         handleItemDidPlayToEnd(itemID: ObjectIdentifier(current), generation: generation)
     }
 
@@ -1771,7 +2010,10 @@ final class PlaybackController {
     func simulatePeriodicTickForTesting(seconds: Double, playing: Bool) {
         let previous = isPlaying
         isPlaying = playing
+        let previousOverride = listenPlayingOverrideForTesting
+        listenPlayingOverrideForTesting = playing
         handlePeriodicTick(seconds)
+        listenPlayingOverrideForTesting = previousOverride
         isPlaying = previous
     }
 

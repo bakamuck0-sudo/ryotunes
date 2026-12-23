@@ -3301,4 +3301,485 @@ final class YouTubeTests: XCTestCase {
             XCTAssertNil(YouTubeAuthController(settings: settings).auth)
         }
     }
+
+    // MARK: - Pass 8: parser lyrics/suggestions/setVideoID
+
+    func testParserTimedPlainLyricsSuggestionsAndSetVideoID() throws {
+        let timedRoot = try parseJSON("""
+        {
+          "contents": {
+            "a": {"text": "Line one", "timeMs": 1234},
+            "b": {"lyricLine": "Line zero", "timeMs": "0"},
+            "c": {"text": "No time"},
+            "d": {"lyricLine": "Second", "timeMs": "2500"}
+          }
+        }
+        """)
+        let timed = YouTubeParser.timedLyrics(from: timedRoot)
+        XCTAssertEqual(timed.map { $0.text }, ["Line one", "Line zero", "Second"])
+        XCTAssertEqual(timed.map { $0.timeMS }, [1234, 0, 2500])
+
+        let plainRoot = try parseJSON("""
+        {
+          "contents": {
+            "shelf": {
+              "musicDescriptionShelfRenderer": {
+                "description": {"runs": [{"text": "First line\\r\\nSecond line\\n\\nFourth"}]}
+              }
+            }
+          }
+        }
+        """)
+        let plain = YouTubeParser.plainLyrics(from: plainRoot)
+        XCTAssertEqual(plain.map { $0.text }, ["First line", "Second line", "", "Fourth"])
+        XCTAssertTrue(plain.allSatisfy { $0.timeMS == nil })
+        XCTAssertTrue(YouTubeParser.plainLyrics(from: try parseJSON("{}")).isEmpty)
+
+        let suggestRoot = try parseJSON("""
+        {
+          "contents": {
+            "a": {"query": "neon nights"},
+            "b": {"suggestion": "neon nights"},
+            "c": {"query": "midnight"},
+            "d": {"suggestion": ""}
+          }
+        }
+        """)
+        XCTAssertEqual(YouTubeParser.suggestions(from: suggestRoot), ["neon nights", "midnight"])
+
+        // Playlist rows carry their setVideoID into Track.
+        let playlistRoot = try parseJSON(YTFIxture.playlistResponse)
+        let page = try XCTUnwrap(YouTubeParser.playlistPage(from: playlistRoot, id: "VLPLmix"))
+        XCTAssertEqual(page.tracks.map { $0.setVideoID }, ["set1", "set2"])
+
+        // The sentinel never reaches Track.setVideoID, even on rows that are
+        // not dropped by playlist filtering.
+        let sentinelRoot = try parseJSON("""
+        {
+          "musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": "v1", "playlistSetVideoId": "to_be_updated_by_client"},
+            "flexColumns": [
+              {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Sentinel Song"}]}}}
+            ]
+          }
+        }
+        """)
+        let rows = YouTubeParser.trackRows(in: sentinelRoot)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].setVideoID, YouTubeParser.playlistSetSentinel)
+        XCTAssertNil(rows[0].track.setVideoID)
+        XCTAssertNil(YouTubeParser.tracks(from: sentinelRoot).first?.setVideoID)
+
+        // Codable: nil setVideoID is omitted; existing JSON decodes as nil.
+        let bare = Track(id: "t1", title: "Bare", source: .youtube)
+        let bareData = try JSONEncoder().encode(bare)
+        let bareJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: bareData) as? [String: Any])
+        XCTAssertNil(bareJSON["setVideoID"])
+        let legacy = """
+        {"id":"t2","title":"Legacy","artists":[],"album":"","duration":0,"rating":"none","source":"youtube"}
+        """
+        let decodedLegacy = try JSONDecoder().decode(Track.self, from: Data(legacy.utf8))
+        XCTAssertNil(decodedLegacy.setVideoID)
+        let withSet = Track(id: "t3", title: "Set", source: .youtube, setVideoID: "set9")
+        let roundTrip = try JSONDecoder().decode(Track.self, from: try JSONEncoder().encode(withSet))
+        XCTAssertEqual(roundTrip.setVideoID, "set9")
+    }
+
+    // MARK: - Pass 8: provider playlist edits
+
+    func testProviderPlaylistCreateAddAndRemoveWithStub() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        let auth = makeTestAuth()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/playlist/create") {
+                return self.stub(body: #"{"playlistId": "PLnew123"}"#)
+            }
+            return self.stub(body: "{}")
+        }
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+
+        let created = try await provider.createPlaylist(title: "  Road Trip  ")
+        XCTAssertEqual(created, "PLnew123")
+        try await provider.addToPlaylist(playlistID: "VLPLnew123", trackID: "vid123")
+        try await provider.removeFromPlaylist(
+            playlistID: "VLPLnew123",
+            trackID: "vid123",
+            setVideoID: "set1"
+        )
+
+        XCTAssertEqual(log.count(), 3)
+        XCTAssertEqual(log.urls().map { $0.path }, [
+            "/youtubei/v1/playlist/create",
+            "/youtubei/v1/browse/edit_playlist",
+            "/youtubei/v1/browse/edit_playlist"
+        ])
+        let createBody = log.bodyObject(at: 0)
+        XCTAssertEqual(createBody["title"] as? String, "Road Trip")
+        XCTAssertEqual(createBody["privacyStatus"] as? String, "PRIVATE")
+        XCTAssertEqual(clientContext(createBody)["clientName"] as? String, "WEB_REMIX")
+
+        let addBody = log.bodyObject(at: 1)
+        XCTAssertEqual(addBody["playlistId"] as? String, "PLnew123")
+        let addActions = try XCTUnwrap(addBody["actions"] as? [[String: Any]])
+        XCTAssertEqual(addActions.count, 1)
+        XCTAssertEqual(addActions[0]["action"] as? String, "ACTION_ADD_VIDEO")
+        XCTAssertEqual(addActions[0]["addedVideoId"] as? String, "vid123")
+
+        let removeBody = log.bodyObject(at: 2)
+        XCTAssertEqual(removeBody["playlistId"] as? String, "PLnew123")
+        let removeActions = try XCTUnwrap(removeBody["actions"] as? [[String: Any]])
+        XCTAssertEqual(removeActions.count, 1)
+        XCTAssertEqual(removeActions[0]["action"] as? String, "ACTION_REMOVE_VIDEO")
+        XCTAssertEqual(removeActions[0]["setVideoId"] as? String, "set1")
+        XCTAssertEqual(removeActions[0]["removedVideoId"] as? String, "vid123")
+
+        // Every write carries the signed-in session.
+        for request in log.snapshot() {
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            XCTAssertTrue(cookie.contains("SAPISID=TEST_SAPISID"))
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
+        }
+    }
+
+    func testProviderPlaylistEditStatusAndCreateErrors() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let auth = makeTestAuth()
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+
+        YTStubURLProtocol.handler = { _ in self.stub(body: "{}") }
+        await expectProviderError(.decoding("create_playlist: no playlistId in response")) {
+            _ = try await provider.createPlaylist(title: "Empty")
+        }
+
+        YTStubURLProtocol.handler = { _ in
+            self.stub(body: #"{"status": "STATUS_FAILED", "dedupeOption": "ADD_VIDEO"}"#)
+        }
+        do {
+            try await provider.addToPlaylist(playlistID: "VLPL1", trackID: "vid1")
+            XCTFail("expected duplicate error")
+        } catch let error as PlaylistEditError {
+            XCTAssertEqual(error, .duplicate)
+            XCTAssertEqual(error.errorDescription, "This track is already in the playlist.")
+        } catch {
+            XCTFail("expected PlaylistEditError.duplicate, got \(error)")
+        }
+
+        YTStubURLProtocol.handler = { _ in self.stub(body: #"{"status": "STATUS_FAILED"}"#) }
+        await expectProviderError(.unavailable) {
+            try await provider.removeFromPlaylist(playlistID: "VLPL1", trackID: "vid1", setVideoID: "set1")
+        }
+    }
+
+    func testProviderWritesRequireSignIn() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession())
+        await expectProviderError(.signInRequired) {
+            _ = try await provider.createPlaylist(title: "Mix")
+        }
+        await expectProviderError(.signInRequired) {
+            try await provider.addToPlaylist(playlistID: "VLPL1", trackID: "vid1")
+        }
+        await expectProviderError(.signInRequired) {
+            try await provider.removeFromPlaylist(playlistID: "VLPL1", trackID: "vid1", setVideoID: "set1")
+        }
+        await expectProviderError(.signInRequired) {
+            try await provider.setAlbumSaved(albumID: "MPREb_album1", saved: true)
+        }
+    }
+
+    // MARK: - Pass 8: album saved
+
+    func testProviderSetAlbumSavedWithStub() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        let auth = makeTestAuth()
+        let albumRoot = """
+        {
+          "contents": {
+            "musicShelfRenderer": {
+              "contents": [
+                {"musicResponsiveListItemRenderer": {
+                  "navigationEndpoint": {"browseEndpoint": {"browseId": "VLOLAK5uy_audio"}},
+                  "playlistItemData": {"playlistId": "OLAK5uy_audio"}
+                }}
+              ]
+            }
+          }
+        }
+        """
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            if request.url?.path == "/youtubei/v1/browse" {
+                return self.stub(body: albumRoot)
+            }
+            return self.stub(body: "{}")
+        }
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+
+        try await provider.setAlbumSaved(albumID: "MPREb_album1", saved: true)
+        XCTAssertEqual(log.count(), 2)
+        XCTAssertEqual(log.urls().map { $0.path }, [
+            "/youtubei/v1/browse",
+            "/youtubei/v1/like/like"
+        ])
+        XCTAssertEqual(log.bodyObject(at: 0)["browseId"] as? String, "MPREb_album1")
+        let likeTarget = try XCTUnwrap(log.bodyObject(at: 1)["target"] as? [String: Any])
+        XCTAssertEqual(likeTarget["playlistId"] as? String, "OLAK5uy_audio")
+
+        // A non-MPRE id is used directly; VL is dropped; saved=false removes.
+        log.reset()
+        try await provider.setAlbumSaved(albumID: "VLOLAK5uy_audio", saved: false)
+        XCTAssertEqual(log.count(), 1)
+        XCTAssertEqual(log.urls().map { $0.path }, ["/youtubei/v1/like/removelike"])
+        let removeTarget = try XCTUnwrap(log.bodyObject(at: 0)["target"] as? [String: Any])
+        XCTAssertEqual(removeTarget["playlistId"] as? String, "OLAK5uy_audio")
+
+        // An MPRE album with no OLAK5uy_ playlist is not found.
+        log.reset()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: "{}")
+        }
+        await expectProviderError(.notFound) {
+            try await provider.setAlbumSaved(albumID: "MPREb_missing", saved: true)
+        }
+        XCTAssertEqual(log.count(), 1)
+    }
+
+    // MARK: - Pass 8: radio
+
+    func testProviderStartRadioWithStub() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        let radioRoot = """
+        {
+          "contents": {
+            "playlistPanelRenderer": {
+              "contents": [
+                {"playlistPanelVideoRenderer": {
+                  "videoId": "seed",
+                  "title": {"runs": [{"text": "Seed Song"}]},
+                  "isVideo": true,
+                  "lengthText": {"runs": [{"text": "3:00"}]}
+                }},
+                {"playlistPanelVideoRenderer": {
+                  "videoId": "other",
+                  "title": {"runs": [{"text": "Other Video"}]},
+                  "isVideo": true
+                }},
+                {"playlistPanelVideoRenderer": {
+                  "videoId": "rel1",
+                  "title": {"runs": [{"text": "Related One"}]},
+                  "longBylineText": {"runs": [
+                    {"text": "Neon Artist", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCartist1"}}}
+                  ]},
+                  "lengthText": {"runs": [{"text": "4:05"}]}
+                }}
+              ]
+            }
+          }
+        }
+        """
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: radioRoot)
+        }
+        // Guest provider: startRadio works signed out.
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession())
+        let tracks = try await provider.startRadio(trackID: "seed")
+
+        XCTAssertEqual(tracks.map { $0.id }, ["seed", "rel1"])
+        XCTAssertEqual(tracks[1].artists, ["Neon Artist"])
+        XCTAssertEqual(log.count(), 1)
+        XCTAssertEqual(log.urls().map { $0.path }, ["/youtubei/v1/next"])
+        let body = log.bodyObject(at: 0)
+        XCTAssertEqual(body["videoId"] as? String, "seed")
+        XCTAssertEqual(body["isAudioOnly"] as? Bool, true)
+        XCTAssertEqual(clientContext(body)["clientName"] as? String, "WEB_REMIX")
+    }
+
+    // MARK: - Pass 8: lyrics
+
+    func testProviderLyricsTimedViaIOSMusicWithStub() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        let nextRoot = """
+        {"contents": {"musicShelfRenderer": {"contents": [
+          {"musicResponsiveListItemRenderer": {
+            "navigationEndpoint": {"browseEndpoint": {"browseId": "MPLY123"}},
+            "lyricsBrowseId": "MPLY123"
+          }}
+        ]}}}
+        """
+        let timedRoot = """
+        {
+          "contents": {
+            "a": {"text": "Hello", "timeMs": 1000},
+            "b": {"lyricLine": "World", "timeMs": "2000"}
+          }
+        }
+        """
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            if request.url?.path == "/youtubei/v1/next" {
+                return self.stub(body: nextRoot)
+            }
+            return self.stub(body: timedRoot)
+        }
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession())
+        let lyrics = try await provider.lyrics(for: Track(id: "vid123", title: "X", source: .youtube))
+
+        let resolved = try XCTUnwrap(lyrics)
+        XCTAssertEqual(resolved.source, "YouTube Music")
+        XCTAssertTrue(resolved.synced)
+        XCTAssertFalse(resolved.instrumental)
+        XCTAssertEqual(resolved.lines.map { $0.text }, ["Hello", "World"])
+        XCTAssertEqual(resolved.lines.map { $0.timeMS }, [1000, 2000])
+
+        XCTAssertEqual(log.count(), 2)
+        XCTAssertEqual(log.urls().map { $0.path }, [
+            "/youtubei/v1/next",
+            "/youtubei/v1/browse"
+        ])
+        let nextBody = log.bodyObject(at: 0)
+        XCTAssertEqual(nextBody["videoId"] as? String, "vid123")
+        XCTAssertEqual(nextBody["isAudioOnly"] as? Bool, true)
+        let browseRequest = log.snapshot()[1]
+        XCTAssertEqual(browseRequest.value(forHTTPHeaderField: "X-YouTube-Client-Name"), "26")
+        XCTAssertEqual(browseRequest.value(forHTTPHeaderField: "X-YouTube-Client-Version"), "7.01.05")
+        XCTAssertEqual(log.bodyObject(at: 1)["browseId"] as? String, "MPLY123")
+        XCTAssertEqual(clientContext(log.bodyObject(at: 1))["clientName"] as? String, "IOS_MUSIC")
+        XCTAssertEqual(clientContext(log.bodyObject(at: 1))["osName"] as? String, "iOS")
+        XCTAssertNil(browseRequest.value(forHTTPHeaderField: "Cookie"))
+
+        // Config constants mirror Go clients.go IOS_MUSIC.
+        XCTAssertEqual(YTClientConfig.iosMusic.key, "IOS_MUSIC")
+        XCTAssertEqual(YTClientConfig.iosMusic.id, "26")
+        XCTAssertEqual(YTClientConfig.iosMusic.deviceModel, "iPhone16,2")
+        XCTAssertEqual(YTClientConfig.iosMusic.friendlyName, "iOS Music")
+        XCTAssertFalse(YTClientConfig.iosMusic.loginSupported)
+        XCTAssertFalse(YTClientConfig.iosMusic.signature)
+    }
+
+    func testProviderLyricsPlainFallbackAndNone() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        let nextRoot = """
+        {"contents": {"musicShelfRenderer": {"contents": [
+          {"musicResponsiveListItemRenderer": {
+            "navigationEndpoint": {"browseEndpoint": {"browseId": "MPLY999"}}
+          }}
+        ]}}}
+        """
+        let plainRoot = """
+        {
+          "contents": {
+            "shelf": {
+              "musicDescriptionShelfRenderer": {
+                "description": {"runs": [{"text": "First\\r\\nSecond\\n"}]}
+              }
+            }
+          }
+        }
+        """
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            if request.url?.path == "/youtubei/v1/next" {
+                return self.stub(body: nextRoot)
+            }
+            let clientID = request.value(forHTTPHeaderField: "X-YouTube-Client-Name")
+            if clientID == "26" {
+                return self.stub(body: #"{"contents": {"a": {"text": "No timing here"}}}"#)
+            }
+            return self.stub(body: plainRoot)
+        }
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession())
+        let lyrics = try await provider.lyrics(for: Track(id: "vid123", title: "X", source: .youtube))
+
+        let resolved = try XCTUnwrap(lyrics)
+        XCTAssertEqual(resolved.source, "YouTube Music")
+        XCTAssertFalse(resolved.synced)
+        XCTAssertEqual(resolved.lines.map { $0.text }, ["First", "Second", ""])
+        XCTAssertEqual(log.count(), 3)
+        XCTAssertEqual(log.urls().map { $0.path }, [
+            "/youtubei/v1/next",
+            "/youtubei/v1/browse",
+            "/youtubei/v1/browse"
+        ])
+        XCTAssertEqual(log.snapshot()[1].value(forHTTPHeaderField: "X-YouTube-Client-Name"), "26")
+        XCTAssertEqual(log.snapshot()[2].value(forHTTPHeaderField: "X-YouTube-Client-Name"), "67")
+        XCTAssertEqual(log.bodyObject(at: 1)["browseId"] as? String, "MPLY999")
+        XCTAssertEqual(log.bodyObject(at: 2)["browseId"] as? String, "MPLY999")
+
+        // Both sources empty → nil.
+        log.reset()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            if request.url?.path == "/youtubei/v1/next" {
+                return self.stub(body: nextRoot)
+            }
+            return self.stub(body: "{}")
+        }
+        let none = try await provider.lyrics(for: Track(id: "vid123", title: "X", source: .youtube))
+        XCTAssertNil(none)
+        XCTAssertEqual(log.count(), 3)
+
+        // No lyrics browse id → nil with only the next call.
+        log.reset()
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: "{}")
+        }
+        let missing = try await provider.lyrics(for: Track(id: "vid123", title: "X", source: .youtube))
+        XCTAssertNil(missing)
+        XCTAssertEqual(log.count(), 1)
+    }
+
+    // MARK: - Pass 8: suggestions
+
+    func testProviderSuggestWithStub() async throws {
+        let settings = try makeSettings()
+        try seedVisitor(settings)
+        let log = YTRequestLog()
+        let auth = makeTestAuth()
+        let suggestRoot = """
+        {
+          "contents": {
+            "a": {"query": "neon nights"},
+            "b": {"suggestion": "neon nights"},
+            "c": {"suggestion": "neon artist"}
+          }
+        }
+        """
+        YTStubURLProtocol.handler = { request in
+            log.record(request)
+            return self.stub(body: suggestRoot)
+        }
+        let provider = try makeProvider(settings: settings, session: makeStubbedSession(), auth: { auth })
+
+        let empty = try await provider.suggest("   ")
+        XCTAssertEqual(empty, [])
+        XCTAssertEqual(log.count(), 0)
+
+        let suggestions = try await provider.suggest("  neon  ")
+        XCTAssertEqual(suggestions, ["neon nights", "neon artist"])
+        XCTAssertEqual(log.count(), 1)
+        XCTAssertEqual(log.urls().map { $0.path }, ["/youtubei/v1/music/get_search_suggestions"])
+        let body = log.bodyObject(at: 0)
+        XCTAssertEqual(body["input"] as? String, "neon")
+        XCTAssertEqual(clientContext(body)["clientName"] as? String, "WEB_REMIX")
+        // Session still attaches when signed in even though authenticated=false.
+        let cookie = log.snapshot()[0].value(forHTTPHeaderField: "Cookie") ?? ""
+        XCTAssertTrue(cookie.contains("SAPISID=TEST_SAPISID"))
+    }
 }

@@ -17,13 +17,16 @@ private enum HomeFetchOutcome: Sendable {
     case cancelled
 }
 
-/// The Home cover (00 表紙): what is playing, the shelves SoundCloud,
-/// YouTube Music and TIDAL have for today, and what lives on this iPhone.
-/// Each provider is asked at once; each keeps its own loading, error and
-/// retry state so one failing never hides another. TIDAL's block appears
-/// only when signed in with shelves to show (signed out → no block, no
-/// error). Shelves push playlist and artist pages inside the place's own
-/// NavigationStack; song cards resolve their track and play.
+/// The Home cover (00 表紙): what is playing, "Jump back in" (the last two
+/// weeks' distinct plays), "Picked for you" (ranked from the loaded shelves,
+/// recent plays and top artists), the shelves SoundCloud, YouTube Music and
+/// TIDAL have for today, "Your listening" (a week datasheet, two 14-day
+/// readings and a way into the Recap), and what lives on this iPhone. Each
+/// provider is asked at once; each keeps its own loading, error and retry
+/// state so one failing never hides another. TIDAL's block appears only when
+/// signed in with shelves to show (signed out → no block, no error). Shelves
+/// push playlist and artist pages inside the place's own NavigationStack; song
+/// cards resolve their track and play.
 struct HomeView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(LithicOverlayCenter.self) private var overlays
@@ -36,6 +39,8 @@ struct HomeView: View {
     /// Providers Home counts as sources and asks for shelves: the catalogue
     /// providers plus TIDAL (signed-out TIDAL answers with no shelves).
     private static let homeProviders: [ProviderID] = BrowseCopy.catalogProviders + [.tidal]
+    private static let readingDays = 14
+    private static let jumpBackWindow: TimeInterval = 14 * 86_400
 
     @State private var path: [BrowseRoute] = []
     @State private var providerStates: [ProviderID: ProviderHomeState] = [
@@ -48,6 +53,11 @@ struct HomeView: View {
     @State private var retryGenerations: [ProviderID: Int] = [:]
     @State private var loadTask: Task<Void, Never>?
     @State private var pendingSongID: String?
+    @State private var recentTracks: [Track] = []
+    @State private var listeningDays: ListeningDays?
+    @State private var listeningStats: ListeningStats?
+    @State private var hasLoadedInsights = false
+    @State private var pickedItems: [BrowseItem] = []
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -83,6 +93,30 @@ struct HomeView: View {
                     .padding(.top, LithicMetrics.sectionTitleGap)
                     .lithicReveal(1)
 
+                if showsJumpBackIn {
+                    LithicBrowseShelf(
+                        title: "Jump back in",
+                        mark: LithicOrdinal.mark(jumpBackInNumber, of: sectionTotal),
+                        items: jumpBackInItems,
+                        busyItemID: pendingSongID,
+                        onSelect: { item in handle(item) }
+                    )
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(2)
+                }
+
+                if showsPicked {
+                    LithicBrowseShelf(
+                        title: "Picked for you",
+                        mark: LithicOrdinal.mark(pickedNumber, of: sectionTotal),
+                        items: pickedItems,
+                        busyItemID: pendingSongID,
+                        onSelect: { item in handle(item) }
+                    )
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(2)
+                }
+
                 providerBlocks
                     .padding(.top, LithicMetrics.headerBottom)
 
@@ -104,7 +138,11 @@ struct HomeView: View {
                     .lithicReveal(2)
                 }
 
-                LithicSectionHead(title: "On this iPhone", mark: LithicOrdinal.mark(sectionTotal, of: sectionTotal))
+                yourListeningSection
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .lithicReveal(3)
+
+                LithicSectionHead(title: "On this iPhone", mark: LithicOrdinal.mark(onThisPhoneNumber, of: sectionTotal))
                     .padding(.top, LithicMetrics.headerBottom)
                     .lithicReveal(3)
                 factsSlab
@@ -122,7 +160,14 @@ struct HomeView: View {
             await reloadAll()
         }
         .task {
+            refreshInsights()
             await startLoadIfNeeded()
+        }
+        .onChange(of: path) { _, _ in
+            refreshInsights()
+        }
+        .onChange(of: providerStates) { _, _ in
+            recomputePicked()
         }
         .animation(reduceMotion ? nil : LithicMotion.quickAnimation, value: providerStates)
     }
@@ -164,6 +209,260 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    // MARK: Jump back in, Picked for you and Your listening
+
+    private var jumpBackInItems: [BrowseItem] {
+        recentTracks.map { track in
+            BrowseItem(
+                id: track.id,
+                kind: .song,
+                title: track.title,
+                subtitle: track.artistLine,
+                thumbnailURL: track.thumbnailURL.flatMap { URL(string: $0) },
+                provider: track.source
+            )
+        }
+    }
+
+    private var showsJumpBackIn: Bool {
+        !jumpBackInItems.isEmpty
+    }
+
+    private var showsPicked: Bool {
+        !pickedItems.isEmpty
+    }
+
+    private var loadedShelfItems: [BrowseItem] {
+        var items: [BrowseItem] = []
+        for id in visibleProviders {
+            if case .loaded(let shelves) = state(for: id) {
+                for shelf in shelves {
+                    items.append(contentsOf: shelf.items)
+                }
+            }
+        }
+        return items
+    }
+
+    private var listeningFacts: [LithicFact] {
+        guard hasLoadedInsights, let stats = listeningStats else { return [] }
+        var rows: [LithicFact] = []
+        if stats.plays > 0 {
+            rows.append(LithicFact(label: "Plays this week", value: "\(stats.plays)"))
+        }
+        if stats.knownDurationSeconds > 0 {
+            rows.append(LithicFact(
+                label: "Time listening",
+                value: InsightCopy.listeningTime(seconds: stats.knownDurationSeconds)
+            ))
+        }
+        if let artist = stats.topArtists.first {
+            let name = artist.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                rows.append(LithicFact(label: "Top artist", value: name))
+            }
+        }
+        if let track = stats.topTracks.first {
+            let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty {
+                let artists = track.artists.trimmingCharacters(in: .whitespacesAndNewlines)
+                rows.append(LithicFact(
+                    label: "Top song",
+                    value: artists.isEmpty ? title : "\(title), \(artists)"
+                ))
+            }
+        }
+        return rows
+    }
+
+    private var readingDays: [DailyListening] {
+        guard hasLoadedInsights, let days = listeningDays?.days, days.count >= 2 else { return [] }
+        return days
+    }
+
+    private var totalPlaysInReading: Int {
+        readingDays.reduce(0) { $0 + $1.plays }
+    }
+
+    private var totalSecondsInReading: Int64 {
+        readingDays.reduce(0) { $0 + $1.knownDurationSeconds }
+    }
+
+    private var showsListeningCharts: Bool {
+        !readingDays.isEmpty && totalPlaysInReading > 0
+    }
+
+    private var showsListeningQuiet: Bool {
+        hasLoadedInsights && totalPlaysInReading == 0
+    }
+
+    private var hasListeningContent: Bool {
+        !listeningFacts.isEmpty || showsListeningCharts || showsListeningQuiet
+    }
+
+    private var yourListeningSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            LithicSectionHead(
+                title: "Your listening",
+                mark: LithicOrdinal.mark(yourListeningNumber, of: sectionTotal)
+            )
+            LithicSlab {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !listeningFacts.isEmpty {
+                        LithicFacts(rows: listeningFacts)
+                    }
+                    if showsListeningCharts {
+                        if !listeningFacts.isEmpty {
+                            LithicHairline(color: theme.colors.vein)
+                                .padding(.vertical, LithicMetrics.sectionTitleGap)
+                        }
+                        listeningReadings
+                    } else if showsListeningQuiet {
+                        if !listeningFacts.isEmpty {
+                            LithicHairline(color: theme.colors.vein)
+                                .padding(.top, LithicMetrics.sectionTitleGap)
+                        }
+                        LithicText(
+                            "Play something and your days draw here.",
+                            role: .body,
+                            color: theme.colors.fg2
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, listeningFacts.isEmpty ? 0 : LithicMetrics.sectionTitleGap)
+                    }
+                    if hasListeningContent {
+                        LithicHairline(color: theme.colors.vein)
+                            .padding(.top, LithicMetrics.sectionTitleGap)
+                    }
+                    HStack(spacing: 8) {
+                        LithicPlaqueButton(
+                            title: "Whole week",
+                            systemImage: "calendar",
+                            tier: .line,
+                            size: .small
+                        ) {
+                            LithicHaptics.select()
+                            path.append(.recap)
+                        }
+                        .accessibilityHint(Text("Opens the Recap for this week"))
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, hasListeningContent ? LithicMetrics.sectionTitleGap : 0)
+                }
+            }
+            .padding(.top, LithicMetrics.sectionTitleGap)
+        }
+    }
+
+    private var listeningReadings: some View {
+        let days = readingDays
+        let totalPlays = totalPlaysInReading
+        let totalSeconds = totalSecondsInReading
+        let busiest = busiestDay(in: days)
+        let busiestDate = days.isEmpty ? "" : days[busiest].date
+        let averageSeconds = days.isEmpty ? 0 : totalSeconds / Int64(days.count)
+        let axisLeading = InsightCopy.shortDate(days.first?.date ?? "")
+        let axisMiddle = InsightCopy.shortDate(days.isEmpty ? "" : days[days.count / 2].date)
+        return VStack(alignment: .leading, spacing: LithicMetrics.sectionBelow) {
+            listeningReading(
+                name: "Plays",
+                figure: "\(totalPlays)",
+                values: days.map { Double($0.plays) },
+                tint: theme.colors.sel,
+                axisLeading: axisLeading,
+                axisMiddle: axisMiddle,
+                axisTrailing: "Today",
+                proof: "Last \(days.count) days, most on \(InsightCopy.dayName(busiestDate))",
+                accessibilityLabel: "Plays per day, last \(days.count) days",
+                accessibilityValue: "\(totalPlays) plays, most on \(InsightCopy.dayName(busiestDate))"
+            )
+            listeningReading(
+                name: "Listening time",
+                figure: InsightCopy.listeningTime(seconds: totalSeconds),
+                values: days.map { Double($0.knownDurationSeconds) / 60 },
+                tint: theme.colors.lapis,
+                axisLeading: axisLeading,
+                axisMiddle: axisMiddle,
+                axisTrailing: "Today",
+                proof: "About \(InsightCopy.listeningTime(seconds: averageSeconds)) a day",
+                accessibilityLabel: "Listening time per day, last \(days.count) days",
+                accessibilityValue: "\(InsightCopy.listeningTime(seconds: totalSeconds)) total, about \(InsightCopy.listeningTime(seconds: averageSeconds)) a day"
+            )
+        }
+    }
+
+    private func listeningReading(
+        name: String,
+        figure: String,
+        values: [Double],
+        tint: Color,
+        axisLeading: String,
+        axisMiddle: String,
+        axisTrailing: String,
+        proof: String,
+        accessibilityLabel: String,
+        accessibilityValue: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            LithicText(name, role: .caption, color: theme.colors.fg2, lineLimit: 1)
+            LithicText(figure, role: .section, color: theme.colors.fg, lineLimit: 1)
+                .padding(.top, 2)
+            LithicBarChart(
+                values: values,
+                height: 44,
+                tint: tint,
+                accessibilityLabel: accessibilityLabel,
+                accessibilityValue: accessibilityValue
+            )
+            .padding(.top, 8)
+            LithicChartAxis(leading: axisLeading, middle: axisMiddle, trailing: axisTrailing)
+                .padding(.top, 4)
+            LithicText(proof, role: .caption, color: theme.colors.fg3, lineLimit: 2)
+                .padding(.top, 4)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func busiestDay(in days: [DailyListening]) -> Int {
+        var busiest = 0
+        for (index, day) in days.enumerated() where day.plays > 0 {
+            if day.plays >= days[busiest].plays {
+                busiest = index
+            }
+        }
+        return busiest
+    }
+
+    @MainActor
+    private func refreshInsights() {
+        let now = Date()
+        let localIDs = Set(env.library.tracks.map(\.id))
+        recentTracks = env.history.recentUnique(
+            since: now.addingTimeInterval(-Self.jumpBackWindow),
+            limit: 12
+        ).filter { track in
+            !track.isLocal || localIDs.contains(track.id)
+        }
+        listeningDays = env.history.listeningDays(days: Self.readingDays)
+        listeningStats = env.history.listeningStats()
+        hasLoadedInsights = true
+        recomputePicked()
+    }
+
+    @MainActor
+    private func recomputePicked() {
+        let pool = loadedShelfItems
+        guard !pool.isEmpty else {
+            pickedItems = []
+            return
+        }
+        pickedItems = PickedForYou.rank(
+            items: pool,
+            recentTracks: recentTracks,
+            topArtists: listeningStats?.topArtists ?? []
+        )
     }
 
     // MARK: Provider shelves
@@ -255,9 +554,10 @@ struct HomeView: View {
     }
 
     /// 1-based section number of a provider's first shelf: Now playing is 1,
-    /// then every shelf of the providers before it.
+    /// then Jump back in and Picked for you when they show, then every shelf
+    /// of the providers before it.
     private func shelfStartIndex(for provider: ProviderID) -> Int {
-        var index = 2
+        var index = providerStartNumber
         for id in visibleProviders {
             if id == provider { break }
             if case .loaded(let shelves) = state(for: id) {
@@ -276,10 +576,17 @@ struct HomeView: View {
         }
     }
 
-    /// Now playing + every shelf + "On this iPhone".
-    private var sectionTotal: Int {
-        1 + totalShelfCount + 1
+    private var jumpBackInNumber: Int { 2 }
+    private var pickedNumber: Int { showsJumpBackIn ? 3 : 2 }
+    private var providerStartNumber: Int {
+        2 + (showsJumpBackIn ? 1 : 0) + (showsPicked ? 1 : 0)
     }
+    private var yourListeningNumber: Int { providerStartNumber + totalShelfCount }
+    private var onThisPhoneNumber: Int { yourListeningNumber + 1 }
+
+    /// Now playing + the two personal shelves when shown + every shelf +
+    /// "Your listening" + "On this iPhone".
+    private var sectionTotal: Int { onThisPhoneNumber }
 
     private var hasAnyShelves: Bool {
         visibleProviders.contains { id in
@@ -324,6 +631,21 @@ struct HomeView: View {
     @MainActor
     private func playSong(_ item: BrowseItem) {
         guard pendingSongID == nil else { return }
+        // Local tracks in "Jump back in" already live in the library: play the
+        // library copy directly (a local file has no provider to resolve).
+        if item.provider == .local {
+            if let track = env.library.tracks.first(where: { $0.id == item.id }) {
+                env.playback.play(tracks: [track], startingAt: 0)
+                LithicHaptics.tap()
+            } else {
+                overlays.present(LithicDialogModel(
+                    title: "Could not play “\(item.title)”",
+                    message: "This song is no longer in your library on this iPhone.",
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
+            }
+            return
+        }
         guard let provider = env.providers.provider(for: item.provider) else {
             overlays.present(LithicDialogModel(
                 title: "Could not play “\(item.title)”",
@@ -386,6 +708,7 @@ struct HomeView: View {
 
     @MainActor
     private func reloadAll() async {
+        refreshInsights()
         loadGeneration &+= 1
         let gen = loadGeneration
         let registry = env.providers

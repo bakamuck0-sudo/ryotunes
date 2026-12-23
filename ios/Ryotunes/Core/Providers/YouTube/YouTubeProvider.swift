@@ -494,3 +494,203 @@ final class YouTubeProvider: MusicProvider, Sendable {
         )
     }
 }
+
+// MARK: - Playlist editing (pass 8)
+
+extension YouTubeProvider: PlaylistEditor {
+
+    /// Drops a leading `VL` after trimming (Go `strings.TrimPrefix(id, "VL")`).
+    private func rawPlaylistID(_ id: String) -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("VL") {
+            return String(trimmed.dropFirst(2))
+        }
+        return trimmed
+    }
+
+    /// `playlist/create {title, privacyStatus: "PRIVATE"}` → raw playlist id.
+    func createPlaylist(title: String) async throws -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let root = try await client.post(
+            "playlist/create",
+            body: ["title": trimmed, "privacyStatus": "PRIVATE"],
+            client: .webRemix,
+            authenticated: true
+        )
+        guard let playlistID = YouTubeParser.findString(root, keys: ["playlistId"]),
+              !playlistID.isEmpty else {
+            throw ProviderError.decoding("create_playlist: no playlistId in response")
+        }
+        return playlistID
+    }
+
+    /// `browse/edit_playlist` with one add action.
+    func addToPlaylist(playlistID: String, trackID: String) async throws {
+        let actions: [[String: Any]] = [[
+            "action": "ACTION_ADD_VIDEO",
+            "addedVideoId": trackID
+        ]]
+        try await editPlaylist(playlistID: playlistID, actions: actions)
+    }
+
+    /// `browse/edit_playlist` with one remove action.
+    func removeFromPlaylist(playlistID: String, trackID: String, setVideoID: String) async throws {
+        let actions: [[String: Any]] = [[
+            "action": "ACTION_REMOVE_VIDEO",
+            "setVideoId": setVideoID,
+            "removedVideoId": trackID
+        ]]
+        try await editPlaylist(playlistID: playlistID, actions: actions)
+    }
+
+    /// Shared `browse/edit_playlist` call: maps `STATUS_FAILED` to
+    /// `.duplicate` when `dedupeOption` is present, else `.unavailable`.
+    private func editPlaylist(playlistID: String, actions: [[String: Any]]) async throws {
+        let root = try await client.post(
+            "browse/edit_playlist",
+            body: ["playlistId": rawPlaylistID(playlistID), "actions": actions],
+            client: .webRemix,
+            authenticated: true
+        )
+        if YouTubeParser.findString(root, keys: ["status"]) == "STATUS_FAILED" {
+            if YouTubeParser.findString(root, keys: ["dedupeOption"]) != nil {
+                throw PlaylistEditError.duplicate
+            }
+            throw ProviderError.unavailable
+        }
+    }
+}
+
+// MARK: - Album saving (pass 8)
+
+extension YouTubeProvider: AlbumSaver {
+
+    /// Adds or removes an album playlist from the account library (Go
+    /// `SetAlbumSaved`). `MPRE…` album browse ids are resolved to their
+    /// `OLAK5uy_…` audio playlist first.
+    func setAlbumSaved(albumID: String, saved: Bool) async throws {
+        let trimmed = albumID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var targetID = trimmed.hasPrefix("VL") ? String(trimmed.dropFirst(2)) : trimmed
+        if trimmed.hasPrefix("MPRE") {
+            let root = try await client.post(
+                "browse",
+                body: ["browseId": trimmed],
+                client: .webRemix,
+                authenticated: true
+            )
+            var found: String?
+            YTWalk.ordered(root) { map in
+                guard found == nil else { return }
+                if let candidate = YTJSON.nonEmptyString(map["playlistId"]),
+                   candidate.hasPrefix("OLAK5uy_") {
+                    found = candidate
+                }
+            }
+            guard let playlistID = found else {
+                throw ProviderError.notFound
+            }
+            targetID = playlistID
+        }
+        let endpoint = saved ? "like/like" : "like/removelike"
+        _ = try await client.post(
+            endpoint,
+            body: ["target": ["playlistId": targetID]],
+            client: .webRemix,
+            authenticated: true
+        )
+    }
+}
+
+// MARK: - Radio (pass 8)
+
+extension YouTubeProvider: RadioStarter {
+
+    /// `next {videoId, isAudioOnly: true}` (guest ok) → rows with video rows
+    /// filtered out, except the seed itself.
+    func startRadio(trackID: String) async throws -> [Track] {
+        let videoID = trackID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !videoID.isEmpty else { throw ProviderError.notFound }
+        let root = try await client.post(
+            "next",
+            body: ["videoId": videoID, "isAudioOnly": true],
+            client: .webRemix
+        )
+        return YouTubeParser.trackRows(in: root)
+            .filter { !$0.isVideo || $0.track.id == videoID }
+            .map { $0.track }
+    }
+}
+
+// MARK: - Lyrics (pass 8)
+
+extension YouTubeProvider: Lyricist {
+
+    /// Timed lyrics via IOS_MUSIC, falling back to plain lyrics via WEB_REMIX
+    /// (Go `Lyrics`). Returns nil when YouTube has no lyrics for the track.
+    func lyrics(for track: Track) async throws -> Lyrics? {
+        let videoID = track.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !videoID.isEmpty else { return nil }
+        let nextRoot = try await client.post(
+            "next",
+            body: ["videoId": videoID, "isAudioOnly": true],
+            client: .webRemix
+        )
+        var browseID = YouTubeParser.findString(nextRoot, keys: ["lyricsBrowseId"]) ?? ""
+        if browseID.isEmpty {
+            var found: String?
+            YTWalk.ordered(nextRoot) { map in
+                guard found == nil else { return }
+                if let candidate = YTJSON.nonEmptyString(map["browseId"]),
+                   candidate.hasPrefix("MPLY") {
+                    found = candidate
+                }
+            }
+            browseID = found ?? ""
+        }
+        guard !browseID.isEmpty else { return nil }
+
+        do {
+            let timedRoot = try await client.post(
+                "browse",
+                body: ["browseId": browseID],
+                client: .iosMusic
+            )
+            let lines = YouTubeParser.timedLyrics(from: timedRoot)
+            if !lines.isEmpty {
+                return Lyrics(source: "YouTube Music", synced: true, lines: lines)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Timed browse failed: try the plain fallback.
+        }
+
+        let plainRoot = try await client.post(
+            "browse",
+            body: ["browseId": browseID],
+            client: .webRemix
+        )
+        let lines = YouTubeParser.plainLyrics(from: plainRoot)
+        guard !lines.isEmpty else { return nil }
+        return Lyrics(source: "YouTube Music", synced: false, lines: lines)
+    }
+}
+
+// MARK: - Search suggestions (pass 8)
+
+extension YouTubeProvider: Suggesting {
+
+    /// `music/get_search_suggestions {input}` with the guest client; the
+    /// session still attaches when signed in (WEB_REMIX is loginSupported).
+    func suggest(_ query: String) async throws -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let root = try await client.post(
+            "music/get_search_suggestions",
+            body: ["input": trimmed],
+            client: .webRemix,
+            authenticated: false
+        )
+        return YouTubeParser.suggestions(from: root)
+    }
+}

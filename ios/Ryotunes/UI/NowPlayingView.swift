@@ -15,10 +15,16 @@ import Foundation
 /// from liked" placard, a failure puts the heart back and explains why.
 ///
 /// "Lyrics" opens a full-screen lyrics cover over this one (synced lines
-/// follow playback, tapping a line seeks); "Add to playlist" opens the shared
-/// picker, which adds any current track (local or provider) to a device
-/// playlist or to a new one, then dismisses with the "Added to “Title”"
-/// placard raised here.
+/// follow playback, tapping a line seeks; the active line can highlight word
+/// by word from `LyricsKaraoke`, with romanized lines as captions); "Add to
+/// playlist" opens the shared picker, which adds any current track (local or
+/// provider) to a device playlist, a YouTube Music playlist, or a new one,
+/// then dismisses with the "Added to “Title”" placard raised here.
+///
+/// Pass 8 also gives the queue "Reorder" (a drag-reorder cover using
+/// `moveInQueue`), "Save queue" (prompt then `QueuePlaylistSaver`) and "Clear
+/// queue" (confirm then `clearQueue()`), and adds "Start radio" for YouTube
+/// Music tracks (`RadioStarter.startRadio`, played as a new context queue).
 struct NowPlayingView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
@@ -42,6 +48,16 @@ struct NowPlayingView: View {
     /// The track the add-to-playlist cover is adding. Non-nil presents the
     /// picker.
     @State private var addTrack: Track?
+
+    /// The "Save queue as playlist" prompt. Drawn as an overlay inside the
+    /// cover so the keyboard and scrim behave like the Library's prompt.
+    @State private var saveQueuePrompt: LithicPromptModel?
+
+    /// Presents the queue's drag-reorder cover.
+    @State private var showQueueReorder = false
+
+    /// The track whose radio request is in flight; its plaque wears the seal.
+    @State private var startingRadioTrackID: String?
 
     /// Now Playing is a full-screen cover above RootView and outside its
     /// overlay centre, so its placards and dialogs are drawn here with the
@@ -73,9 +89,11 @@ struct NowPlayingView: View {
                             canRate: canRate(track),
                             isLiked: isLiked(track),
                             isRating: ratingTrackIDs.contains(track.id),
+                            isStartingRadio: startingRadioTrackID == track.id,
                             onToggleLike: { toggleLike(track) },
                             onOpenLyrics: { lyricsTrack = track },
-                            onAddToPlaylist: { addTrack = track }
+                            onAddToPlaylist: { addTrack = track },
+                            onStartRadio: { startRadio(track) }
                         )
                         .padding(.top, LithicMetrics.slabInset)
 
@@ -85,8 +103,12 @@ struct NowPlayingView: View {
                         NowPlayingTransport(playback: env.playback)
                             .padding(.top, LithicSpace.s2)
 
-                        NowPlayingQueueSection()
-                            .padding(.top, LithicSpace.s5)
+                        NowPlayingQueueSection(
+                            onReorder: { showQueueReorder = true },
+                            onSave: { presentSaveQueuePrompt() },
+                            onClear: { confirmClearQueue() }
+                        )
+                        .padding(.top, LithicSpace.s5)
 
                         LithicColophon(pageID: "now playing")
                             .padding(.top, LithicMetrics.pageBottom)
@@ -112,13 +134,21 @@ struct NowPlayingView: View {
             }
         }
         .overlay {
-            if let dialog = overlays.dialog {
-                LithicDialogView(model: dialog, onDismiss: { overlays.dismissDialog() })
-                    .transition(.opacity)
+            ZStack {
+                if let dialog = overlays.dialog {
+                    LithicDialogView(model: dialog, onDismiss: { overlays.dismissDialog() })
+                        .transition(.opacity)
+                }
+                if let prompt = saveQueuePrompt {
+                    LithicPromptDialogView(model: prompt, onDismiss: { saveQueuePrompt = nil })
+                        .id(prompt.id)
+                        .transition(.opacity)
+                }
             }
+            .animation(reduceMotion ? nil : LithicMotion.dialogInAnimation, value: overlays.dialog?.id)
+            .animation(reduceMotion ? nil : LithicMotion.dialogInAnimation, value: saveQueuePrompt?.id)
         }
         .animation(reduceMotion ? nil : LithicMotion.placardInAnimation, value: overlays.placard?.id)
-        .animation(reduceMotion ? nil : LithicMotion.dialogInAnimation, value: overlays.dialog?.id)
         .fullScreenCover(item: $lyricsTrack) { track in
             NowPlayingLyricsView(fallbackTrack: track)
                 .environment(env)
@@ -130,6 +160,11 @@ struct NowPlayingView: View {
             })
             .environment(env)
             .environment(\.lithicTheme, theme)
+        }
+        .fullScreenCover(isPresented: $showQueueReorder) {
+            QueueReorderView()
+                .environment(env)
+                .environment(\.lithicTheme, theme)
         }
     }
 
@@ -187,6 +222,109 @@ struct NowPlayingView: View {
                 overlayCenter.present(LithicDialogModel(
                     title: nextLiked ? "Could not like “\(title)”" : "Could not remove the like from “\(title)”",
                     message: BrowseCopy.errorMessage(for: error, provider: source),
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
+            }
+        }
+    }
+
+    // MARK: - Queue actions and radio
+
+    @MainActor
+    private func startRadio(_ track: Track) {
+        guard startingRadioTrackID == nil else { return }
+        guard TrackRadioAction.canStart(track, provider: env.providers.provider(forTrack: track)) else { return }
+        startingRadioTrackID = track.id
+        LithicHaptics.select()
+        let overlayCenter = overlays
+        let title = track.title
+        let playback = env.playback
+        Task { @MainActor in
+            defer { startingRadioTrackID = nil }
+            do {
+                let tracks = try await TrackRadioAction.fetch(track: track, env: env)
+                guard !Task.isCancelled else { return }
+                guard !tracks.isEmpty else {
+                    overlayCenter.present(LithicDialogModel(
+                        title: "Could not start radio",
+                        message: "YouTube Music did not return any tracks for “\(title)”.",
+                        actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                    ))
+                    return
+                }
+                playback.play(tracks: tracks, startingAt: 0)
+                LithicHaptics.tap()
+                overlayCenter.showPlacard("Radio started")
+            } catch {
+                if error is CancellationError { return }
+                overlayCenter.present(LithicDialogModel(
+                    title: "Could not start radio",
+                    message: ProviderActionCopy.message(for: error, provider: .youtube),
+                    actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
+                ))
+            }
+        }
+    }
+
+    @MainActor
+    private func confirmClearQueue() {
+        let playback = env.playback
+        let overlayCenter = overlays
+        overlayCenter.present(LithicDialogModel(
+            title: "Clear queue?",
+            message: "Every song in the queue is removed and playback stops.",
+            actions: [
+                LithicDialogAction(title: "Cancel", kind: .quiet, action: {}),
+                LithicDialogAction(title: "Clear queue", kind: .danger) {
+                    playback.clearQueue()
+                    LithicHaptics.select()
+                    overlayCenter.showPlacard("Queue cleared")
+                }
+            ]
+        ))
+    }
+
+    @MainActor
+    private func presentSaveQueuePrompt() {
+        guard !env.playback.queue.isEmpty else { return }
+        saveQueuePrompt = LithicPromptModel(
+            title: "Save queue as playlist",
+            message: "Name the playlist. Every song in the queue is saved in order.",
+            placeholder: "Playlist title",
+            confirmTitle: "Save",
+            confirmKind: .gold,
+            initialText: "Queue",
+            onConfirm: { title in saveQueue(title: title) }
+        )
+    }
+
+    @MainActor
+    private func saveQueue(title: String) {
+        let tracks = env.playback.queue.map(\.track)
+        guard !tracks.isEmpty else { return }
+        let provider = env.providers.provider(for: .youtube)
+        let signedIn = env.youtubeAuth.isSignedIn
+        let playlists = env.playlists
+        let overlayCenter = overlays
+        Task { @MainActor in
+            do {
+                let result = try await QueuePlaylistSaver.save(
+                    tracks: tracks,
+                    title: title,
+                    provider: provider,
+                    signedIn: signedIn,
+                    playlists: playlists
+                )
+                if result.isDevicePlaylist {
+                    overlayCenter.showPlacard("Saved “\(result.title)” on this iPhone")
+                } else {
+                    overlayCenter.showPlacard("Saved “\(result.title)” to \(result.destination)")
+                }
+            } catch {
+                if error is CancellationError { return }
+                overlayCenter.present(LithicDialogModel(
+                    title: "Could not save the queue",
+                    message: ProviderActionCopy.message(for: error, provider: .youtube),
                     actions: [LithicDialogAction(title: "Dismiss", kind: .quiet, action: {})]
                 ))
             }
@@ -276,9 +414,11 @@ private struct NowPlayingInfo: View {
     let canRate: Bool
     let isLiked: Bool
     let isRating: Bool
+    let isStartingRadio: Bool
     let onToggleLike: () -> Void
     let onOpenLyrics: () -> Void
     let onAddToPlaylist: () -> Void
+    let onStartRadio: () -> Void
 
     @Environment(\.lithicTheme) private var theme
 
@@ -302,8 +442,14 @@ private struct NowPlayingInfo: View {
                 }
             }
 
-            NowPlayingActionRow(track: track, onOpenLyrics: onOpenLyrics, onAddToPlaylist: onAddToPlaylist)
-                .padding(.top, 8)
+            NowPlayingActionRow(
+                track: track,
+                isStartingRadio: isStartingRadio,
+                onOpenLyrics: onOpenLyrics,
+                onAddToPlaylist: onAddToPlaylist,
+                onStartRadio: onStartRadio
+            )
+            .padding(.top, 8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -322,8 +468,10 @@ private struct NowPlayingInfo: View {
 /// plaque is in the row itself.
 private struct NowPlayingActionRow: View {
     let track: Track
+    let isStartingRadio: Bool
     let onOpenLyrics: () -> Void
     let onAddToPlaylist: () -> Void
+    let onStartRadio: () -> Void
 
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
@@ -334,6 +482,10 @@ private struct NowPlayingActionRow: View {
 
     private var showsDownload: Bool {
         DownloadManager.isDownloadable(track)
+    }
+
+    private var showsRadio: Bool {
+        TrackRadioAction.canStart(track, provider: env.providers.provider(forTrack: track))
     }
 
     private var failureMessage: String? {
@@ -349,6 +501,9 @@ private struct NowPlayingActionRow: View {
                 HStack(spacing: 8) {
                     lyricsButton
                     addButton
+                    if showsRadio {
+                        radioButton
+                    }
                     if showsDownload {
                         downloadButton
                     }
@@ -360,11 +515,19 @@ private struct NowPlayingActionRow: View {
                             downloadButton
                         }
                     }
-                    addButton
+                    HStack(spacing: 8) {
+                        if showsRadio {
+                            radioButton
+                        }
+                        addButton
+                    }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     lyricsButton
                     addButton
+                    if showsRadio {
+                        radioButton
+                    }
                     if showsDownload {
                         downloadButton
                     }
@@ -398,6 +561,20 @@ private struct NowPlayingActionRow: View {
             action: onAddToPlaylist
         )
         .accessibilityHint(Text("Adds this song to one of your playlists"))
+    }
+
+    private var radioButton: some View {
+        LithicPlaqueButton(
+            title: "Start radio",
+            systemImage: "dot.radiowaves.left.and.right",
+            tier: .line,
+            size: .small,
+            busy: isStartingRadio,
+            action: onStartRadio
+        )
+        .accessibilityLabel(Text("Start radio"))
+        .accessibilityValue(Text(isStartingRadio ? "Starting" : ""))
+        .accessibilityHint(Text("Starts a radio station from this song"))
     }
 
     /// The download control, keyed to the track's `DownloadState`:
@@ -639,8 +816,15 @@ private struct NowPlayingTransport: View {
 
 /// The queue below the controls, derived from `env.playback.queue`: numbered
 /// rows with the current track highlighted, tap to play an entry, long press
-/// to remove a later entry.
+/// to remove a later entry. Above the rows sit the queue actions: "Reorder"
+/// (the drag-reorder cover), "Save queue" (prompt then `QueuePlaylistSaver`)
+/// and "Clear queue" (confirm, then `clearQueue()`). The actions wrap into
+/// rows and then a column when three plaques do not fit on one line.
 private struct NowPlayingQueueSection: View {
+    let onReorder: () -> Void
+    let onSave: () -> Void
+    let onClear: () -> Void
+
     @Environment(AppEnvironment.self) private var env
     @Environment(\.lithicTheme) private var theme
 
@@ -657,6 +841,30 @@ private struct NowPlayingQueueSection: View {
                 )
                 .padding(.top, LithicMetrics.sectionTitleGap)
             } else {
+                HStack(spacing: 0) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            reorderButton
+                            saveButton
+                            clearButton
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                reorderButton
+                                saveButton
+                            }
+                            clearButton
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            reorderButton
+                            saveButton
+                            clearButton
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, LithicMetrics.sectionTitleGap)
+
                 VStack(spacing: 0) {
                     ForEach(Array(queue.enumerated()), id: \.element.entryID) { pair in
                         QueueRowView(
@@ -670,6 +878,42 @@ private struct NowPlayingQueueSection: View {
                 .padding(.top, LithicMetrics.sectionTitleGap)
             }
         }
+    }
+
+    private var reorderButton: some View {
+        LithicPlaqueButton(
+            title: "Reorder",
+            systemImage: "arrow.up.arrow.down",
+            tier: .line,
+            size: .small,
+            action: onReorder
+        )
+        .accessibilityLabel(Text("Reorder queue"))
+        .accessibilityHint(Text("Lets you drag songs into a new order"))
+    }
+
+    private var saveButton: some View {
+        LithicPlaqueButton(
+            title: "Save queue",
+            systemImage: "text.badge.plus",
+            tier: .line,
+            size: .small,
+            action: onSave
+        )
+        .accessibilityLabel(Text("Save queue as playlist"))
+        .accessibilityHint(Text("Saves the songs in the queue as a playlist"))
+    }
+
+    private var clearButton: some View {
+        LithicPlaqueButton(
+            title: "Clear queue",
+            systemImage: "trash",
+            tier: .dangerLine,
+            size: .small,
+            action: onClear
+        )
+        .accessibilityLabel(Text("Clear queue"))
+        .accessibilityHint(Text("Removes every song from the queue and stops playback"))
     }
 }
 
@@ -733,6 +977,182 @@ private struct QueueRowView: View {
         .accessibilityValue(Text(isCurrent ? (isPlaying ? "Now playing" : "Paused") : ""))
         .accessibilityAddTraits(.isButton)
         .accessibilityHint(Text(isCurrent ? "Plays this track again" : "Plays this track now"))
+    }
+}
+
+// MARK: - Queue reorder
+
+/// The queue's drag-reorder cover, opened from the queue's "Reorder" plaque:
+/// a transparent `List` in edit mode whose rows carry `.onMove`. Each move
+/// updates the local list at once and calls `env.playback.moveInQueue`; the
+/// list syncs back if playback changes the queue while the cover is open.
+/// "Done" closes the cover; every move is already saved.
+private struct QueueReorderView: View {
+    @Environment(AppEnvironment.self) private var env
+    @Environment(\.lithicTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var rows: [QueueEntry] = []
+    @State private var editMode: EditMode = .active
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            theme.colors.ground
+                .ignoresSafeArea()
+            RegistrationSheet()
+                .ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .center, spacing: 13) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            LithicText(
+                                "Edit order",
+                                role: .monoSm,
+                                color: theme.colors.fg3,
+                                tracking: 1.2,
+                                uppercase: true,
+                                lineLimit: 1
+                            )
+                            LithicText("Up next", role: .section, color: theme.colors.fg, lineLimit: 2)
+                                .accessibilityAddTraits(.isHeader)
+                        }
+                        Spacer(minLength: 8)
+                        LithicPlaqueButton(title: "Done", systemImage: "checkmark", tier: .on, size: .small) {
+                            dismiss()
+                        }
+                        .accessibilityHint(Text("Closes the queue order; every move is already saved"))
+                    }
+                    .padding(.top, 4)
+                    LithicText(
+                        "Drag a song by its handle to move it. The queue updates straight away.",
+                        role: .detail,
+                        color: theme.colors.fg2
+                    )
+                    .padding(.top, 8)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, LithicMetrics.pageInset)
+                .padding(.top, 4)
+
+                if rows.isEmpty {
+                    EmptyState(
+                        systemImage: "music.note.list",
+                        title: "Nothing queued",
+                        message: "Play something and the next tracks show here."
+                    )
+                    .padding(.top, LithicMetrics.headerBottom)
+                    .padding(.horizontal, LithicMetrics.pageInset)
+                } else {
+                    List {
+                        ForEach(Array(rows.enumerated()), id: \.element.entryID) { pair in
+                            ReorderQueueRow(
+                                index: pair.offset,
+                                entry: pair.element,
+                                isCurrent: pair.offset == env.playback.currentIndex,
+                                isPlaying: env.playback.isPlaying,
+                                isLast: pair.offset == rows.count - 1
+                            )
+                            .listRowInsets(EdgeInsets(
+                                top: 0,
+                                leading: LithicMetrics.pageInset,
+                                bottom: 0,
+                                trailing: LithicMetrics.pageInset
+                            ))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                        }
+                        .onMove { source, destination in
+                            move(from: source, to: destination)
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .environment(\.editMode, $editMode)
+                    .padding(.top, LithicMetrics.sectionTitleGap)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                NowPlayingTopBar(
+                    onClose: { dismiss() },
+                    runningLine: "Queue",
+                    gloss: "音楽",
+                    closeLabel: "Close queue order"
+                )
+            }
+        }
+        .onAppear {
+            rows = env.playback.queue
+            editMode = .active
+        }
+        .onChange(of: env.playback.queue) { _, newQueue in
+            if rows != newQueue {
+                rows = newQueue
+            }
+        }
+    }
+
+    @MainActor
+    private func move(from source: IndexSet, to destination: Int) {
+        guard let from = source.first else { return }
+        // `onMove` reports an insertion offset before removal; `moveInQueue`
+        // takes the moved row's final zero-based position.
+        let target = destination > from ? destination - 1 : destination
+        var updated = rows
+        updated.move(fromOffsets: source, toOffset: destination)
+        rows = updated
+        env.playback.moveInQueue(from: from, to: target)
+        LithicHaptics.select()
+    }
+}
+
+/// One row in the queue reorder list: the queue row's measurements (ordinal
+/// or moving bars, title over artists, duration, vein hairline) without the
+/// play button, because in edit mode the row belongs to the drag handle.
+private struct ReorderQueueRow: View {
+    let index: Int
+    let entry: QueueEntry
+    let isCurrent: Bool
+    let isPlaying: Bool
+    let isLast: Bool
+
+    @Environment(\.lithicTheme) private var theme
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: LithicMetrics.sectionTitleGap) {
+                Group {
+                    if isCurrent {
+                        NowPlayingBars(isPlaying: isPlaying)
+                            .frame(width: 22, height: 14, alignment: .leading)
+                    } else {
+                        LithicText(String(format: "%02d", index + 1), role: .mono, color: theme.colors.fg3, tracking: 0.4)
+                    }
+                }
+                .frame(width: 26, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    LithicText(entry.track.title, role: .row, color: theme.colors.fg, lineLimit: 1)
+                    LithicText(entry.track.artistLine, role: .detail, color: theme.colors.fg2, lineLimit: 1)
+                }
+
+                Spacer(minLength: 8)
+
+                LithicText(entry.track.durationClock, role: .mono, color: theme.colors.fg3, tracking: 0.2)
+            }
+            .padding(.horizontal, LithicMetrics.contentInsetCompact)
+            .padding(.vertical, 8)
+            .frame(minHeight: 56)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(Text("\(entry.track.title), \(entry.track.artistLine), \(entry.track.durationClock)"))
+            .accessibilityValue(Text(isCurrent ? (isPlaying ? "Now playing" : "Paused") : ""))
+
+            if !isLast {
+                LithicHairline(color: theme.colors.vein)
+            }
+        }
     }
 }
 
@@ -803,6 +1223,7 @@ private struct NowPlayingLyricsView: View {
 
     @State private var phase: LyricsPhase = .loading
     @State private var timedLines: [TimedLyricLine] = []
+    @State private var karaokeByLine: [Int: KaraokeLine] = [:]
 
     private enum LyricsPhase {
         case loading
@@ -891,7 +1312,11 @@ private struct NowPlayingLyricsView: View {
                     noLyricsState
                 }
             } else if synced {
-                SyncedLyricsView(lines: lyrics.lines, timedLines: timedLines)
+                SyncedLyricsView(
+                    lines: lyrics.lines,
+                    timedLines: timedLines,
+                    karaokeByLine: karaokeByLine
+                )
             } else {
                 PlainLyricsView(lines: lyrics.lines)
             }
@@ -944,10 +1369,16 @@ private struct NowPlayingLyricsView: View {
     private func load(_ track: Track) async {
         phase = .loading
         timedLines = []
+        karaokeByLine = [:]
         let result = await env.lyrics.lyrics(for: track)
         guard !Task.isCancelled else { return }
         if let result {
             timedLines = LyricLineTiming.timedLines(in: result.lines)
+            var prepared: [Int: KaraokeLine] = [:]
+            for line in LyricsKaraoke.prepare(lines: result.lines) {
+                prepared[line.lineIndex] = line
+            }
+            karaokeByLine = prepared
             phase = .loaded(result)
         } else {
             phase = .notFound
@@ -960,13 +1391,19 @@ private struct NowPlayingLyricsView: View {
 /// The synced lyrics: a centred column of lines over the paper. The active
 /// line (the last one whose timestamp has passed) wears the `section` role in
 /// `fg` with a small `sel` blade under it; the others rest in `proof` `fg2`.
-/// When the active index changes the list scrolls it to the centre over 240 ms
-/// OutCubic (no animation under reduced motion); the scroll fires on index
-/// change only, so it never fights a thumb that is dragging the list between
-/// line changes. Tapping a timed line seeks playback to it.
+/// With "Word by word" on (the default) the active line's words flow and wrap
+/// centred: unsung words rest in `fg2`, sung words fill in `sel` from the left
+/// edge as the clock advances (with motion reduced, a started word is fully
+/// highlighted instead of filling). A romanized line, when the lyrics carry
+/// one, sits under the main line as a caption. When the active index changes
+/// the list scrolls it to the centre over 240 ms OutCubic (no animation under
+/// reduced motion); the scroll fires on index change only, so it never fights
+/// a thumb that is dragging the list between line changes. Tapping a timed
+/// line seeks playback to it.
 private struct SyncedLyricsView: View {
     let lines: [LyricsLine]
     let timedLines: [TimedLyricLine]
+    let karaokeByLine: [Int: KaraokeLine]
 
     @Environment(AppEnvironment.self) private var env
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -974,12 +1411,15 @@ private struct SyncedLyricsView: View {
     var body: some View {
         let positionMS = Int((env.playback.position * 1000).rounded(.down))
         let activeIndex = LyricLineTiming.activeLineIndex(timedLines: timedLines, positionMS: positionMS)
+        let wordByWord = env.settings.bool("lyrics_word_by_word") ?? true
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { pair in
                         LyricLineButton(
                             line: pair.element,
+                            karaoke: karaokeByLine[pair.offset],
+                            wordByWord: wordByWord,
                             isActive: pair.offset == activeIndex
                         ) { timeMS in
                             seek(to: timeMS)
@@ -1024,9 +1464,14 @@ private struct SyncedLyricsView: View {
 
 /// One line of synced lyrics. A timed line is a button that seeks to its
 /// timestamp; a line without a timestamp is plain text. Empty timed cues (an
-/// instrumental break) show a centred note glyph instead of a blank row.
+/// instrumental break) show a centred note glyph instead of a blank row. The
+/// active line uses the karaoke word flow when "Word by word" is on and the
+/// line carries karaoke words; a romanized line sits under the main line as a
+/// caption.
 private struct LyricLineButton: View {
     let line: LyricsLine
+    let karaoke: KaraokeLine?
+    let wordByWord: Bool
     let isActive: Bool
     let onSeek: (Int) -> Void
 
@@ -1036,8 +1481,17 @@ private struct LyricLineButton: View {
         line.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var romanized: String? {
+        guard let value = line.romanized?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+
     private var spokenLabel: String {
-        text.isEmpty ? "Musical break" : text
+        if text.isEmpty { return "Musical break" }
+        if let romanized { return "\(text), \(romanized)" }
+        return text
     }
 
     var body: some View {
@@ -1067,6 +1521,8 @@ private struct LyricLineButton: View {
                     .font(.system(size: isActive ? 18 : 14, weight: .medium))
                     .foregroundStyle(isActive ? theme.colors.sel : theme.colors.fg3)
                     .frame(height: isActive ? 28 : 21)
+            } else if isActive, wordByWord, let karaoke, !karaoke.words.isEmpty {
+                KaraokeLineView(karaoke: karaoke)
             } else {
                 LithicText(
                     text,
@@ -1075,6 +1531,10 @@ private struct LyricLineButton: View {
                     alignment: .center
                 )
                 .fixedSize(horizontal: false, vertical: true)
+            }
+            if let romanized {
+                LithicText(romanized, role: .caption, color: theme.colors.fg3, alignment: .center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if isActive {
                 CutRect(cut: LithicCut.token)
@@ -1090,10 +1550,217 @@ private struct LyricLineButton: View {
     }
 }
 
+// MARK: - Karaoke words
+
+/// The active line's word-by-word flow: reads the playback position itself so
+/// only the active line re-renders on each tick. Each word fills from its left
+/// edge as it is sung; with motion reduced a started word is highlighted in
+/// full instead of partially wiped. The flow wraps centred and follows the
+/// line's right-to-left flag.
+private struct KaraokeLineView: View {
+    let karaoke: KaraokeLine
+
+    @Environment(AppEnvironment.self) private var env
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let positionMS = Int((env.playback.position * 1000).rounded(.down))
+        let fontSize = LithicType.scaledSize(.section, dynamicTypeSize: dynamicTypeSize)
+        let wordSpacing = fontSize * 0.28
+        KaraokeFlowLayout(wordSpacing: wordSpacing, rtl: karaoke.rtl) {
+            ForEach(Array(karaoke.words.enumerated()), id: \.offset) { pair in
+                KaraokeWordView(
+                    word: pair.element,
+                    progress: LyricsKaraoke.progress(word: pair.element, positionMS: positionMS),
+                    reduceMotion: reduceMotion
+                )
+                .karaokeSpaceBefore(pair.element.spaceBefore)
+            }
+        }
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
+        .accessibilityHidden(true)
+    }
+}
+
+/// One karaoke word: the unsung word in `fg2` with a clipped `sel` copy over
+/// it at the word's progress. With motion reduced a word that has started is
+/// shown fully highlighted.
+private struct KaraokeWordView: View {
+    let word: KaraokeWord
+    let progress: Double
+    let reduceMotion: Bool
+
+    @Environment(\.lithicTheme) private var theme
+
+    var body: some View {
+        let clamped = min(max(progress, 0), 1)
+        let fill = reduceMotion ? (clamped > 0 ? 1 : 0) : clamped
+        Text(word.text)
+            .lithicType(.section)
+            .fixedSize()
+            .foregroundStyle(theme.colors.fg2)
+            .overlay(alignment: .leading) {
+                if fill > 0 {
+                    Text(word.text)
+                        .lithicType(.section)
+                        .fixedSize()
+                        .foregroundStyle(theme.colors.sel)
+                        .mask(alignment: .leading) {
+                            GeometryReader { proxy in
+                                Rectangle()
+                                    .frame(
+                                        width: max(proxy.size.width * CGFloat(fill), 0),
+                                        height: proxy.size.height
+                                    )
+                            }
+                        }
+                }
+            }
+    }
+}
+
+/// Carries `KaraokeWord.spaceBefore` into the custom flow layout so CJK runs
+/// stay tight while Latin words keep their spaces (and a wrapped line starts
+/// flush with no leading space).
+private struct KaraokeSpaceBeforeKey: LayoutValueKey {
+    static let defaultValue: Bool = true
+}
+
+private extension View {
+    func karaokeSpaceBefore(_ value: Bool) -> some View {
+        layoutValue(key: KaraokeSpaceBeforeKey.self, value: value)
+    }
+}
+
+/// A centred wrapping row of words. Measures each word at its ideal single-line
+/// size, breaks when the next word (plus its leading space) would exceed the
+/// proposed width, centres each line, and places words left-to-right or
+/// right-to-left according to `rtl`.
+private struct KaraokeFlowLayout: Layout {
+    var wordSpacing: CGFloat
+    var lineSpacing: CGFloat = 4
+    var rtl: Bool = false
+
+    private struct Item {
+        let index: Int
+        let size: CGSize
+        let spaceBefore: Bool
+        let isFirst: Bool
+    }
+
+    private struct Line {
+        let items: [Item]
+        let width: CGFloat
+        let height: CGFloat
+    }
+
+    private struct LayoutResult {
+        let lines: [Line]
+        let width: CGFloat
+        let height: CGFloat
+    }
+
+    func makeCache(subviews: Subviews) -> () { () }
+
+    func updateCache(_ cache: inout (), subviews: Subviews) {}
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let proposedWidth: CGFloat? = {
+            guard let width = proposal.width, width.isFinite else { return nil }
+            return width
+        }()
+        let layout = computeLines(subviews: subviews, maxWidth: proposedWidth ?? .infinity)
+        return CGSize(width: proposedWidth ?? layout.width, height: layout.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth: CGFloat = bounds.width > 0 ? bounds.width : .infinity
+        let layout = computeLines(subviews: subviews, maxWidth: maxWidth)
+        var y = bounds.minY
+        for line in layout.lines {
+            let startX = bounds.minX + max((bounds.width - line.width) / 2, 0)
+            if rtl {
+                var cursor = startX + line.width
+                for item in line.items {
+                    if !item.isFirst && item.spaceBefore {
+                        cursor -= wordSpacing
+                    }
+                    cursor -= item.size.width
+                    place(
+                        item,
+                        at: CGPoint(x: cursor, y: y + max((line.height - item.size.height) / 2, 0)),
+                        subviews: subviews
+                    )
+                }
+            } else {
+                var cursor = startX
+                for item in line.items {
+                    if !item.isFirst && item.spaceBefore {
+                        cursor += wordSpacing
+                    }
+                    place(
+                        item,
+                        at: CGPoint(x: cursor, y: y + max((line.height - item.size.height) / 2, 0)),
+                        subviews: subviews
+                    )
+                    cursor += item.size.width
+                }
+            }
+            y += line.height + lineSpacing
+        }
+    }
+
+    private func place(_ item: Item, at point: CGPoint, subviews: Subviews) {
+        subviews[item.index].place(
+            at: point,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: item.size.width, height: item.size.height)
+        )
+    }
+
+    private func computeLines(subviews: Subviews, maxWidth: CGFloat) -> LayoutResult {
+        var lines: [Line] = []
+        var current: [Item] = []
+        var currentWidth: CGFloat = 0
+        var currentHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
+
+        func flush() {
+            guard !current.isEmpty else { return }
+            lines.append(Line(items: current, width: currentWidth, height: currentHeight))
+            maxLineWidth = max(maxLineWidth, currentWidth)
+            current = []
+            currentWidth = 0
+            currentHeight = 0
+        }
+
+        for index in 0..<subviews.count {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            let spaceBefore = subviews[index][KaraokeSpaceBeforeKey.self]
+            let gap: CGFloat = (!current.isEmpty && spaceBefore) ? wordSpacing : 0
+            if !current.isEmpty, maxWidth.isFinite, currentWidth + gap + size.width > maxWidth {
+                flush()
+            }
+            let isFirst = current.isEmpty
+            let itemGap: CGFloat = (!isFirst && spaceBefore) ? wordSpacing : 0
+            current.append(Item(index: index, size: size, spaceBefore: spaceBefore, isFirst: isFirst))
+            currentWidth += itemGap + size.width
+            currentHeight = max(currentHeight, size.height)
+        }
+        flush()
+        let spacing = CGFloat(max(lines.count - 1, 0)) * lineSpacing
+        let totalHeight = lines.reduce(0) { $0 + $1.height } + spacing
+        return LayoutResult(lines: lines, width: maxLineWidth, height: totalHeight)
+    }
+}
+
 // MARK: - Plain lyrics
 
 /// Unsynced lyrics: the lines centred in `proof` `fg`, blank lines kept as
-/// short gaps, inside a scroll view so long texts still reach the end.
+/// short gaps, a romanized line under each when the lyrics carry one, inside
+/// a scroll view so long texts still reach the end.
 private struct PlainLyricsView: View {
     let lines: [LyricsLine]
 
@@ -1104,16 +1771,25 @@ private struct PlainLyricsView: View {
             VStack(spacing: 0) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { pair in
                     let text = pair.element.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if text.isEmpty {
+                    let romanized = pair.element.romanized?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if text.isEmpty && romanized.isEmpty {
                         Color.clear
                             .frame(height: 13)
                             .accessibilityHidden(true)
                     } else {
-                        LithicText(text, role: .proof, color: theme.colors.fg, alignment: .center)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.vertical, 5)
-                            .frame(maxWidth: 560)
-                            .frame(maxWidth: .infinity)
+                        VStack(spacing: 4) {
+                            if !text.isEmpty {
+                                LithicText(text, role: .proof, color: theme.colors.fg, alignment: .center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if !romanized.isEmpty {
+                                LithicText(romanized, role: .caption, color: theme.colors.fg3, alignment: .center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: 560)
+                        .frame(maxWidth: .infinity)
                     }
                 }
             }

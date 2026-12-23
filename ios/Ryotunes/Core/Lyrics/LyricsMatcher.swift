@@ -441,7 +441,8 @@ enum LyricsMatcher {
                         startMS: scaled(word.startMS, ratio: ratio),
                         endMS: scaled(word.endMS, ratio: ratio)
                     )
-                }
+                },
+                romanized: line.romanized
             )
         }
         return Lyrics(source: lyrics.source, synced: lyrics.synced, instrumental: false, lines: lines)
@@ -458,7 +459,7 @@ enum LyricsMatcher {
     static func stripTiming(_ lyrics: Lyrics) -> Lyrics {
         guard !lyrics.instrumental else { return lyrics }
         let lines = lyrics.lines.map { line in
-            LyricsLine(timeMS: nil, endTimeMS: nil, text: line.text, words: [])
+            LyricsLine(timeMS: nil, endTimeMS: nil, text: line.text, words: [], romanized: line.romanized)
         }
         return Lyrics(source: lyrics.source, synced: false, instrumental: false, lines: lines)
     }

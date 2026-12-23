@@ -20,6 +20,12 @@ final class HistoryStore: Sendable {
     private static let radioIDPrefix = "RYOTUNES_RADIO:"
     private static let dayInterval: TimeInterval = 86_400
     private static let smartPlaylistLimit = 100
+    private static let maxListeningDays = 30
+    private static let listeningStatsWindow: TimeInterval = 7 * 86_400
+    private static let recapMinMs: Int64 = 5 * 60_000
+    private static let recapHoursMinMs: Int64 = 20 * 60_000
+    private static let recapTopSongs = 10
+    private static let recapTopArtists = 5
 
     private let db: AppDatabase
 
@@ -57,6 +63,28 @@ final class HistoryStore: Sendable {
         }
     }
 
+    /// Accrues heard milliseconds onto the newest ledger row of a track
+    /// (Go `AddListenMs`). Ignores non-positive durations, empty ids and
+    /// radio ids.
+    func addListenMs(trackID: String, ms: Int) {
+        guard ms > 0, !trackID.isEmpty, !trackID.hasPrefix(Self.radioIDPrefix) else { return }
+        try? db.dbQueue.write { database in
+            try database.execute(
+                sql: """
+                    UPDATE plays
+                    SET listened_ms = listened_ms + ?
+                    WHERE id = (
+                        SELECT id FROM plays
+                        WHERE track_id = ?
+                        ORDER BY played_at DESC, id DESC
+                        LIMIT 1
+                    )
+                    """,
+                arguments: [Int64(ms), trackID]
+            )
+        }
+    }
+
     // MARK: - Queries
 
     /// Distinct tracks played at or after `since`, newest first. Each track
@@ -65,7 +93,7 @@ final class HistoryStore: Sendable {
     func recentUnique(since: Date, limit: Int) -> [Track] {
         let rows = readPlayRows(
             sql: """
-                SELECT track_id, song_json, played_at
+                SELECT track_id, song_json, played_at, listened_ms
                 FROM plays
                 WHERE played_at >= ?
                 ORDER BY played_at DESC, id DESC
@@ -88,7 +116,7 @@ final class HistoryStore: Sendable {
     func topPlays(since: Date, limit: Int) -> [Track] {
         let rows = readPlayRows(
             sql: """
-                SELECT track_id, song_json, played_at
+                SELECT track_id, song_json, played_at, listened_ms
                 FROM plays
                 WHERE played_at >= ?
                 ORDER BY played_at ASC, id ASC
@@ -132,7 +160,7 @@ final class HistoryStore: Sendable {
     /// latest-play first. A non-positive `limit` returns every track.
     func rediscover(olderThan: Date, newerThan: Date, limit: Int) -> [Track] {
         let rows = readPlayRows(
-            sql: "SELECT track_id, song_json, played_at FROM plays ORDER BY played_at ASC, id ASC",
+            sql: "SELECT track_id, song_json, played_at, listened_ms FROM plays ORDER BY played_at ASC, id ASC",
             arguments: []
         )
 
@@ -181,12 +209,413 @@ final class HistoryStore: Sendable {
         }
     }
 
+    // MARK: - Insights and recap (pass 8)
+
+    /// Plays and known listening time per local calendar day, oldest first
+    /// and ending today; `days` is clamped to 1...30. Days without plays are
+    /// present with zeros (Go `ListeningDays`).
+    func listeningDays(days: Int = 14, now: Date = Date()) -> ListeningDays {
+        let calendar = Calendar.current
+        let count = max(1, min(days, Self.maxListeningDays))
+        let formatter = Self.makeDayFormatter()
+        let today = calendar.startOfDay(for: now)
+        guard let first = calendar.date(byAdding: .day, value: -(count - 1), to: today) else {
+            return ListeningDays(days: [])
+        }
+
+        var dates: [String] = []
+        dates.reserveCapacity(count)
+        var index: [String: Int] = [:]
+        for offset in 0..<count {
+            let day = calendar.date(byAdding: .day, value: offset, to: first) ?? first
+            let date = formatter.string(from: day)
+            index[date] = offset
+            dates.append(date)
+        }
+
+        var plays = [Int](repeating: 0, count: count)
+        var seconds = [Int64](repeating: 0, count: count)
+        let rows = readPlayRows(
+            sql: """
+                SELECT track_id, song_json, played_at, listened_ms
+                FROM plays
+                WHERE played_at >= ? AND played_at <= ?
+                """,
+            arguments: [
+                Int64(first.timeIntervalSince1970),
+                Int64(now.timeIntervalSince1970)
+            ]
+        )
+        for row in rows {
+            let date = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(row.playedAt)))
+            guard let slot = index[date] else { continue }
+            plays[slot] += 1
+            seconds[slot] += Self.knownDurationSeconds(row.track)
+        }
+
+        let result = (0..<count).map { offset in
+            DailyListening(
+                date: dates[offset],
+                plays: plays[offset],
+                knownDurationSeconds: seconds[offset]
+            )
+        }
+        return ListeningDays(days: result)
+    }
+
+    /// Trailing 7×24 h listening summary (Go `ListeningStats`): plays, known
+    /// duration, top 8 artists by play count and top 8 tracks by play count.
+    func listeningStats(now: Date = Date()) -> ListeningStats {
+        let since = now.addingTimeInterval(-Self.listeningStatsWindow)
+        let rows = readPlayRows(
+            sql: """
+                SELECT track_id, song_json, played_at, listened_ms
+                FROM plays
+                WHERE played_at >= ? AND played_at <= ?
+                ORDER BY played_at ASC, id ASC
+                """,
+            arguments: [
+                Int64(since.timeIntervalSince1970),
+                Int64(now.timeIntervalSince1970)
+            ]
+        )
+
+        struct TrackAggregate {
+            var title: String
+            var artists: String
+            var plays: Int
+        }
+
+        var artistCounts: [String: Int] = [:]
+        var trackAggregates: [String: TrackAggregate] = [:]
+        var knownDuration: Int64 = 0
+        for row in rows {
+            let artists = row.track.artists.joined(separator: ", ")
+            artistCounts[artists, default: 0] += 1
+            knownDuration += Self.knownDurationSeconds(row.track)
+            if var aggregate = trackAggregates[row.trackID] {
+                aggregate.title = row.track.title
+                aggregate.artists = artists
+                aggregate.plays += 1
+                trackAggregates[row.trackID] = aggregate
+            } else {
+                trackAggregates[row.trackID] = TrackAggregate(
+                    title: row.track.title,
+                    artists: artists,
+                    plays: 1
+                )
+            }
+        }
+
+        let topArtists = Array(
+            artistCounts
+                .map { ArtistPlayCount(name: $0.key, plays: $0.value) }
+                .sorted { lhs, rhs in
+                    if lhs.plays != rhs.plays { return lhs.plays > rhs.plays }
+                    return lhs.name < rhs.name
+                }
+                .prefix(8)
+        )
+        let topTracks = Array(
+            trackAggregates
+                .map { (id: $0.key, aggregate: $0.value) }
+                .sorted { lhs, rhs in
+                    if lhs.aggregate.plays != rhs.aggregate.plays {
+                        return lhs.aggregate.plays > rhs.aggregate.plays
+                    }
+                    if lhs.aggregate.title != rhs.aggregate.title {
+                        return lhs.aggregate.title < rhs.aggregate.title
+                    }
+                    return lhs.id < rhs.id
+                }
+                .prefix(8)
+                .map { entry in
+                    TrackPlayCount(
+                        title: entry.aggregate.title,
+                        artists: entry.aggregate.artists,
+                        plays: entry.aggregate.plays
+                    )
+                }
+        )
+
+        return ListeningStats(
+            plays: rows.count,
+            knownDurationSeconds: knownDuration,
+            topArtists: topArtists,
+            topTracks: topTracks
+        )
+    }
+
+    /// The last seven local calendar days from the play ledger (Go
+    /// `WeekRecap`): time heard, starts, day bars, previous week, top songs
+    /// and artists, first-heard songs and the hour-of-day histogram.
+    func weekRecap(now: Date = Date()) -> WeekRecap {
+        let calendar = Calendar.current
+        let formatter = Self.makeDayFormatter()
+        let midnight = calendar.startOfDay(for: now)
+        let weekStart = calendar.date(byAdding: .day, value: -6, to: midnight) ?? midnight
+        let prevStart = calendar.date(byAdding: .day, value: -7, to: weekStart) ?? weekStart
+        let weekStartUnix = Int64(weekStart.timeIntervalSince1970)
+        let prevStartUnix = Int64(prevStart.timeIntervalSince1970)
+        let firstDate = formatter.string(from: weekStart)
+        let lastDate = formatter.string(from: midnight)
+
+        struct RecapPlay {
+            let trackID: String
+            let playedAt: Int64
+            let songJSON: String
+            let listenedMs: Int64
+        }
+        struct SongAggregate {
+            let track: Track
+            var ms: Int64
+            var plays: Int
+        }
+        struct ArtistAggregate {
+            let name: String
+            let artistID: String?
+            var ms: Int64
+            var plays: Int
+            var songs: Int
+        }
+
+        let countedSince: Int64 = (try? db.dbQueue.read { database in
+            try (Int64.fetchOne(database, sql: "SELECT MIN(played_at) FROM plays") ?? 0)
+        }) ?? 0
+
+        let rawRows: [RecapPlay] = (try? db.dbQueue.read { database -> [RecapPlay] in
+            let rows = try Row.fetchAll(
+                database,
+                sql: """
+                    SELECT track_id, played_at, song_json, listened_ms
+                    FROM plays
+                    WHERE played_at >= ?
+                    ORDER BY id ASC
+                    """,
+                arguments: [prevStartUnix]
+            )
+            return rows.map { row in
+                let trackID: String = row["track_id"]
+                let playedAt: Int64 = row["played_at"]
+                let songJSON: String = row["song_json"]
+                let listenedMs: Int64 = row["listened_ms"]
+                return RecapPlay(
+                    trackID: trackID,
+                    playedAt: playedAt,
+                    songJSON: songJSON,
+                    listenedMs: listenedMs
+                )
+            }
+        }) ?? []
+
+        let decoder = JSONDecoder()
+        var days = [Int64](repeating: 0, count: 7)
+        var hours = [Int64](repeating: 0, count: 24)
+        var previousMs: Int64 = -1
+        var totalMs: Int64 = 0
+        var plays = 0
+        var songs: [String: SongAggregate] = [:]
+        var artists: [String: ArtistAggregate] = [:]
+
+        for play in rawRows {
+            let decoded = try? decoder.decode(Track.self, from: Data(play.songJSON.utf8))
+            var ms = play.listenedMs
+            if ms == 0, let track = decoded {
+                // Rows written before the second counter carry no listened_ms:
+                // count the known duration instead.
+                ms = Self.fallbackListenMs(track)
+            }
+            if play.playedAt < weekStartUnix {
+                if previousMs < 0 { previousMs = 0 }
+                previousMs += ms
+                continue
+            }
+            plays += 1
+            totalMs += ms
+            let when = Date(timeIntervalSince1970: TimeInterval(play.playedAt))
+            let day = Int(when.timeIntervalSince(weekStart) / Self.dayInterval)
+            if day >= 0 && day < 7 {
+                days[day] += ms
+            }
+            let hour = calendar.component(.hour, from: when)
+            if hour >= 0 && hour < 24 {
+                hours[hour] += ms
+            }
+            if var aggregate = songs[play.trackID] {
+                aggregate.ms += ms
+                aggregate.plays += 1
+                songs[play.trackID] = aggregate
+            } else if let track = decoded {
+                songs[play.trackID] = SongAggregate(track: track, ms: ms, plays: 1)
+            }
+        }
+
+        var songCount = 0
+        var artistCount = 0
+        var newSongs = 0
+        var recapSongs: [RecapTrack] = []
+        for key in songs.keys.sorted() {
+            guard let aggregate = songs[key], aggregate.ms > 0 else { continue }
+            songCount += 1
+            recapSongs.append(RecapTrack(
+                track: aggregate.track,
+                ms: aggregate.ms,
+                plays: aggregate.plays,
+                new: false
+            ))
+            let artistID: String? = {
+                guard let id = aggregate.track.artistID, !id.isEmpty else { return nil }
+                return id
+            }()
+            let artistsName = aggregate.track.artists.joined(separator: ", ")
+            let artistKey = artistID ?? artistsName
+            if var artist = artists[artistKey] {
+                artist.ms += aggregate.ms
+                artist.plays += aggregate.plays
+                artist.songs += 1
+                artists[artistKey] = artist
+            } else {
+                artists[artistKey] = ArtistAggregate(
+                    name: artistsName,
+                    artistID: artistID,
+                    ms: aggregate.ms,
+                    plays: aggregate.plays,
+                    songs: 1
+                )
+            }
+        }
+
+        let historyBefore = countedSince > 0 && countedSince < weekStartUnix
+        if historyBefore {
+            let firstHeard = firstHeardByTrack()
+            for index in recapSongs.indices {
+                if let at = firstHeard[recapSongs[index].track.id], at >= weekStartUnix {
+                    let song = recapSongs[index]
+                    recapSongs[index] = RecapTrack(
+                        track: song.track,
+                        ms: song.ms,
+                        plays: song.plays,
+                        new: true
+                    )
+                    newSongs += 1
+                }
+            }
+        }
+
+        var recapArtists: [RecapArtist] = []
+        for key in artists.keys.sorted() {
+            guard let artist = artists[key] else { continue }
+            artistCount += 1
+            recapArtists.append(RecapArtist(
+                name: artist.name,
+                artistID: artist.artistID,
+                ms: artist.ms,
+                plays: artist.plays,
+                songs: artist.songs
+            ))
+        }
+
+        recapSongs.sort { lhs, rhs in
+            if lhs.ms != rhs.ms { return lhs.ms > rhs.ms }
+            if lhs.plays != rhs.plays { return lhs.plays > rhs.plays }
+            return lhs.track.id < rhs.track.id
+        }
+        recapArtists.sort { lhs, rhs in
+            if lhs.ms != rhs.ms { return lhs.ms > rhs.ms }
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            return (lhs.artistID ?? "") < (rhs.artistID ?? "")
+        }
+        if recapSongs.count > Self.recapTopSongs {
+            recapSongs = Array(recapSongs.prefix(Self.recapTopSongs))
+        }
+        if recapArtists.count > Self.recapTopArtists {
+            recapArtists = Array(recapArtists.prefix(Self.recapTopArtists))
+        }
+
+        var busiestDay = 0
+        for day in 1..<7 where days[day] > days[busiestDay] {
+            busiestDay = day
+        }
+
+        var recapHours = hours
+        var peakHour = -1
+        if totalMs >= Self.recapHoursMinMs {
+            var peak = 0
+            for hour in 1..<24 where hours[hour] > hours[peak] {
+                peak = hour
+            }
+            peakHour = peak
+        } else {
+            recapHours = []
+        }
+
+        return WeekRecap(
+            have: totalMs >= Self.recapMinMs,
+            firstDate: firstDate,
+            lastDate: lastDate,
+            totalMs: totalMs,
+            plays: plays,
+            days: days,
+            previousMs: previousMs,
+            songs: recapSongs,
+            songCount: songCount,
+            artists: recapArtists,
+            artistCount: artistCount,
+            newSongs: newSongs,
+            hours: recapHours,
+            peakHour: peakHour,
+            busiestDay: busiestDay
+        )
+    }
+
     // MARK: - Helpers
 
     private struct PlayRow {
         let trackID: String
         let track: Track
         let playedAt: Int64
+        let listenedMs: Int64
+    }
+
+    private static func makeDayFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = Calendar.current.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }
+
+    private static func knownDurationSeconds(_ track: Track) -> Int64 {
+        guard track.duration.isFinite else { return 0 }
+        return Int64(track.duration.rounded())
+    }
+
+    private static func fallbackListenMs(_ track: Track) -> Int64 {
+        guard track.duration.isFinite else { return 0 }
+        return Int64(track.duration * 1000)
+    }
+
+    /// Earliest play per track id (Go `firstHeard`).
+    private func firstHeardByTrack() -> [String: Int64] {
+        do {
+            return try db.dbQueue.read { database in
+                let rows = try Row.fetchAll(
+                    database,
+                    sql: "SELECT track_id, MIN(played_at) AS first_at FROM plays GROUP BY track_id",
+                    arguments: []
+                )
+                var result: [String: Int64] = [:]
+                for row in rows {
+                    let trackID: String = row["track_id"]
+                    let at: Int64 = row["first_at"]
+                    result[trackID] = at
+                }
+                return result
+            }
+        } catch {
+            return [:]
+        }
     }
 
     /// True when a track has a stable identity worth recording: non-empty id
@@ -210,11 +639,17 @@ final class HistoryStore: Sendable {
                     let trackID: String = row["track_id"]
                     let songJSON: String = row["song_json"]
                     let playedAt: Int64 = row["played_at"]
+                    let listenedMs: Int64 = row["listened_ms"]
                     guard let data = songJSON.data(using: .utf8),
                           let track = try? decoder.decode(Track.self, from: data) else {
                         continue
                     }
-                    result.append(PlayRow(trackID: trackID, track: track, playedAt: playedAt))
+                    result.append(PlayRow(
+                        trackID: trackID,
+                        track: track,
+                        playedAt: playedAt,
+                        listenedMs: listenedMs
+                    ))
                 }
                 return result
             }

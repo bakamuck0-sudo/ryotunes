@@ -10,6 +10,7 @@ enum BrowseRoute: Hashable {
     case artist(provider: ProviderID, id: String, title: String, thumbnailURL: URL?)
     case localPlaylist(id: String, title: String)
     case smartPlaylist(id: String, title: String)
+    case recap
 
     init?(item: BrowseItem) {
         switch item.kind {
@@ -77,6 +78,9 @@ struct BrowseDestinationView: View {
                 .toolbar(.hidden, for: .navigationBar)
         case .smartPlaylist(let id, let title):
             SmartPlaylistView(smartID: id, title: title)
+                .toolbar(.hidden, for: .navigationBar)
+        case .recap:
+            RecapView()
                 .toolbar(.hidden, for: .navigationBar)
         }
     }

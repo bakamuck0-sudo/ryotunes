@@ -155,6 +155,23 @@ extension YTClientConfig {
         friendlyName: "Android VR 1.43"
     )
 
+    /// IOS_MUSIC client used for timed lyrics browse (Go `clients.go`
+    /// IOS_MUSIC): mobile client, no login support, no signature deciphering.
+    static let iosMusic = YTClientConfig(
+        key: "IOS_MUSIC",
+        name: "IOS_MUSIC",
+        version: "7.01.05",
+        id: "26",
+        userAgent: "com.google.ios.youtubemusic/7.01.05 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)",
+        osName: "iOS",
+        osVersion: "18.2.22C152",
+        deviceMake: "Apple",
+        deviceModel: "iPhone16,2",
+        friendlyName: "iOS Music",
+        loginSupported: false,
+        signature: false
+    )
+
     /// Player client chain for `resolveStream` (Go `ordinaryStreamClients`
     /// minus WEB_REMIX, per the pass-3 contract).
     static let streamClients: [YTClientConfig] = [.visionOS, .androidVR165, .androidVR143]

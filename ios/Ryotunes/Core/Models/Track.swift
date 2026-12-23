@@ -36,6 +36,7 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
     var discNumber: Int?
     var source: ProviderID
     var localPath: String?         // relative path under musicRoot, local only
+    var setVideoID: String? = nil  // YouTube playlist row identity (pass 8)
 
     /// Memberwise initialiser with defaults for everything except `id`,
     /// `title`, and `source`.
@@ -52,7 +53,8 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
         trackNumber: Int? = nil,
         discNumber: Int? = nil,
         source: ProviderID,
-        localPath: String? = nil
+        localPath: String? = nil,
+        setVideoID: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -67,6 +69,7 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
         self.discNumber = discNumber
         self.source = source
         self.localPath = localPath
+        self.setVideoID = setVideoID
     }
 
     // MARK: - Local id helpers
