@@ -1303,3 +1303,518 @@ CREATE INDEX downloads_created_at ON downloads(created_at);
 - downloads-core (@fixer): new Core/Downloads/**, Core/Local/LocalPaths.swift, Core/Store/AppDatabase.swift (migration v3), App/AppEnvironment.swift, RyotunesTests/DownloadTests.swift
 - design (@designer): UI/{SearchView,SettingsView,LibraryView,NowPlayingView}.swift, Design/**, ios/DESIGN.md
 - PERSISTENCE.md v3 + settings keys: orchestrator.
+
+## Pass 8 contract — provider actions, queue, home insights, lyrics, equalizer, search
+
+Scope (approved): YouTube account playlist editing (create playlist, add/remove
+track), save/remove album, start radio from a track, pasted YouTube/Spotify links
+in Search; queue drag reorder, clear queue, save queue as playlist, autoplay
+continuation; Home "Jump back in", "Picked for you", "Your listening" weekly
+insights + Recap page; YouTube Music lyrics source, romanization (Korean,
+Chinese, Cyrillic, Devanagari, Gurmukhi), word-by-word highlight on enhanced
+LRC/TTML; equalizer user presets (save/delete), AutoEQ / Equalizer APO profile
+paste, parametric band editor up to 20 bands; Search suggestions + recent
+queries. Go references: `internal/provider/youtube/{write,browse,parser}.go`,
+`internal/client/state/{playlist_link,spotify_link,recommendations,personal}.go`,
+`internal/queue/{queue,resolve}.go`, `internal/store/plays.go`,
+`internal/client/ui/pages/{home,recap,equalizer}`, `internal/lyrics/**`,
+`internal/eq/text.go`, `internal/daemon/methods_equalizer.go`.
+
+### Provider actions (Core/Providers/MusicProvider.swift + YouTube/**)
+
+Capability protocols (same file, Go `provider.go` interfaces; providers opt in by
+conformance, UI casts `as? any ...`):
+
+```swift
+enum PlaylistEditError: Error, Equatable, Sendable, LocalizedError {
+    case duplicate       // "This track is already in the playlist."
+    case failed          // "The playlist could not be changed."
+}
+protocol PlaylistEditor: Sendable {
+    func createPlaylist(title: String) async throws -> String
+    func addToPlaylist(playlistID: String, trackID: String) async throws
+    func removeFromPlaylist(playlistID: String, trackID: String, setVideoID: String) async throws
+}
+protocol AlbumSaver: Sendable {
+    func setAlbumSaved(albumID: String, saved: Bool) async throws
+}
+protocol RadioStarter: Sendable {
+    func startRadio(trackID: String) async throws -> [Track]
+}
+protocol Lyricist: Sendable {
+    func lyrics(for track: Track) async throws -> Lyrics?   // nil = none found
+}
+protocol Suggesting: Sendable {
+    func suggest(_ query: String) async throws -> [String]
+}
+```
+
+`Track` gains `var setVideoID: String? = nil` (last property, last init parameter,
+optional Codable key `setVideoID`, omitted when nil; existing JSON decodes with
+nil). `YouTubeParser.parseTrackRow` passes the row's `setVideoID` into the Track;
+`YouTubeParser.tracks(from:)` / playlist rows keep it and drop the
+`to_be_updated_by_client` sentinel (already dropped for playlist rows; ensure
+sentinel never reaches Track.setVideoID).
+
+`YouTubeProvider` conforms to `PlaylistEditor, AlbumSaver, RadioStarter,
+Lyricist, Suggesting` (extensions), all writes use
+`client.post(..., client: .webRemix, authenticated: true)` (signed-out →
+`.signInRequired`):
+- `createPlaylist(title:)`: trim title; POST `playlist/create`
+  `["title": title, "privacyStatus": "PRIVATE"]`; read `playlistId` via
+  `YouTubeParser.findString(root, keys: ["playlistId"])`; missing/empty →
+  `.decoding("create_playlist: no playlistId in response")`; return raw id.
+- `addToPlaylist(playlistID:trackID:)`: POST `browse/edit_playlist` with
+  `["playlistId": trimmed (drop leading "VL"), "actions": [["action":
+  "ACTION_ADD_VIDEO", "addedVideoId": trackID]]]`; if response `status` is
+  `"STATUS_FAILED"` → `dedupeOption` present/non-empty → throw
+  `PlaylistEditError.duplicate`, else `.unavailable`.
+- `removeFromPlaylist(playlistID:trackID:setVideoID:)`: same endpoint, action
+  `["action": "ACTION_REMOVE_VIDEO", "setVideoId": setVideoID,
+  "removedVideoId": trackID]`, same status handling.
+- `setAlbumSaved(albumID:saved:)`: drop leading `VL`; when id starts `MPRE`
+  browse `WEB_REMIX` album (`browse {browseId: albumID}`) and take the first
+  `playlistId` starting `OLAK5uy_` (walk maps); none → `.notFound`. POST
+  `saved ? "like/like" : "like/removelike"` body
+  `["target": ["playlistId": targetID]]`.
+- `startRadio(trackID:)`: POST `next` body `["videoId": videoID,
+  "isAudioOnly": true]` (WEB_REMIX, guest ok); parse rows, keep
+  `!row.isVideo || row.track.id == videoID`; return tracks (seed excluded when
+  it was a video row).
+- `lyrics(for:)`: POST `next` `["videoId": videoID, "isAudioOnly": true]`; find
+  `lyricsBrowseId` (or first walked `browseId` starting `MPLY`); none → nil.
+  Add `YTClientConfig.iosMusic` (`key/name "IOS_MUSIC"`, version `"7.01.05"`,
+  id `"26"`, userAgent `"com.google.ios.youtubemusic/7.01.05 (iPhone16,2; U;
+  CPU iOS 18_2 like Mac OS X;)"`, osName `"iOS"`, osVersion `"18.2.22C152"`,
+  deviceMake `"Apple"`, deviceModel `"iPhone16,2"`, friendlyName `"iOS Music"`,
+  loginSupported false, signature false). Browse `browseId` with `.iosMusic` →
+  `YouTubeParser.timedLyrics(from:)` (walk maps; map with non-empty first of
+  `"text"`/`"lyricLine"` and a `"timeMs"` number or decimal string, 0 allowed →
+  `LyricsLine(timeMS:, text:)`); non-empty → `Lyrics(source: "YouTube Music",
+  synced: true, lines:)`. Else browse same id with `.webRemix` →
+  `YouTubeParser.plainLyrics(from:)` (first map holding
+  `musicDescriptionShelfRenderer` → `deepText(description)`, normalize `\r\n`
+  → `\n`, split keeping empty parts; empty text → nil) → `Lyrics(source:
+  "YouTube Music", synced: false, lines:)`. Network/parse errors return nil or
+  throw; `LyricsService` treats any throw as none.
+- `suggest(query:)`: trim; empty → `[]`; POST `music/get_search_suggestions`
+  `["input": query]` with `authenticated: false` (session still attaches when
+  signed in); `YouTubeParser.suggestions(from:)` walks maps collecting non-empty
+  `"query"`/`"suggestion"` strings, deduped in order.
+
+Link parsing (`Core/Providers/Links.swift`, new, pure/testable):
+```swift
+enum YouTubeLink: Equatable, Sendable {
+    case playlist(id: String, rawID: String, watch: Bool)  // id == "VL" + rawID
+    case track(videoID: String)
+    case failure(reason: String, message: String)          // reason "not-link" = plain text
+}
+enum SpotifyLink: Equatable, Sendable {
+    case item(kind: String, id: String)                    // id == "spotify:<kind>:<id>"
+    case failure(reason: String, message: String)          // reason "not-link" = plain text
+}
+enum LinkParser {
+    static func parseYouTube(_ input: String) -> YouTubeLink
+    static func parseSpotify(_ input: String) -> SpotifyLink
+}
+```
+Port Go `state.ParsePlaylistLink` (hosts youtube.com/www/m.youtube.com/
+music.youtube.com/youtu.be; http/https only; ≤4096 chars; no userinfo; `list`
+param with distinct-count check → playlist; `/browse/VL…` → playlist; MPRE/UC
+failures with Go messages; raw id `^[A-Za-z0-9_-]+$`, ≤256; `watch` true for
+`/watch` with `v` or youtu.be path) and extend: when there is no `list` and
+path is `/watch` with `v` (or youtu.be path) → `.track(videoID:)` when the id
+matches `^[A-Za-z0-9_-]{1,64}$`; otherwise `.failure("bad-id", …)`. Input that
+does not look like a URL/known host (plain query text) → `.failure("not-link",
+"")`. Port Go `state.ParseSpotifyLink` (`spotify:<kind>:<id>` or
+`open.spotify.com/[intl-xx/][embed/]<kind>/<id>`, kinds track/album/playlist/
+artist, id `^[A-Za-z0-9]{1,64}$`, Go failure messages; plain text → `"not-link"`).
+
+### Queue (Core/Playback/**)
+
+- `QueueEngine`: add `mutating func appendAutoplay(_ tracks: [Track]) -> Int` —
+  appends up to 20 tracks not already present by `track.id`, origin `.autoplay`,
+  returns added count; when `shuffleOriginalIDs` is non-nil also appends the new
+  entryIDs so shuffle-off keeps them.
+- `PlaybackController`:
+  - `var autoplayEnabled: Bool { get set }` (settings key `autoplay`, absent =
+    true; setter persists `"true"`/`"false"`).
+  - `@ObservationIgnored var autoplayNext: (@Sendable (Track, [String]) async ->
+    [Track])?` — given seed track and all queue track ids, returns candidate
+    tracks (AppEnvironment filters provider results).
+  - `@ObservationIgnored var onListenAccrued: ((String, Int) -> Void)?` — while
+    playing, accumulate playback wall-time between periodic ticks; every 5 s
+    emit the accrued milliseconds for the current track id and reset; reset
+    accumulator/baseline on track change, pause, seek, clear/restore.
+  - Autoplay extension: when `autoplayEnabled`, `repeatMode == .off`, queue
+    non-empty, seed (last entry track) source is not `.local`/`.radio`, and
+    `entries.count - (currentIndex ?? 0) <= 2` (or at natural end of the last
+    entry), and not already fetching: asynchronously call `autoplayNext(seed,
+    allQueueIDs)`; on non-empty result append via `appendAutoplay` under a
+    generation guard, persist queue state, keep playback going, schedule
+    lookahead. Trigger after `loadCurrentEntry`/`startTrack`, after natural
+    advance, and on natural end at the queue tail: at the tail, instead of
+    pausing, wait for the extension and start the first new entry playing; if
+    the fetch returns nothing, pause as before. Fetch errors are swallowed
+    (pause at tail). Never extend during shuffle-off/on transitions, manual
+    next/prev, or when autoplay is disabled.
+  - `func clearQueue()`: removes every entry, stops playback, clears current
+    item/observers/lookahead (bump generation), resets position/duration/
+    isPlaying/playedReported/retry state, persists an empty `QueueState`,
+    clears Now Playing info. Safe when already empty.
+- `Core/Playback/QueuePlaylistSaver.swift` (new):
+```swift
+enum QueuePlaylistError: Error, LocalizedError, Equatable, Sendable {
+    case emptyQueue      // "There is nothing in the queue to save."
+}
+struct QueuePlaylistSaveResult: Equatable, Sendable {
+    let title: String; let playlistID: String; let destination: String; let isDevicePlaylist: Bool
+}
+enum QueuePlaylistSaver {
+    @MainActor
+    static func save(tracks: [Track], title: String, provider: (any MusicProvider)?,
+                     signedIn: Bool, playlists: PlaylistStore) async throws -> QueuePlaylistSaveResult
+}
+```
+  Empty tracks → `.emptyQueue`. Title: trim; empty → `"Queue"`; truncate to 150
+  characters. If `signedIn`, `provider as? any PlaylistEditor` exists, and every
+  track has `source == .youtube`: `createPlaylist(title:)` then
+  `addToPlaylist` for each (errors propagate); return id `"VL" + raw`,
+  destination `"YouTube Music"`, `isDevicePlaylist: false`. Otherwise device
+  playlist: `playlists.create(title:)` then `playlists.add(track, to:)` for each
+  (`INSERT OR IGNORE` dedupes); return destination `"On this iPhone"`,
+  `isDevicePlaylist: true`.
+
+### History, insights, recommendations (Core/Store/HistoryStore.swift + new Core/Models/Insights.swift + Core/Store/HomeRecommendations.swift + Core/Store/SearchRecents.swift)
+
+`AppDatabase` migration `"v4"`: `ALTER TABLE plays ADD COLUMN listened_ms
+INTEGER NOT NULL DEFAULT 0` (orchestrator owns AppDatabase).
+
+`Core/Models/Insights.swift` (Go `internal/model/library.go` shapes; Swift
+camelCase):
+```swift
+struct DailyListening: Codable, Equatable, Sendable { let date: String; let plays: Int; let knownDurationSeconds: Int64 }
+struct ListeningDays: Codable, Equatable, Sendable { let days: [DailyListening] }
+struct ArtistPlayCount: Codable, Equatable, Sendable { let name: String; let plays: Int }
+struct TrackPlayCount: Codable, Equatable, Sendable { let title: String; let artists: String; let plays: Int }
+struct ListeningStats: Codable, Equatable, Sendable {
+    let plays: Int; let knownDurationSeconds: Int64
+    let topArtists: [ArtistPlayCount]; let topTracks: [TrackPlayCount]
+}
+struct RecapTrack: Codable, Equatable, Sendable { let track: Track; let ms: Int64; let plays: Int; let new: Bool }
+struct RecapArtist: Codable, Equatable, Sendable { let name: String; let artistID: String?; let ms: Int64; let plays: Int; let songs: Int }
+struct WeekRecap: Codable, Equatable, Sendable {
+    let have: Bool; let firstDate: String; let lastDate: String
+    let totalMs: Int64; let plays: Int; let days: [Int64]; let previousMs: Int64
+    let songs: [RecapTrack]; let songCount: Int
+    let artists: [RecapArtist]; let artistCount: Int; let newSongs: Int
+    let hours: [Int64]; let peakHour: Int; let busiestDay: Int
+}
+```
+`HistoryStore` additions (all non-throwing, local calendar/timezone via
+`Calendar.current`; date strings `"yyyy-MM-dd"` with `en_US_POSIX` formatter;
+track artists string = `track.artists.joined(separator: ", ")`; known duration
+= `Int64(track.duration.rounded())` seconds; listen ms from `listened_ms`,
+falling back to `Int64(track.duration * 1000)` when a row's `listened_ms == 0`):
+- `func addListenMs(trackID: String, ms: Int)` — ignore `ms <= 0`, empty/radio
+  ids; `UPDATE plays SET listened_ms = listened_ms + ? WHERE id = (SELECT id
+  FROM plays WHERE track_id = ? ORDER BY played_at DESC, id DESC LIMIT 1)`.
+- `func listeningDays(days: Int = 14, now: Date = Date()) -> ListeningDays` —
+  clamp days 1...30; series of local calendar days ending today, oldest first,
+  zero-filled; plays counted per day, `knownDurationSeconds` summed.
+- `func listeningStats(now: Date = Date()) -> ListeningStats` — trailing 7×24 h
+  window (`now - 7 days` ... `now`); plays, knownDurationSeconds, topArtists
+  grouped by artists string (plays desc, name asc, max 8), topTracks grouped by
+  track id (title/artists from latest row, plays desc, title asc, max 8).
+- `func weekRecap(now: Date = Date()) -> WeekRecap` — port Go `WeekRecap`: 7
+  local calendar days (weekStart = today-6d midnight .. today midnight),
+  `previousMs` from prior 7 days (`-1` when no plays before weekStart; 0 when
+  there are prior rows but none in the prior week? Go: `-1` until first prior
+  play, then sums — implement exactly: previousMs starts -1, any row with
+  played_at < weekStart sets it to 0 then adds ms), days[7], hours[24] (set to
+  `[]` when totalMs < 20 min; peakHour = -1 unless totalMs >= 20 min, else
+  hour with max ms, first on tie), songs (ms > 0 only; `new` true when ledger
+  has rows before weekStart and the track's earliest play >= weekStart;
+  sort ms desc then plays desc; cap 10; songCount counts all ms > 0 tracks
+  before capping), artists grouped by artistID (or artists string), name =
+  artists string, sort ms desc then name asc, cap 5, artistCount before cap,
+  newSongs count; busiestDay = first max of days; have = totalMs >= 300_000.
+- `record(_:)` keeps inserting without listened_ms (default 0).
+
+`Core/Store/HomeRecommendations.swift`:
+```swift
+enum PickedForYou {
+    static let maxItems = 12
+    static func rank(items: [BrowseItem], recentTracks: [Track],
+                     topArtists: [ArtistPlayCount], now: Date = Date()) -> [BrowseItem]
+}
+```
+Port Go `state.PickedForYou` scoring (weights rank 0.45, artist 0.40, recency
+0.20, pick 0.15, fatigue 0.70, missing-art 0.30; rankDecay 0.06; artist
+half-life 14 d, fatigue half-life 3 d; pool = unique non-empty-title items of
+kind song/album/playlist/artist, ≤300 in input order; artist affinity matches
+`topArtists` name case-insensitively against first artist of `item.subtitle`
+(split on `,` / `&` / `feat.`); recency decay from topArtists? use latest
+`recentTracks` ids for fatigue only; `pick` term 0 (no picks store); MMR
+lambda 0.72 with similarity 1 same artist, 0.28 same kind, else 0; output
+≤12). Deterministic tie-break by pool index.
+
+`Core/Store/SearchRecents.swift`:
+```swift
+enum SearchRecents {
+    static let key = "search_recents"
+    static let maxCount = 8
+    static func load(from settings: SettingsStore) -> [String]
+    static func record(_ query: String, in settings: SettingsStore) -> [String]
+    static func clear(in settings: SettingsStore)
+}
+```
+Whitespace-normalized (`split` on whitespace joined by single space); record
+prepends, drops case-insensitive duplicates, caps 8, persists JSON array
+string; corrupt JSON reads as `[]`.
+
+### Lyrics (Core/Lyrics/**)
+
+- `LyricsLine` gains `let romanized: String?` (optional, default nil in init;
+  Codable key `romanized`; cached rows without it decode as nil).
+- `LyricsService` init gains `settings: SettingsStore? = nil` and
+  `youtubeLyrics: (@Sendable (Track) async -> Lyrics?)? = nil` (keep existing
+  params/defaults so existing tests compile). Add YouTube tier: after tier-1
+  (LRCLIB exact + lrc.red) yields no synced/instrumental result and before
+  `lrclibSearch`, when `track.source == .youtube` and `youtubeLyrics != nil`,
+  call it with a 5 s budget; synced or instrumental result wins immediately
+  (cache as definitive); plain result is kept as fallback for after
+  `lrclibSearch` (tier-1 plain preferred? Go keeps first plain from tier1;
+  use tier1 plain first, then YouTube plain, then lrclibSearch). Cache raw
+  lyrics only (never romanized). Apply romanization on output when
+  `settings?.bool("lyrics_romanize") == true` using `LyricsRomanizer.apply`.
+- `LyricsRomanizer` (new `Core/Lyrics/LyricsRomanizer.swift` + helper files in
+  same folder): public
+  ```swift
+  enum LyricsRomanizer {
+      static func needs(_ text: String) -> Bool
+      static func romanize(_ text: String) -> String?   // nil when unchanged
+      static func apply(to lyrics: Lyrics) -> Lyrics    // per-line romanized
+  }
+  ```
+  Port Go `internal/lyrics/romanize`: script detection ranges and `needs`
+  (Han 0x4E00–0x9FFF/0x3400–0x4DBF, kana 0x3040–0x30FF, Hangul syllables
+  0xAC00–0xD7A3, Cyrillic 0x0400–0x04FF, Devanagari 0x0900–0x097F, Gurmukhi
+  0x0A00–0x0A7F; Han only when `kana == 0 || kana*10 < han+kana`). Apply order
+  Korean → Chinese (Han when not Japanese) → Cyrillic (language detection:
+  Kyrgyz `ҢңӨөҮү`, Macedonian `ЃѓЅѕЌќЀѐЍѝ`, Serbian `ЂђЋћЈјЉљЊњЏџ`, Belarusian
+  `Ўў`, Ukrainian `ҐґЄєІіЇї`, Bulgarian hard sign without Russian markers
+  `ЫыЭэЁё`, else Russian) → Indic (Devanagari, Gurmukhi). Port the Go tables and
+  algorithms for Korean, Cyrillic and Indic exactly (Korean resyllabification,
+  Russian `-ого/-его → vo` with `keepsRussianG`, Ukrainian post-consonant
+  `ю/я → iu/ia`, Devanagari schwa deletion, Gurmukhi addak/carriers, virama,
+  punctuation spacing). **Chinese deviation**: use Foundation ICU
+  transliteration (`text.applyingTransform(.toLatin, reverse: false)` then
+  strip combining marks / `.stripDiacritics` via `folding(options:
+  .diacriticInsensitive)` or `applyingTransform(.stripDiacritics, reverse:
+  false)`); keep non-Han text unchanged; when ICU leaves no space between a
+  Han syllable and an adjacent Han syllable, insert one (Go inserts spaces
+  between pinyin syllables and around punctuation except opening/closing
+  punctuation). Verify against Go test pairs in `RomanizeTests`: 안녕하세요→
+  annyeonghaseyo, 국내 신라 좋아→gungnae silla joa, 너를 사랑해 baby→neoreul
+  saranghae baby, 我爱你→wo ai ni, 「月亮代表我的心」→「yue liang dai biao wo
+  de xin」, 爱你baby→ai ni baby, Я тебя люблю→Ya tebya lyublyu, Его нет, много
+  дней→Yevo net, mnogo dney, कमल→kamal, मैं तुमसे प्यार करता हूँ→main tumse
+  pyaar kartaa hoon, फ़िल्म→film, ਸਤ ਸ੍ਰੀ ਅਕਾਲ→sat sree akaal, ਪੱਕਾ→pakkaa,
+  Japanese 君の名は / ありがとう unchanged (nil). `apply`: join line texts with
+  `\n`, romanize once, split by `\n`, same line count required; set
+  `romanized` only when trimmed non-empty and different ignoring whitespace/
+  case (folded compare).
+- `LyricsKaraoke` (new `Core/Lyrics/LyricsKaraoke.swift`): port Go
+  `look/karaoke_timing.go` + `KaraokeFillProgress`:
+  ```swift
+  struct KaraokeWord: Equatable, Sendable { let text: String; let startMS: Int; let endMS: Int; let spaceBefore: Bool }
+  struct KaraokeLine: Equatable, Sendable { let lineIndex: Int; let startMS: Int; let endMS: Int; let rtl: Bool; let words: [KaraokeWord] }
+  enum LyricsKaraoke {
+      static func prepare(lines: [LyricsLine]) -> [KaraokeLine]
+      static func progress(word: KaraokeWord, positionMS: Int) -> Double
+  }
+  ```
+  Constants: tail pause 120 ms, min span 500 ms, last-line cap 8000 ms,
+  tolerance 50 ms, estimate target ≈ 87.5 ms per weight unit (`(875 *
+  totalWeight + 5) / 10`), weight = rune count + 1. Source words validated
+  (clamp to line bounds within tolerance, monotonic, non-empty text, derive
+  `spaceBefore` from locating trimmed words in `line.Text`), otherwise
+  estimate by splitting text (whitespace flushes, combining marks attach,
+  closing punctuation attaches, Hangul Jamo grouped, CJK one rune per token
+  with spaceBefore false, Thai/Lao/Khmer/Myanmar clusters). `progress`: 0 if
+  `positionMS <= startMS` or `endMS <= startMS`; 1 if `positionMS >= endMS`;
+  else `Double(positionMS - startMS) / Double(endMS - startMS)`. `rtl` first
+  strong letter in Hebrew/Arabic/Syriac/Thaana/Nko/Samaritan/Mandaic/
+  Manichaean/Adlam ranges. Tests in new `RyotunesTests/KaraokeTests.swift` /
+  `RomanizeTests.swift`.
+
+### Equalizer (Core/Audio/**)
+
+- `EqualizerPreset` gains `let builtin: Bool` (default false in init; Codable
+  with keys `name`, `builtin` (encode only when true), `preamp`, `bands`).
+  Built-ins constructed with `builtin: true`. Add
+  `var isBuiltin: Bool { builtin }`.
+- `EqualizerStorage` adds `presetsKey = "equalizer_presets_json"`,
+  `decodePresets(_ raw: String?) -> [EqualizerPreset]?`, `encodePresets(_:) ->
+  String?` with envelope `{"version":1,"presets":[...]}` (unknown version/
+  corrupt → nil). Add `enum EqualizerStorageError: Error, LocalizedError,
+  Equatable, Sendable { case presetNameEmpty, builtinPreset, presetNotFound,
+  presetsUnsupported, profileInvalid(String) }` with exact Go copy:
+  `"Equalizer preset name cannot be empty."`, `"Equalizer preset “<name>” is
+  built in and cannot be changed."`, `"Equalizer preset “<name>” was not
+  found."`, `"Stored equalizer preset data is unsupported and was left
+  untouched."`, profile error messages from parser.
+- `EqualizerProfileParser` (new file): port Go `internal/eq/text.go`:
+  ```swift
+  struct ParsedEqualizerProfile: Equatable, Sendable { let preamp: Double; let bands: [EQBand]; let warnings: [String] }
+  enum EqualizerProfileParser {
+      static func parse(_ text: String) throws -> ParsedEqualizerProfile
+      static func format(preamp: Double, bands: [EQBand]) -> String
+  }
+  ```
+  Limits from `EqualizerSettings`. Strip BOM, per-line `#` comments/blank/`;`;
+  preamp regex, filter regex `Filter [n]: ON|OFF <type> Fc <n> Hz [Gain <n> dB]
+  [Q <n>]` (also `BW [Oct] <n>` converted to Q via Go `bandwidthQ` with
+  `w0 = 2πf/48000`), channel handling (`all` ignored, first other imported,
+  later different skipped with warning), type aliases PK/PEAK/PEQ/MODAL→peak,
+  LS/LSC→lowshelf, HS/HSC→highshelf, LP/LPQ→lowpass, HP/HPQ→highpass,
+  NO/NOTCH→notch, BP→bandpass, default Q 1 peak / 0.707 others, shelf slope
+  `6 dB`/`12 dB` consumed with approximation warning, clamps with warnings,
+  exact warning strings per Go `text.go`, >20 bands `selectBands` (enabled 2
+  pts + no-gain 1 pt, then |gain| desc, keep 20, restore original order,
+  warning `"The profile has %d filters; kept the 20 most significant
+  filters."`), errors `"No supported Equalizer APO filters were found."` /
+  `"The profile contains no filters."`. `format` exactly Go Format
+  (`"# Ryotunes Parametric EQ export\n"`, `"Preamp: <n> dB\n"`, `"Filter %d:
+  ON|OFF PK|LSC|HSC|LP|HP|NO|BP Fc <n> Hz[ Gain <n> dB] Q <n>\n"`, number
+  formatted like `strconv.FormatFloat(v,'f',-1,64)` = shortest decimal
+  without trailing zeros; in Swift use a helper trimming trailing zeros and
+  dot).
+- `EqualizerController` additions (MainActor/@Observable):
+  - `private(set) var userPresets: [EqualizerPreset]` loaded from
+    `equalizer_presets_json`; `var presets: [EqualizerPreset]` = built-ins +
+    userPresets (insertion order). If the stored presets key is non-nil and
+    fails to decode, keep empty in memory and set `presetsBlocked = true`;
+    save/delete/import throw `presetsUnsupported` and leave the key untouched.
+  - `applyPreset(_ name:)` matches built-in or user preset case-insensitively
+    (canonical preset name stored in `settings.preset`), keeps `enabled`.
+  - `func savePreset(named name: String) throws` — trim; empty →
+    `presetNameEmpty`; built-in name (case-insensitive) → `builtinPreset`;
+    upsert by case-insensitive name (replace in place, preserve position;
+    new appended), `builtin: false`, preamp/bands copied from current
+    normalized settings, set `settings.preset = trimmed name`, persist active
+    and presets.
+  - `func deletePreset(named name: String) throws` — missing →
+    `presetNotFound`; remove; if active `settings.preset` matches
+    case-insensitively clear it to `""` without touching preamp/bands/enabled;
+    persist.
+  - `func importProfile(_ text: String, name: String? = nil) throws ->
+    ParsedEqualizerProfile` — parse; validate optional trimmed name (if
+    non-empty: empty/builtin checks; upsert with parsed preamp/bands and
+    `builtin: false`; set active preset = name); set active preamp/bands,
+    `enabled = true`, persist; return parsed (warnings included).
+  - `func exportProfile() -> String` — `EqualizerProfileParser.format(preamp:
+    settings.preamp, bands: settings.bands)`.
+  - Band editor: `func addBand()` (no-op at 20; insert `.peak` at geometric
+    midpoint of the widest ratio gap among `[20] + band frequencies + [20000]`
+    sorted, rounded to integer Hz, gain 0, Q 1, enabled true), `func
+    removeBand(at:)`, `func setBandType(at:to:)`, `func setBandFrequency(at:
+    to:)`, `func setBandQ(at:to:)`, `func setBandEnabled(at:_:)`; every edit
+    clears `preset` to `""` and normalizes/persists. Existing `setBandGain`,
+    `setPreamp`, `setEnabled`, `reset` keep clearing `preset` (except
+    `setEnabled`/`reset`).
+  - `func peakGainDB() -> Double`? UI computes from `EqualizerDSP` response
+    curve (existing `EqualizerDSP.magnitude`/`curveHeadroom`); expose
+    `func headroomWarning() -> (peak: Double, preamp: Double)?` if needed;
+    designer may compute via existing `EqualizerDSP` API.
+
+### UI (ios/Ryotunes/UI/**, Design/**, ios/DESIGN.md) — @designer
+
+- **SearchView**: while query is empty show "Recent searches" (from
+  `SearchRecents.load`, up to 8, tap runs search, clear/remove affordance);
+  while typing (debounced ~200 ms, YouTube only) show up to 6 suggestion rows
+  from `(provider as? any Suggesting)?.suggest(query)`; tapping searches.
+  Submitting a link: `LinkParser.parseYouTube` success → `.playlist` pushes
+  `BrowseRoute.playlist(provider: .youtube, id: link.id, title: "Playlist",
+  thumbnailURL: nil, isAlbum: false)` (when `watch && rawID.hasPrefix("RD") &&
+  !rawID.hasPrefix("RDCLAK")` search normally instead); `.track` resolves
+  `provider.track(id:)` and plays it (or shows error); `LinkParser.parseSpotify`
+  `.item` → inline message "Spotify isn't available on this iPhone."; normal
+  queries recorded via `SearchRecents.record`. Keep existing results/paging.
+- **NowPlayingView**: queue section gets drag reorder (`moveInQueue`), header
+  "Clear queue" (confirm or immediate with toast; calls `clearQueue()`), and
+  "Save queue as playlist" (prompt for title, default "Queue", calls
+  `QueuePlaylistSaver.save(...)` with YouTube provider + `env.youtubeAuth.
+  isSignedIn`, shows result/toast). Lyrics view: word-by-word highlight from
+  `LyricsKaraoke.prepare`/`progress` when `settings bool "lyrics_word_by_word"`
+  (default true) and line has words or is timed; romanized line shown under
+  the main line as a caption when `line.romanized` non-nil; reduced motion
+  shows active-word full highlight (no partial wipe). Add "Start radio" action
+  for YouTube tracks (calls `(provider as? any RadioStarter)?.startRadio` and
+  plays result as a new context queue).
+- **HomeView**: add "Jump back in" shelf (from `env.history.recentUnique(since:
+  now-14d, limit: 12)` as `.song` browse items; hide when empty), "Picked for
+  you" shelf (`PickedForYou.rank` over loaded shelves' items + recent +
+  `env.history.listeningStats().topArtists`; hide when empty), and "Your
+  listening" section (datasheet facts Plays this week / Time listening / Top
+  artist / Top song; 14-day plays + listening-time chart from
+  `listeningDays`; quiet copy "Play something and your days draw here.";
+  "Whole week" plaque pushes `.recap`). New `UI/RecapView.swift` +
+  `BrowseRoute.recap` case: header "Recap" / "Your week in music, counted on
+  this machine.", facts strip Minutes/Plays/Songs/Artists, "The week's shape"
+  7-day bars + delta vs last week, "Play my week", "Songs that stayed" (top
+  songs with duration/plays, new badge), "Your hands were on" (artists),
+  "First heard this week", "When you listened" (24 h bars, "mostly HH:00"
+  when peakHour >= 0), footnote "Everything here was counted on this machine,
+  from what the player actually heard. Nothing was uploaded.", empty state
+  "Not enough of a week yet" + "Five minutes of listening makes a story. The
+  ledger counts what you actually heard, here on this machine; nothing is
+  uploaded.".
+- **Playlist/album/artist actions**: PlaylistDetailView: for YouTube playlists
+  when signed in, track context menu "Remove from playlist" (requires
+  `track.setVideoID`; calls `PlaylistEditor.removeFromPlaylist`; reload page
+  on success, show error message on failure). Album page (`isAlbum` + YouTube
+  + signed in): "Save album" / "Saved" plaque toggling `AlbumSaver.
+  setAlbumSaved(albumID: playlistID, saved:)` (initial saved state from
+  `provider.library()` albums best-effort). Track context menus/now playing:
+  "Start radio" (YouTube), "Add to playlist" picker extended:
+  `LithicAddToPlaylistPicker` lists device playlists and, when YouTube signed
+  in, YouTube account playlists (from `provider.library()`; add via
+  `PlaylistEditor.addToPlaylist`); "New playlist…" prompt creates via YouTube
+  `createPlaylist` when signed in and track is YouTube (then adds track),
+  otherwise creates device playlist (`PlaylistStore.create` + `add`); errors
+  surfaced (including duplicate message).
+- **Settings**: Playback section gains "Autoplay" toggle bound to
+  `env.playback.autoplayEnabled` with detail "Keep playing similar songs when
+  the queue ends". Lyrics section (new or under Playback): "Romanized lyrics"
+  toggle (`lyrics_romanize`, default off) and "Word by word" toggle
+  (`lyrics_word_by_word`, default on) with Go copy. Equalizer section
+  expanded: preset chips include user presets; "Save as preset" prompt (label
+  "Preset name", placeholder "My headphones", error "Name the preset first.",
+  toast "Preset saved"); delete user preset confirm ("Remove saved preset?" /
+  "“%s” leaves the preset list. The curve you hear now stays as it is." /
+  "Remove"); "Import profile" sheet (multiline paste field placeholder "Paste
+  an AutoEQ or Equalizer APO parametric profile", optional name "Save as
+  (optional)" / "Imported profile", error "Paste a profile first.", result
+  toast "Imported N band(s)." + " Skipped N line(s)." when warnings, warnings
+  list); "Export profile" copies `exportProfile()` to pasteboard with toast
+  "Copied the profile"; band editor: list of up to 20 bands with shape picker
+  (Bell, Low shelf, High shelf, Low pass, High pass, Notch, Band pass),
+  frequency, Q, gain slider (disabled when `!band.hasGain`), enable toggle,
+  remove; "Add band" plaque disabled at 20 with tip "Twenty bands is the
+  most"; preamp slider; headroom warning "May clip" / "Peaks reach %s dB, so
+  loud passages may clip." / "Lower preamp" action. Keep section numbering
+  consistent.
+- Update `ios/DESIGN.md` with pass 8 components/copy.
+
+### Pass 8 lanes (disjoint scopes)
+
+- providers (@fixer): Core/Providers/MusicProvider.swift, Core/Providers/YouTube/{YouTubeProvider,YouTubeParser,YouTubeModels,YouTubeClient}.swift, Core/Models/Track.swift (setVideoID only), new Core/Providers/Links.swift, RyotunesTests/{YouTubeTests.swift,LinkParserTests.swift}
+- lyrics (@fixer): Core/Lyrics/**, RyotunesTests/{LyricsTests.swift,RomanizeTests.swift,KaraokeTests.swift}
+- equalizer (@fixer): Core/Audio/{EqualizerModels,EqualizerController,EqualizerProfileParser}.swift, RyotunesTests/EqualizerTests.swift
+- playback (@fixer): Core/Playback/{PlaybackController,QueueEngine,QueueState}.swift, new Core/Playback/QueuePlaylistSaver.swift, RyotunesTests/PlaybackTests.swift
+- history (@fixer): Core/Store/HistoryStore.swift, new Core/Models/Insights.swift, new Core/Store/HomeRecommendations.swift, new Core/Store/SearchRecents.swift, RyotunesTests/{HistoryTests.swift,InsightsTests.swift,HomeRecommendationsTests.swift,SearchRecentsTests.swift}
+- design-home (@designer): UI/{HomeView,SearchView,NowPlayingView,PlaylistDetailView,ArtistDetailView,BrowseRoute,new RecapView}.swift, Design/**, ios/DESIGN.md
+- design-settings (@designer): UI/SettingsView.swift (+ new UI files under UI/ for the equalizer editor if needed), no Design/** edits (report needed Design changes to orchestrator)
+- orchestrator: Core/Store/AppDatabase.swift (migration v4), App/AppEnvironment.swift, ios/PERSISTENCE.md, ios/ARCHITECTURE.md, final validation.

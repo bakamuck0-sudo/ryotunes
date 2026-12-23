@@ -52,8 +52,6 @@ final class AppEnvironment {
         self.history = history
         let playlists = PlaylistStore(db: db)
         self.playlists = playlists
-        let lyrics = LyricsService(db: db)
-        self.lyrics = lyrics
 
         let authController = SoundCloudAuthController(settings: settings)
         self.soundCloudAuth = authController
@@ -93,6 +91,15 @@ final class AppEnvironment {
             auth: { await MainActor.run { youtubeAuthController.currentAuth() } },
             onAuthRejected: { await MainActor.run { youtubeAuthController.handleRejected() } }
         )
+        // Lyrics: local files, cache, LRCLIB / lrc.red, and YouTube Music's
+        // own lyrics when tier 1 has no timed result (pass 8). Romanization
+        // is applied on output according to `lyrics_romanize`.
+        let lyrics = LyricsService(
+            db: db,
+            settings: settings,
+            youtubeLyrics: { track in try? await youtube.lyrics(for: track) }
+        )
+        self.lyrics = lyrics
         let registeredProviders: [any MusicProvider] = [
             soundCloud,
             youtube,
@@ -151,6 +158,20 @@ final class AppEnvironment {
         // Counted plays land in local history; HistoryStore is Sendable and
         // skips radio/empty ids itself.
         playback.onTrackPlayed = { [history] track in history.record(track) }
+        // Heard milliseconds accrue onto the newest play row for the recap
+        // and weekly insights (pass 8).
+        playback.onListenAccrued = { [history] trackID, ms in
+            history.addListenMs(trackID: trackID, ms: ms)
+        }
+        // Autoplay continuation: related tracks from the seed's provider,
+        // excluding the seed and anything already in the queue. The
+        // controller filters, caps at 20 and tags entries `.autoplay`.
+        playback.autoplayNext = { [registry] seed, played in
+            guard let provider = registry.provider(forTrack: seed) else { return [] }
+            let related = (try? await provider.related(trackID: seed.id)) ?? []
+            let blocked = Set(played)
+            return related.filter { $0.id != seed.id && !blocked.contains($0.id) }
+        }
         try library.reload()
         playback.restore()
     }

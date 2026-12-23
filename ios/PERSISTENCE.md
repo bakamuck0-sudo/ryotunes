@@ -354,7 +354,31 @@ CREATE INDEX downloads_created_at ON downloads(created_at);
 
 | Key | Type / values | Default when absent | Consumer |
 |---|---|---|---|
-| `equalizer_json` | JSON `{version:1, active: {enabled, preamp, preset?, bands:[{type, frequency, gain, q, enabled}]}}` (Go `model.Equalizer` shape) | bypassed five-band Flat curve | `EqualizerController` (`Core/Audio/EqualizerController.swift`). Corrupt/unknown version reads as `.flat` without overwriting until the next user edit. User presets (`equalizer_presets_json`) are not implemented on iOS. |
+| `equalizer_json` | JSON `{version:1, active: {enabled, preamp, preset?, bands:[{type, frequency, gain, q, enabled}]}}` (Go `model.Equalizer` shape) | bypassed five-band Flat curve | `EqualizerController` (`Core/Audio/EqualizerController.swift`). Corrupt/unknown version reads as `.flat` without overwriting until the next user edit. User presets live under `equalizer_presets_json` (pass 8). |
 
 - Filesystem: `LocalPaths.downloadsRoot = dataRoot/Downloads`; created by
   `ensureDirectories()` and marked excluded from backup.
+
+## Pass 8 — migration v4, listening time, presets, search recents
+
+Additive GRDB migration `"v4"` (after `"v3"`, idempotent):
+
+```sql
+ALTER TABLE plays ADD COLUMN listened_ms INTEGER NOT NULL DEFAULT 0;
+```
+
+- `plays.listened_ms`: milliseconds actually heard for the newest play row of a
+  track, accrued by `PlaybackController` every 5 s while playing
+  (`onListenAccrued` → `HistoryStore.addListenMs(trackID:ms:)`). Existing rows
+  default to 0; `weekRecap` falls back to the track's known duration when a row
+  has 0. No new tables.
+
+- Settings keys added in pass 8:
+
+| Key | Type / values | Default when absent | Consumer |
+|---|---|---|---|
+| `autoplay` | `"true"` / `"false"` | `true` | `PlaybackController.autoplayEnabled`; when on, a queue near its tail / at its end extends itself with related tracks (origin `.autoplay`, up to 20 at a time) via the seed provider's `related(trackID:)`. |
+| `lyrics_romanize` | `"true"` / `"false"` | `false` | `LyricsService` output (`LyricsRomanizer.apply`) and Settings "Romanized lyrics" toggle. |
+| `lyrics_word_by_word` | `"true"` / `"false"` | `true` | NowPlaying lyrics view (`LyricsKaraoke` per-word highlight) and Settings "Word by word" toggle. |
+| `search_recents` | JSON array of strings (max 8, newest first, whitespace-normalized, case-insensitive dedupe) | `[]` | `SearchRecents` / SearchView recent searches; corrupt JSON reads as empty. |
+| `equalizer_presets_json` | JSON `{"version":1,"presets":[{name, builtin?, preamp, bands:[...]}]}` (Go `EQPreset` shape; `builtin` omitted/false for user presets) | no user presets | `EqualizerController` (`savePreset`, `deletePreset`, `importProfile`). Built-in names (case-insensitive) are rejected; a non-nil key with corrupt JSON/unknown version blocks preset writes ("Stored equalizer preset data is unsupported and was left untouched.") and is left untouched. |
